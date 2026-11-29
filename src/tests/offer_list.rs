@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 /// Deliberately not in price order; gpu sorts them as a launch does.
 const OFFERS: &[&str] = &[
-    r#"{"id": 24, "gpu_name": "RTX 4090", "num_gpus": 1, "gpu_ram": 24564, "dph_total": 0.30, "min_bid": 0.20, "reliability": 0.999, "geolocation": "Norway, NO", "verification": "verified"}"#,
-    r#"{"id": 16, "gpu_name": "RTX 5060 Ti", "num_gpus": 1, "gpu_ram": 16311, "dph_total": 0.09, "min_bid": 0.05, "reliability": 0.995, "geolocation": "Quebec, CA", "verification": "verified"}"#,
-    r#"{"id": 8, "gpu_name": "RTX 5060 Ti", "num_gpus": 1, "gpu_ram": 8151, "dph_total": 0.05, "min_bid": 0.03, "reliability": 0.999, "geolocation": "Texas, US", "verification": "verified"}"#,
-    r#"{"id": 7, "gpu_name": "RTX 5060 Ti", "num_gpus": 1, "gpu_ram": 16311, "dph_total": 0.07, "min_bid": 0.04, "reliability": 0.97, "verification": "unverified"}"#,
-    r#"{"id": 2, "gpu_name": "RTX 4090", "num_gpus": 2, "gpu_ram": 24564, "dph_total": 0.60, "min_bid": 0.40, "reliability": 0.99, "geolocation": "Utah, US", "verification": "verified"}"#,
+    r#"{"id": 24, "machine_id": 1, "gpu_name": "RTX 4090", "num_gpus": 1, "gpu_ram": 24564, "dph_total": 0.30, "min_bid": 0.20, "reliability": 0.999, "geolocation": "Norway, NO", "verification": "verified"}"#,
+    r#"{"id": 16, "machine_id": 2, "gpu_name": "RTX 5060 Ti", "num_gpus": 1, "gpu_ram": 16311, "dph_total": 0.09, "min_bid": 0.05, "reliability": 0.995, "geolocation": "Quebec, CA", "verification": "verified"}"#,
+    r#"{"id": 8, "machine_id": 3, "gpu_name": "RTX 5060 Ti", "num_gpus": 1, "gpu_ram": 8151, "dph_total": 0.05, "min_bid": 0.03, "reliability": 0.999, "geolocation": "Texas, US", "verification": "verified"}"#,
+    r#"{"id": 7, "machine_id": 4, "gpu_name": "RTX 5060 Ti", "num_gpus": 1, "gpu_ram": 16311, "dph_total": 0.07, "min_bid": 0.04, "reliability": 0.97, "verification": "unverified"}"#,
+    r#"{"id": 2, "machine_id": 1, "gpu_name": "RTX 4090", "num_gpus": 2, "gpu_ram": 24564, "dph_total": 0.60, "min_bid": 0.40, "reliability": 0.99, "geolocation": "Utah, US", "verification": "verified"}"#,
 ];
 
 fn number(offer: &Dict, key: &str) -> f64 {
@@ -23,6 +23,9 @@ fn number(offer: &Dict, key: &str) -> f64 {
 fn satisfies(offer: &Dict, term: &str) -> bool {
     if let Some(name) = term.strip_prefix("gpu_name=") {
         return offer.get("gpu_name") == Some(&Value::str(name.replace('_', " ")));
+    }
+    if let Some(m) = term.strip_prefix("machine_id=") {
+        return number(offer, "machine_id") == m.parse::<f64>().unwrap();
     }
     if let Some(n) = term.strip_prefix("num_gpus=") {
         return number(offer, "num_gpus") == n.parse::<f64>().unwrap();
@@ -178,6 +181,7 @@ fn without_gpu_every_model_is_listed_cheapest_first_with_the_json_shape() {
         keys,
         [
             "id",
+            "machine_id",
             "gpu",
             "num_gpus",
             "gpu_ram_gb",
@@ -251,8 +255,8 @@ fn the_table_fits_a_terminal_and_names_the_launch() {
     assert_eq!(
         lines[..3],
         [
-            "ID  GPU           N  GPU RAM      Price  Reliable  Verification  Location",
-            "16  RTX 5060 Ti  x1  16.3 GB  $0.090/hr     99.5%  verified      Quebec, CA",
+            "ID  Machine  GPU           N  GPU RAM    $/hr   Rel.  Verification  Location",
+            "16  2        RTX 5060 Ti  x1  16.3 GB  $0.090  99.5%  verified      Quebec, CA",
             "1 of 1 matching offer.",
         ]
     );
@@ -296,11 +300,8 @@ fn a_listed_offer_passes_the_launch_offer_check_with_the_same_flags() {
     assert_eq!(request[3], Value::str("16"));
     assert_eq!(result.get("price_per_hour"), Some(&Value::Float(0.09)));
     assert_eq!(result.get("gpu_ram_gb"), Some(&Value::Float(16.311)));
-    // The launch searched the listed query for that ID.
-    assert_eq!(
-        queries(&runner).pop().unwrap(),
-        format!("{listed_query} id=16")
-    );
+    // The launch searched exactly the listed query.
+    assert_eq!(queries(&runner).pop().unwrap(), listed_query);
     // An offer the same flags exclude is not listed and not accepted.
     let code = main(
         &ctx,
@@ -325,7 +326,9 @@ fn a_listed_offer_passes_the_launch_offer_check_with_the_same_flags() {
     assert_eq!(code, 1);
     let error = err(&ctx);
     assert!(
-        error.contains("Offer 7 does not match these flags: its host is unverified (pass --unverified to allow it)"),
+        error.contains(
+            "Offer 7 does not match the current search, and no recent gpu offers listing names it"
+        ),
         "{error}"
     );
     assert!(
@@ -375,29 +378,34 @@ fn amd_catalogs_refuse_vast_flags() {
     );
 }
 
-/// Vast offer IDs are not stable between searches: this fake's broad search
-/// omits offer 16 although Vast still offers it, and answers only a search
-/// that names `id=16`, as a fresh search a moment after the listing can.
+/// Another ask on offer 16's machine, with the same hardware.
+const SIBLING: &str = r#"{"id": 17, "machine_id": 2, "gpu_name": "RTX 5060 Ti", "num_gpus": 1, "gpu_ram": 16311, "dph_total": 0.095, "min_bid": 0.05, "reliability": 0.995, "geolocation": "Quebec, CA", "verification": "verified"}"#;
+
+/// Vast as firstmate measured it live: a broad search shows one offer per
+/// machine, but which ask stands for a machine changes between searches;
+/// `id=` filters return nothing; `machine_id=` returns all of a machine's
+/// asks. The first broad search shows 16 for machine 2, later ones 17.
 fn unstable_vast() -> Arc<FakeRunner> {
-    FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
+    let broad = std::sync::atomic::AtomicUsize::new(0);
+    FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
         ["vastai", "search", "offers", query, ..] => {
-            let named = query
-                .split_whitespace()
-                .find_map(|term| term.strip_prefix("id="));
+            let terms: Vec<&str> = query.split_whitespace().collect();
+            if terms.iter().any(|t| t.starts_with("id=")) {
+                return ok("[]");
+            }
+            let on_machine = terms.iter().any(|t| t.starts_with("machine_id="));
+            let first = !on_machine && broad.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
             let offers: Vec<&str> = OFFERS
                 .iter()
                 .copied()
+                .chain([SIBLING])
                 .filter(|offer| {
-                    let offer = dict(offer);
-                    let id = crate::pyfmt::py_str(offer.get("id").unwrap());
-                    match named {
-                        Some(named) => id == named,
-                        None => id != "16",
-                    }
+                    let id = crate::pyfmt::py_str(dict(offer).get("id").unwrap());
+                    on_machine || id != if first { "17" } else { "16" }
                 })
                 .filter(|offer| {
                     let offer = dict(offer);
-                    query.split_whitespace().all(|term| satisfies(&offer, term))
+                    terms.iter().all(|term| satisfies(&offer, term))
                 })
                 .collect();
             ok(&format!("[{}]", offers.join(", ")))
@@ -406,8 +414,17 @@ fn unstable_vast() -> Arc<FakeRunner> {
     })
 }
 
+/// Pretend an earlier listing showed `offer` on `machine`.
+fn remember(ctx: &crate::ctx::Ctx, offer: &str, machine: i64) {
+    let path = crate::cache::dir(&ctx.env).join("vast_offer_machines.json");
+    let mut record = dict(&std::fs::read_to_string(&path).unwrap());
+    let at = Value::Int(ctx.clock.now().as_second());
+    record.insert(offer, Value::List(vec![Value::Int(machine), at]));
+    std::fs::write(path, crate::pyjson::dumps(&Value::Dict(record), None)).unwrap();
+}
+
 #[test]
-fn offer_is_looked_up_by_id_even_when_a_fresh_search_omits_it() {
+fn a_listed_offer_is_found_on_its_machine_when_a_fresh_search_shows_another_id() {
     let t = TestEnv::new();
     let runner = unstable_vast();
     let ctx = t.ctx().runner(&runner).build();
@@ -425,31 +442,32 @@ fn offer_is_looked_up_by_id_even_when_a_fresh_search_omits_it() {
         "--dry-run",
         "--json",
     ];
-    // A fresh listing no longer shows 16 ...
-    assert_eq!(
-        search(&ctx, &["--gpu", "RTX 5060 Ti", "--unverified", "--json"]),
-        0
-    );
-    assert!(!ids(&listed(&ctx).1).contains(&16));
-    // ... but --offer 16 still launches it, checked against the same filters.
-    let mut args = up.to_vec();
-    args.extend(["--offer", "16"]);
-    assert_eq!(main(&ctx, &args), 0, "{}", err(&ctx));
+    let launch = |extra: &[&str]| {
+        let mut args = up.to_vec();
+        args.extend_from_slice(extra);
+        main(&ctx, &args)
+    };
+    assert_eq!(search(&ctx, &["--gpu", "RTX 5060 Ti", "--json"]), 0);
+    let (_, offers) = listed(&ctx);
+    assert_eq!(ids(&offers), [8, 16]);
+    assert_eq!(offers[1].get("machine_id"), Some(&Value::Int(2)));
+
+    // A fresh search now shows 17 for machine 2; 16 is found on the machine.
+    assert_eq!(launch(&["--offer", "16"]), 0, "{}", out(&ctx));
     let object = dict(&out(&ctx));
     let result = object.get("result").unwrap().as_dict().unwrap();
     assert_eq!(
         result.get("request").unwrap().as_list().unwrap()[3],
         Value::str("16")
     );
-    assert!(queries(&runner)
-        .last()
-        .unwrap()
-        .ends_with(" gpu_name=RTX_5060_Ti gpu_ram>=15.0 id=16"));
+    let searched = queries(&runner);
+    assert!(searched[searched.len() - 2].ends_with(" gpu_name=RTX_5060_Ti gpu_ram>=15.0"));
+    assert!(
+        searched[searched.len() - 1].ends_with(" gpu_name=RTX_5060_Ti gpu_ram>=15.0 machine_id=2")
+    );
 
-    // The direct lookup still applies every filter and names the failed ones.
-    let mut args = up.to_vec();
-    args.extend(["--offer", "16", "--max-price", "0.08"]);
-    assert_eq!(main(&ctx, &args), 11);
+    // On the machine, the same filters still apply and the failed ones are named.
+    assert_eq!(launch(&["--offer", "16", "--max-price", "0.08"]), 11);
     let error = out(&ctx);
     assert!(
         error.contains("Offer 16 costs $0.090/hr, above --max-price 0.08"),
@@ -459,27 +477,43 @@ fn offer_is_looked_up_by_id_even_when_a_fresh_search_omits_it() {
         error.contains("re-run gpu offers --provider vast"),
         "{error}"
     );
-    let mut args = up.to_vec();
-    args.extend(["--offer", "16", "--num-gpus", "2", "--reliability", "0.999"]);
-    assert_eq!(main(&ctx, &args), 1);
+    assert_eq!(
+        launch(&["--offer", "16", "--num-gpus", "2", "--reliability", "0.999"]),
+        1
+    );
     let error = out(&ctx);
     assert!(
         error.contains("Offer 16 does not match these flags: it has 1 GPUs, not --num-gpus 2; its reliability 0.995 is below 0.999"),
         "{error}"
     );
-    // The GPU RAM refusal keeps its message.
-    let mut args = up.to_vec();
-    args.extend(["--offer", "8"]);
-    assert_eq!(main(&ctx, &args), 1);
+    // The listed 8 GB card gets the GPU RAM refusal.
+    assert_eq!(launch(&["--offer", "8"]), 1);
     assert!(out(&ctx).contains("Offer 8 has 8.2 GB of GPU RAM, below --min-gpu-ram 15.0"));
-    // An ID Vast no longer offers at all.
-    let mut args = up.to_vec();
-    args.extend(["--offer", "99"]);
-    assert_eq!(main(&ctx, &args), 10);
+
+    // An ask gone from a machine that still matches under another ID.
+    remember(&ctx, "99", 2);
+    assert_eq!(launch(&["--offer", "99"]), 10);
     let error = out(&ctx);
     assert!(
-        error.contains("Offer 99 is no longer offered on Vast (rented or withdrawn)"),
+        error.contains(
+            "Offer 99 is no longer offered on Vast; its machine 2 now matches as offer 16, 17"
+        ),
         "{error}"
     );
+    assert!(
+        error.contains("pass --offer 16, or re-run gpu offers"),
+        "{error}"
+    );
+    // A machine with no matching ask left.
+    remember(&ctx, "98", 777);
+    assert_eq!(launch(&["--offer", "98"]), 10);
+    assert!(out(&ctx).contains(
+        "Offer 98 is no longer offered on Vast: its machine 777 has no offer matching these flags"
+    ));
+    // An ID no recent search showed.
+    assert_eq!(launch(&["--offer", "55"]), 1);
+    assert!(out(&ctx).contains(
+        "Offer 55 does not match the current search, and no recent gpu offers listing names it"
+    ));
     assert!(runner.argvs().iter().all(|argv| argv[1] == "search"));
 }

@@ -42,8 +42,8 @@ pub struct OfferSearch {
     max_price: Option<f64>,
     /// `--min-gpu-ram` in GB, as Vast's `gpu_ram` query takes it.
     min_gpu_ram: Option<f64>,
-    /// `--offer`: looked up by ID with the same filters, since Vast's offer
-    /// IDs are not stable between two searches.
+    /// `--offer`. Vast's offer IDs are not stable between two searches, so
+    /// one missing from a fresh search is looked for on its machine.
     offer: Option<i64>,
     hide_deverified: bool,
     /// The structured filters in `base`, to name the one an `--offer` fails.
@@ -131,7 +131,7 @@ impl OfferSearch {
         if let Some(wanted) = self.offer {
             return self.named_offer(mode, gpu, wanted).map(|offer| vec![offer]);
         }
-        let mut items = offer_dicts(self.vast.offers(&self.query(mode, gpu), self.bid)?)?;
+        let mut items = self.search(&self.query(mode, gpu))?;
         // An empty price-filtered response does not distinguish capacity from
         // price. One read-only unpriced query supplies that distinction.
         if items.is_empty() && self.max_price.is_some() && !self.vast.ctx.interactive() {
@@ -167,36 +167,110 @@ impl OfferSearch {
         Ok(keyed.into_iter().map(|(_, offer)| offer).collect())
     }
 
-    /// The `--offer` offer, searched by ID together with the same filters:
-    /// a fresh search can omit an offer that is still rentable, so listing
-    /// it is not required. Blocks on the Vast CLI.
+    /// Offer dicts for one query; records each offer's machine and model.
+    fn search(&self, query: &str) -> Result<Vec<Dict>> {
+        let items = offer_dicts(self.vast.offers(query, self.bid)?)?;
+        record_machines(&self.vast.ctx, &items);
+        Ok(items)
+    }
+
+    /// The `--offer` offer, if it still matches the same flags. A fresh
+    /// search can show a different ID for a machine than the listing did, so
+    /// an offer missing from it is searched for again on its machine, known
+    /// from the recent searches. Vast ignores `id=` filters. Blocks on the
+    /// Vast CLI.
     fn named_offer(&self, mode: &str, gpu: Option<&str>, wanted: i64) -> Result<Dict> {
-        let query = format!("{} id={wanted}", self.query(mode, gpu));
-        let items = offer_dicts(self.vast.offers(&query, self.bid)?)?;
+        let query = self.query(mode, gpu);
+        let items = self.search(&query)?;
         update_gpu_cache(&self.vast.ctx.env, &items, None);
-        let found = items.into_iter().find(|o| is_offer(o, wanted)).filter(|o| {
-            self.max_price
-                .is_none_or(|max| offer_price(o).is_ok_and(|price| price <= max))
-        });
-        match found {
-            Some(offer) => Ok(offer),
-            None => Err(self.refuse_offer(mode, gpu, wanted)?),
+        if let Some(offer) = self.pick(items, wanted) {
+            return Ok(offer);
+        }
+        let Some(machine) = known_machine(&self.vast.ctx, wanted) else {
+            return Err(self.refuse_unknown(mode, gpu, wanted)?);
+        };
+        let on_machine = self.search(&format!("{query} machine_id={machine}"))?;
+        let others: Vec<String> = on_machine
+            .iter()
+            .filter(|o| self.within_price(o))
+            .filter_map(|o| o.get("id").map(py_str))
+            .filter(|id| *id != wanted.to_string())
+            .collect();
+        if let Some(offer) = self.pick(on_machine, wanted) {
+            return Ok(offer);
+        }
+        Err(self.refuse_on_machine(mode, gpu, wanted, &machine, &others)?)
+    }
+
+    fn within_price(&self, offer: &Dict) -> bool {
+        self.max_price
+            .is_none_or(|max| offer_price(offer).is_ok_and(|price| price <= max))
+    }
+
+    fn pick(&self, items: Vec<Dict>, wanted: i64) -> Option<Dict> {
+        items
+            .into_iter()
+            .find(|o| is_offer(o, wanted))
+            .filter(|o| self.within_price(o))
+    }
+
+    /// Refuse an offer gpu has no recent machine record for: name the filter
+    /// it fails when a search without the GPU RAM and price limits still
+    /// shows it. Blocks on the Vast CLI.
+    fn refuse_unknown(&self, mode: &str, gpu: Option<&str>, wanted: i64) -> Result<Error> {
+        let mut relaxed = self.clone();
+        relaxed.min_gpu_ram = None;
+        relaxed.max_price = None;
+        let all = self.search(&relaxed.query(mode, gpu))?;
+        match all.iter().find(|o| is_offer(o, wanted)) {
+            Some(offer) => self.refuse_failing(offer, mode, gpu, wanted),
+            None => Ok(Error::msg(format!(
+                "Offer {wanted} does not match the current search, and no recent gpu offers listing names it"
+            ))
+            .next(AGAIN)),
         }
     }
 
-    /// Why `--offer` is refused: gone from Vast, or the filters it fails,
-    /// read from the offer looked up by ID alone. Blocks on the Vast CLI.
-    fn refuse_offer(&self, mode: &str, gpu: Option<&str>, wanted: i64) -> Result<Error> {
-        let again =
-            "re-run gpu offers --provider vast with the same flags and pass a listed --offer ID.";
-        let all = offer_dicts(self.vast.offers(&format!("id={wanted}"), self.bid)?)?;
-        let Some(offer) = all.iter().find(|o| is_offer(o, wanted)) else {
-            return Ok(Error::status(
-                crate::error::ExitCode::NoCapacity,
-                format!("Offer {wanted} is no longer offered on Vast (rented or withdrawn)"),
+    /// Refuse an offer that its machine no longer has with these flags.
+    /// Blocks on the Vast CLI.
+    fn refuse_on_machine(
+        &self,
+        mode: &str,
+        gpu: Option<&str>,
+        wanted: i64,
+        machine: &str,
+        others: &[String],
+    ) -> Result<Error> {
+        let all = self.search(&format!("machine_id={machine}"))?;
+        if let Some(offer) = all.iter().find(|o| is_offer(o, wanted)) {
+            return self.refuse_failing(offer, mode, gpu, wanted);
+        }
+        let gone = crate::error::ExitCode::NoCapacity;
+        Ok(match others {
+            [] => Error::status(
+                gone,
+                format!("Offer {wanted} is no longer offered on Vast: its machine {machine} has no offer matching these flags"),
             )
-            .next(again));
-        };
+            .next(AGAIN),
+            [other, ..] => Error::status(
+                gone,
+                format!(
+                    "Offer {wanted} is no longer offered on Vast; its machine {machine} now matches as offer {}",
+                    others.join(", ")
+                ),
+            )
+            .next(format!("pass --offer {other}, or {AGAIN}")),
+        })
+    }
+
+    /// Refuse `offer`, which Vast still has, naming the filters it fails.
+    fn refuse_failing(
+        &self,
+        offer: &Dict,
+        mode: &str,
+        gpu: Option<&str>,
+        wanted: i64,
+    ) -> Result<Error> {
         let failed = self.failed_filters(offer, mode, gpu)?;
         if let [Failed::GpuRam(gb)] = failed[..] {
             return Ok(Error::msg(format!(
@@ -211,7 +285,7 @@ impl OfferSearch {
                 crate::error::ExitCode::OverMaxPrice,
                 format!("Offer {wanted} {text}"),
             )
-            .next(again));
+            .next(AGAIN));
         }
         let reasons: Vec<String> = failed.iter().map(|f| f.text(self)).collect();
         Ok(Error::msg(if reasons.is_empty() {
@@ -222,7 +296,7 @@ impl OfferSearch {
                 reasons.join("; ")
             )
         })
-        .next(again))
+        .next(AGAIN))
     }
 
     /// The filters `offer` fails, in query order.
@@ -316,6 +390,75 @@ impl OfferSearch {
     pub fn stats(&self, mode: &str) -> Result<Stats> {
         gpu_stats(&self.offers(mode, None)?)
     }
+}
+
+const AGAIN: &str =
+    "re-run gpu offers --provider vast with the same flags and pass a listed --offer ID.";
+
+/// How long a search's offer-to-machine record can name an `--offer`'s machine.
+const MACHINE_TTL: i64 = 6 * 3600;
+const MACHINES: &str = "vast_offer_machines.json";
+const MACHINES_CAP: usize = 20_000;
+
+/// Remember each offer's `machine_id`, so a later `--offer` can be searched
+/// for on its machine. Best effort: a failed write only loses the hint.
+fn record_machines(ctx: &crate::ctx::Ctx, items: &[Dict]) {
+    let now = ctx.clock.now().as_second();
+    let seen: Vec<(String, Value)> = items
+        .iter()
+        .filter_map(|o| {
+            let id = o.get("id").filter(|v| matches!(v, Value::Int(_)))?;
+            let machine = o.get("machine_id").filter(|v| matches!(v, Value::Int(_)))?;
+            Some((py_str(id), machine.clone()))
+        })
+        .collect();
+    if seen.is_empty() {
+        return;
+    }
+    let path = crate::cache::dir(&ctx.env).join(MACHINES);
+    let _ = crate::atomic_file::update(&path, |original| {
+        let mut kept: Vec<(String, Value, i64)> = std::str::from_utf8(original)
+            .ok()
+            .and_then(|text| crate::pyjson::loads(text).ok())
+            .and_then(|value| value.as_dict().cloned())
+            .map(|dict| {
+                dict.iter()
+                    .filter_map(|(id, entry)| {
+                        let entry = entry.as_list()?;
+                        let (Some(machine), Some(Value::Int(at))) = (entry.first(), entry.get(1))
+                        else {
+                            return None;
+                        };
+                        (now - at < MACHINE_TTL && !seen.iter().any(|(s, _)| s == id))
+                            .then(|| (id.clone(), machine.clone(), *at))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        kept.extend(
+            seen.iter()
+                .map(|(id, machine)| (id.clone(), machine.clone(), now)),
+        );
+        let skip = kept.len().saturating_sub(MACHINES_CAP);
+        let mut dict = Dict::new();
+        for (id, machine, at) in kept.into_iter().skip(skip) {
+            dict.insert(id, Value::List(vec![machine, Value::Int(at)]));
+        }
+        Ok(crate::pyjson::dumps(&Value::Dict(dict), None).into_bytes())
+    });
+}
+
+/// The machine a recent search showed `offer` on.
+fn known_machine(ctx: &crate::ctx::Ctx, offer: i64) -> Option<String> {
+    let path = crate::cache::dir(&ctx.env).join(MACHINES);
+    let value = crate::pyjson::loads(&std::fs::read_to_string(path).ok()?).ok()?;
+    let entry = value.as_dict()?.get(&offer.to_string())?.as_list()?.clone();
+    let (Some(machine @ Value::Int(_)), Some(Value::Int(at))) = (entry.first(), entry.get(1))
+    else {
+        return None;
+    };
+    let age = ctx.clock.now().as_second() - at;
+    (0..MACHINE_TTL).contains(&age).then(|| py_str(machine))
 }
 
 /// A filter an `--offer` offer fails.

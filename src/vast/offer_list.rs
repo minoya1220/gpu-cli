@@ -19,6 +19,8 @@ pub const DEFAULT_LIMIT: i64 = 20;
 /// One listed offer, in the units the launch commands report.
 struct Row {
     id: Value,
+    /// Stable across searches, unlike the offer ID.
+    machine_id: Value,
     gpu: String,
     num_gpus: Value,
     gpu_ram_gb: Option<f64>,
@@ -64,6 +66,7 @@ fn row(offer: &Dict, interruptible: bool) -> Result<Row> {
     };
     Ok(Row {
         id: field(offer, "id")?.clone(),
+        machine_id: offer.get("machine_id").cloned().unwrap_or(Value::Null),
         gpu: py_str(field(offer, "gpu_name")?),
         num_gpus: offer.get("num_gpus").cloned().unwrap_or(Value::Null),
         gpu_ram_gb: gpu_ram_gb(offer),
@@ -84,6 +87,7 @@ impl Row {
     fn json(&self) -> Value {
         let mut dict = Dict::new();
         dict.insert("id", self.id.clone());
+        dict.insert("machine_id", self.machine_id.clone());
         dict.insert("gpu", Value::str(&self.gpu));
         dict.insert("num_gpus", self.num_gpus.clone());
         dict.insert(
@@ -103,15 +107,19 @@ impl Row {
         Value::Dict(dict)
     }
 
-    fn cells(&self) -> [String; 8] {
+    fn cells(&self) -> [String; 9] {
         [
             py_str(&self.id),
+            match &self.machine_id {
+                Value::Null => "?".into(),
+                machine => py_str(machine),
+            },
             self.gpu.clone(),
             format!("x{}", py_str(&self.num_gpus)),
             self.gpu_ram_gb
                 .map_or_else(|| "? GB".into(), |gb| format!("{} GB", fixed(gb, 1))),
             self.price_per_hour
-                .map_or_else(|| "?".into(), crate::table::hourly),
+                .map_or_else(|| "?".into(), |price| format!("${}", fixed(price, 3))),
             percent(self.reliability, 1),
             self.verification.clone(),
             self.location.clone().unwrap_or_else(|| "?".into()),
@@ -203,15 +211,16 @@ pub fn list(ctx: &Ctx, flags: &OffersFlags, cfg: &Dict) -> Result<()> {
 
     let header = [
         "ID",
+        "Machine",
         "GPU",
         "N",
         "GPU RAM",
         if flags.interruptible {
-            "Min bid"
+            "Bid/hr"
         } else {
-            "Price"
+            "$/hr"
         },
-        "Reliable",
+        "Rel.",
         "Verification",
         "Location",
     ]
@@ -222,6 +231,7 @@ pub fn list(ctx: &Ctx, flags: &OffersFlags, cfg: &Dict) -> Result<()> {
     let lines = aligned_rows(
         &table,
         [
+            Column::Left,
             Column::Left,
             Column::Left,
             Column::Right,

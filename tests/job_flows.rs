@@ -703,8 +703,6 @@ esac
     let queries = std::fs::read_to_string(s.home.join("queries")).unwrap();
     let queries: Vec<&str> = queries.lines().collect();
     assert_eq!(queries.len(), 3, "{queries:?}");
-    // The launches look the listed offer up by ID with the listing's filters.
-    let named = format!("{} id=17", queries[0]);
-    assert!(queries[1..].iter().all(|q| *q == named), "{queries:?}");
+    assert!(queries.iter().all(|q| *q == queries[0]), "{queries:?}");
     assert!(!s.home.join("created").exists());
 }

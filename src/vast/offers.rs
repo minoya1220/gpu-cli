@@ -174,32 +174,53 @@ impl OfferSearch {
         Ok(items)
     }
 
-    /// The `--offer` offer, if it still matches the same flags. A fresh
-    /// search can show a different ID for a machine than the listing did, so
-    /// an offer missing from it is searched for again on its machine, known
-    /// from the recent searches. Vast ignores `id=` filters. Blocks on the
-    /// Vast CLI.
+    /// The `--offer` offer, or another offer on its machine that matches
+    /// the same flags. Vast ignores `id=` filters, and every search (a
+    /// machine search too) shows one offer per machine but varies which, so
+    /// a listed ID is often missing from the next search while still for
+    /// sale. An offer missing from a fresh search is searched for on its
+    /// machine, known from recent searches; when that search shows another
+    /// offer meeting every filter instead, that offer is launched and
+    /// reported as `offer_id` beside `offer_requested`. Blocks on the Vast CLI.
     fn named_offer(&self, mode: &str, gpu: Option<&str>, wanted: i64) -> Result<Dict> {
+        let ctx = &self.vast.ctx;
+        ctx.result("offer_requested", Value::Int(wanted));
         let query = self.query(mode, gpu);
         let items = self.search(&query)?;
-        update_gpu_cache(&self.vast.ctx.env, &items, None);
+        update_gpu_cache(&ctx.env, &items, None);
         if let Some(offer) = self.pick(items, wanted) {
+            ctx.result("offer_id", Value::Int(wanted));
             return Ok(offer);
         }
-        let Some(machine) = known_machine(&self.vast.ctx, wanted) else {
+        let Some(machine) = known_machine(ctx, wanted) else {
             return Err(self.refuse_unknown(mode, gpu, wanted)?);
         };
-        let on_machine = self.search(&format!("{query} machine_id={machine}"))?;
-        let others: Vec<String> = on_machine
-            .iter()
+        let mut on_machine: Vec<(f64, Dict)> = self
+            .search(&format!("{query} machine_id={machine}"))?
+            .into_iter()
             .filter(|o| self.within_price(o))
-            .filter_map(|o| o.get("id").map(py_str))
-            .filter(|id| *id != wanted.to_string())
+            .map(|o| (offer_price(&o).unwrap_or(f64::INFINITY), o))
             .collect();
-        if let Some(offer) = self.pick(on_machine, wanted) {
-            return Ok(offer);
+        stable_sort_by_key(&mut on_machine, |pair| pair.0);
+        let named = on_machine.iter().position(|(_, o)| is_offer(o, wanted));
+        let Some((_, offer)) = named
+            .or((!on_machine.is_empty()).then_some(0))
+            .map(|i| on_machine.swap_remove(i))
+        else {
+            return Err(self.refuse_on_machine(mode, gpu, wanted, &machine)?);
+        };
+        let launched = offer.get("id").cloned().unwrap_or(Value::Null);
+        if named.is_none() {
+            let note = format!(
+                "Offer {wanted} is not shown on machine {machine} now; using its offer {} there, which matches the same flags.",
+                py_str(&launched)
+            );
+            if !ctx.interactive() {
+                ctx.println(&note)?;
+            }
         }
-        Err(self.refuse_on_machine(mode, gpu, wanted, &machine, &others)?)
+        ctx.result("offer_id", launched);
+        Ok(offer)
     }
 
     fn within_price(&self, offer: &Dict) -> bool {
@@ -239,28 +260,16 @@ impl OfferSearch {
         gpu: Option<&str>,
         wanted: i64,
         machine: &str,
-        others: &[String],
     ) -> Result<Error> {
         let all = self.search(&format!("machine_id={machine}"))?;
         if let Some(offer) = all.iter().find(|o| is_offer(o, wanted)) {
             return self.refuse_failing(offer, mode, gpu, wanted);
         }
-        let gone = crate::error::ExitCode::NoCapacity;
-        Ok(match others {
-            [] => Error::status(
-                gone,
-                format!("Offer {wanted} is no longer offered on Vast: its machine {machine} has no offer matching these flags"),
-            )
-            .next(AGAIN),
-            [other, ..] => Error::status(
-                gone,
-                format!(
-                    "Offer {wanted} is no longer offered on Vast; its machine {machine} now matches as offer {}",
-                    others.join(", ")
-                ),
-            )
-            .next(format!("pass --offer {other}, or {AGAIN}")),
-        })
+        Ok(Error::status(
+            crate::error::ExitCode::NoCapacity,
+            format!("Offer {wanted} is no longer offered on Vast: its machine {machine} has no offer matching these flags"),
+        )
+        .next(AGAIN))
     }
 
     /// Refuse `offer`, which Vast still has, naming the filters it fails.

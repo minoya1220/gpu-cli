@@ -295,13 +295,19 @@ pub fn select_offer(ctx: &Ctx, offers: Vec<Dict>, args: &UpArgs) -> Result<Dict>
         }
     }
     if let Some(wanted) = args.offer {
+        // `OfferSearch::offers` returns just the named offer, or the offer
+        // on its machine that stands in for it.
         let wanted_value = Value::Int(wanted);
-        return offers
-            .into_iter()
-            .find(|o| o.get("id").is_some_and(|id| id.py_eq(&wanted_value)))
-            .ok_or_else(|| {
-                Error::msg(format!("Offer {wanted} does not match the current search"))
-            });
+        let named = offers
+            .iter()
+            .position(|o| o.get("id").is_some_and(|id| id.py_eq(&wanted_value)));
+        return match (named, offers.len()) {
+            (Some(i), _) => Ok(offers[i].clone()),
+            (None, 1) => Ok(offers[0].clone()),
+            _ => Err(Error::msg(format!(
+                "Offer {wanted} does not match the current search"
+            ))),
+        };
     }
     if args.yes {
         return Ok(displayed[0].clone());

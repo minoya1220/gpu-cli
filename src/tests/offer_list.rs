@@ -490,20 +490,35 @@ fn a_listed_offer_is_found_on_its_machine_when_a_fresh_search_shows_another_id()
     assert_eq!(launch(&["--offer", "8"]), 1);
     assert!(out(&ctx).contains("Offer 8 has 8.2 GB of GPU RAM, below --min-gpu-ram 15.0"));
 
-    // An ask gone from a machine that still matches under another ID.
+    // The named ask is not shown, but its machine still has an offer that
+    // meets every filter: that offer is launched and reported.
     remember(&ctx, "99", 2);
-    assert_eq!(launch(&["--offer", "99"]), 10);
-    let error = out(&ctx);
-    assert!(
-        error.contains(
-            "Offer 99 is no longer offered on Vast; its machine 2 now matches as offer 16, 17"
-        ),
-        "{error}"
+    assert_eq!(launch(&["--offer", "99"]), 0, "{}", out(&ctx));
+    let object = dict(&out(&ctx));
+    let result = object.get("result").unwrap().as_dict().unwrap();
+    assert_eq!(result.get("offer_requested"), Some(&Value::Int(99)));
+    assert_eq!(result.get("offer_id"), Some(&Value::Int(16)));
+    // The dry run's create request names the cheaper matching ask, 16.
+    assert_eq!(
+        result.get("request").unwrap().as_list().unwrap()[3],
+        Value::str("16")
     );
+    let human: Vec<&str> = up.iter().copied().filter(|a| *a != "--json").collect();
+    let mut args = human.clone();
+    args.extend(["--offer", "99"]);
+    assert_eq!(main(&ctx, &args), 0, "{}", err(&ctx));
+    let output = out(&ctx);
     assert!(
-        error.contains("pass --offer 16, or re-run gpu offers"),
-        "{error}"
+        output.contains("Offer 99 is not shown on machine 2 now; using its offer 16 there, which matches the same flags."),
+        "{output}"
     );
+    assert_eq!(super::cli::dry_run_request(&output)[3], "16");
+    // A named offer that is found keeps its ID in both fields.
+    assert_eq!(launch(&["--offer", "17"]), 0, "{}", out(&ctx));
+    let object = dict(&out(&ctx));
+    let result = object.get("result").unwrap().as_dict().unwrap();
+    assert_eq!(result.get("offer_requested"), Some(&Value::Int(17)));
+    assert_eq!(result.get("offer_id"), Some(&Value::Int(17)));
     // A machine with no matching ask left.
     remember(&ctx, "98", 777);
     assert_eq!(launch(&["--offer", "98"]), 10);

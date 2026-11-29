@@ -296,8 +296,11 @@ fn a_listed_offer_passes_the_launch_offer_check_with_the_same_flags() {
     assert_eq!(request[3], Value::str("16"));
     assert_eq!(result.get("price_per_hour"), Some(&Value::Float(0.09)));
     assert_eq!(result.get("gpu_ram_gb"), Some(&Value::Float(16.311)));
-    // The launch searched exactly the listed query.
-    assert_eq!(queries(&runner).pop().unwrap(), listed_query);
+    // The launch searched the listed query for that ID.
+    assert_eq!(
+        queries(&runner).pop().unwrap(),
+        format!("{listed_query} id=16")
+    );
     // An offer the same flags exclude is not listed and not accepted.
     let code = main(
         &ctx,
@@ -320,7 +323,15 @@ fn a_listed_offer_passes_the_launch_offer_check_with_the_same_flags() {
         ],
     );
     assert_eq!(code, 1);
-    assert!(err(&ctx).contains("Offer 7 does not match the current search"));
+    let error = err(&ctx);
+    assert!(
+        error.contains("Offer 7 does not match these flags: its host is unverified (pass --unverified to allow it)"),
+        "{error}"
+    );
+    assert!(
+        error.contains("re-run gpu offers --provider vast with the same flags"),
+        "{error}"
+    );
     assert!(runner.argvs().iter().all(|argv| argv[1] == "search"));
 }
 
@@ -362,4 +373,113 @@ fn amd_catalogs_refuse_vast_flags() {
         "{}",
         err(&ctx)
     );
+}
+
+/// Vast offer IDs are not stable between searches: this fake's broad search
+/// omits offer 16 although Vast still offers it, and answers only a search
+/// that names `id=16`, as a fresh search a moment after the listing can.
+fn unstable_vast() -> Arc<FakeRunner> {
+    FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
+        ["vastai", "search", "offers", query, ..] => {
+            let named = query
+                .split_whitespace()
+                .find_map(|term| term.strip_prefix("id="));
+            let offers: Vec<&str> = OFFERS
+                .iter()
+                .copied()
+                .filter(|offer| {
+                    let offer = dict(offer);
+                    let id = crate::pyfmt::py_str(offer.get("id").unwrap());
+                    match named {
+                        Some(named) => id == named,
+                        None => id != "16",
+                    }
+                })
+                .filter(|offer| {
+                    let offer = dict(offer);
+                    query.split_whitespace().all(|term| satisfies(&offer, term))
+                })
+                .collect();
+            ok(&format!("[{}]", offers.join(", ")))
+        }
+        _ => panic!("unexpected command: {:?}", cmd.argv),
+    })
+}
+
+#[test]
+fn offer_is_looked_up_by_id_even_when_a_fresh_search_omits_it() {
+    let t = TestEnv::new();
+    let runner = unstable_vast();
+    let ctx = t.ctx().runner(&runner).build();
+    let up = [
+        "up",
+        "--no-repo",
+        "--mode",
+        "container",
+        "--expire",
+        "2h",
+        "--gpu",
+        "RTX 5060 Ti",
+        "--min-gpu-ram",
+        "15",
+        "--dry-run",
+        "--json",
+    ];
+    // A fresh listing no longer shows 16 ...
+    assert_eq!(
+        search(&ctx, &["--gpu", "RTX 5060 Ti", "--unverified", "--json"]),
+        0
+    );
+    assert!(!ids(&listed(&ctx).1).contains(&16));
+    // ... but --offer 16 still launches it, checked against the same filters.
+    let mut args = up.to_vec();
+    args.extend(["--offer", "16"]);
+    assert_eq!(main(&ctx, &args), 0, "{}", err(&ctx));
+    let object = dict(&out(&ctx));
+    let result = object.get("result").unwrap().as_dict().unwrap();
+    assert_eq!(
+        result.get("request").unwrap().as_list().unwrap()[3],
+        Value::str("16")
+    );
+    assert!(queries(&runner)
+        .last()
+        .unwrap()
+        .ends_with(" gpu_name=RTX_5060_Ti gpu_ram>=15.0 id=16"));
+
+    // The direct lookup still applies every filter and names the failed ones.
+    let mut args = up.to_vec();
+    args.extend(["--offer", "16", "--max-price", "0.08"]);
+    assert_eq!(main(&ctx, &args), 11);
+    let error = out(&ctx);
+    assert!(
+        error.contains("Offer 16 costs $0.090/hr, above --max-price 0.08"),
+        "{error}"
+    );
+    assert!(
+        error.contains("re-run gpu offers --provider vast"),
+        "{error}"
+    );
+    let mut args = up.to_vec();
+    args.extend(["--offer", "16", "--num-gpus", "2", "--reliability", "0.999"]);
+    assert_eq!(main(&ctx, &args), 1);
+    let error = out(&ctx);
+    assert!(
+        error.contains("Offer 16 does not match these flags: it has 1 GPUs, not --num-gpus 2; its reliability 0.995 is below 0.999"),
+        "{error}"
+    );
+    // The GPU RAM refusal keeps its message.
+    let mut args = up.to_vec();
+    args.extend(["--offer", "8"]);
+    assert_eq!(main(&ctx, &args), 1);
+    assert!(out(&ctx).contains("Offer 8 has 8.2 GB of GPU RAM, below --min-gpu-ram 15.0"));
+    // An ID Vast no longer offers at all.
+    let mut args = up.to_vec();
+    args.extend(["--offer", "99"]);
+    assert_eq!(main(&ctx, &args), 10);
+    let error = out(&ctx);
+    assert!(
+        error.contains("Offer 99 is no longer offered on Vast (rented or withdrawn)"),
+        "{error}"
+    );
+    assert!(runner.argvs().iter().all(|argv| argv[1] == "search"));
 }

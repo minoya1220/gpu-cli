@@ -331,7 +331,7 @@ fn test_dry_run_launch_path_uses_mocked_api_and_exact_request() {
     let searches: Vec<String> = runner.argvs().into_iter().map(|a| a[3].clone()).collect();
     assert_eq!(
         searches,
-        ["external=false rentable=true verified=true num_gpus=1 reliability>=0.95 disk_space>=20 gpu_name=RTX_4090 dph<=0.5"]
+        ["external=false rentable=true verified=true num_gpus=1 reliability>=0.95 disk_space>=20 gpu_name=RTX_4090 dph<=0.5 id=42"]
     );
     assert!(!runner.argvs()[0].contains(&"--interruptible".to_string()));
     let output = out(&ctx);

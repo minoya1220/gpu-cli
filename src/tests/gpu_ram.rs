@@ -116,12 +116,12 @@ fn an_offer_below_the_minimum_is_refused_with_its_memory() {
     );
     assert_eq!(dry_run_offer(&out(&ctx)), "16");
 
-    // An ID that matches nothing keeps the existing message.
+    // An ID Vast no longer offers is reported as gone (no capacity).
     assert_eq!(
         main(&ctx, &up(&["--offer", "99", "--min-gpu-ram", "15"])),
-        1
+        10
     );
-    assert!(err(&ctx).contains("Offer 99 does not match the current search"));
+    assert!(err(&ctx).contains("Offer 99 is no longer offered on Vast"));
 }
 
 #[test]

@@ -17,7 +17,7 @@ use crate::pyjson::{Dict, Value};
 use crate::vast::Vast;
 
 pub const NO_OFFERS: &str =
-    "No matching offers found; try a different model, GPU count, reliability, or disk size";
+    "No matching offers found; try a different model, GPU count, GPU RAM, reliability, or disk size";
 pub const CATEGORY_ORDER: [&str; 7] = [
     "Datacenter Blackwell/Hopper",
     "Datacenter Ampere/Ada/older",
@@ -40,6 +40,10 @@ pub struct OfferSearch {
     vast: Vast,
     bid: bool,
     max_price: Option<f64>,
+    /// `--min-gpu-ram` in GB, as Vast's `gpu_ram` query takes it.
+    min_gpu_ram: Option<f64>,
+    /// `--offer`, to explain why a GPU RAM minimum leaves it out.
+    offer: Option<i64>,
     hide_deverified: bool,
     base: String,
     container_disk: String,
@@ -77,6 +81,8 @@ impl OfferSearch {
             vast,
             bid: args.interruptible,
             max_price: args.max_price,
+            min_gpu_ram: args.min_gpu_ram,
+            offer: args.offer,
             // An interactive offer choice shows unverified hosts but never deverified ones.
             hide_deverified: choosing_offer && !args.unverified,
             base: format!(
@@ -101,6 +107,9 @@ impl OfferSearch {
         if let Some(gpu) = gpu.filter(|g| !g.is_empty()) {
             query.push_str(&format!(" gpu_name={}", gpu.replace(' ', "_")));
         }
+        if let Some(gb) = self.min_gpu_ram {
+            query.push_str(&format!(" gpu_ram>={}", float_repr(gb)));
+        }
         if let Some(max_price) = self.max_price {
             let field = if self.bid { "min_bid" } else { "dph" };
             query.push_str(&format!(" {field}<={}", float_repr(max_price)));
@@ -111,11 +120,13 @@ impl OfferSearch {
     /// Matching offers, cheapest first. Blocks on the Vast CLI.
     pub fn offers(&self, mode: &str, gpu: Option<&str>) -> Result<Vec<Dict>> {
         let mut items = offer_dicts(self.vast.offers(&self.query(mode, gpu), self.bid)?)?;
+        self.check_offer_gpu_ram(mode, gpu, &items)?;
         // An empty price-filtered response does not distinguish capacity from
         // price. One read-only unpriced query supplies that distinction.
         if items.is_empty() && self.max_price.is_some() && !self.vast.ctx.interactive() {
             let mut unpriced = self.clone();
             unpriced.max_price = None;
+            unpriced.offer = None;
             if !unpriced.offers(mode, gpu)?.is_empty() {
                 return Err(over_max_price());
             }
@@ -143,6 +154,34 @@ impl OfferSearch {
         }
         stable_sort_by_key(&mut keyed, |pair| pair.0);
         Ok(keyed.into_iter().map(|(_, offer)| offer).collect())
+    }
+
+    /// Refuse an `--offer` that the search left out only because its GPU RAM
+    /// is below `--min-gpu-ram`, naming its memory. Blocks on the Vast CLI.
+    fn check_offer_gpu_ram(&self, mode: &str, gpu: Option<&str>, found: &[Dict]) -> Result<()> {
+        let (Some(wanted), Some(minimum)) = (self.offer, self.min_gpu_ram) else {
+            return Ok(());
+        };
+        let wanted_value = Value::Int(wanted);
+        let is_wanted = |o: &Dict| o.get("id").is_some_and(|id| id.py_eq(&wanted_value));
+        if found.iter().any(is_wanted) {
+            return Ok(());
+        }
+        let mut unfiltered = self.clone();
+        unfiltered.min_gpu_ram = None;
+        let all = offer_dicts(self.vast.offers(&unfiltered.query(mode, gpu), self.bid)?)?;
+        let Some(offer) = all.iter().find(|o| is_wanted(o)) else {
+            return Ok(());
+        };
+        match gpu_ram_gb(offer) {
+            Some(gb) if gb >= minimum => Ok(()),
+            gb => Err(Error::msg(format!(
+                "Offer {wanted} has {} of GPU RAM, below --min-gpu-ram {}",
+                gb.map_or_else(|| "an unknown amount".into(), gb_text),
+                float_repr(minimum)
+            ))
+            .next("choose an offer from the matching list, or lower --min-gpu-ram.")),
+        }
     }
 
     /// Cheapest hourly price and offer count per GPU model. Blocks on the Vast CLI.
@@ -216,6 +255,28 @@ pub fn gpu_stats(offers: &[Dict]) -> Result<Stats> {
     Ok(stats)
 }
 
+/// Memory per GPU in GB; Vast reports `gpu_ram` in MB and queries it in GB.
+pub fn gpu_ram_gb(offer: &Dict) -> Option<f64> {
+    offer
+        .get("gpu_ram")
+        .and_then(|value| py_float(value).ok())
+        .filter(|mb| mb.is_finite() && *mb >= 0.0)
+        .map(|mb| mb / 1000.0)
+}
+
+/// `gpu_ram_gb` for `--json`: a number, or null when the offer has none.
+pub fn gpu_ram_value(offer: &Dict) -> Value {
+    gpu_ram_gb(offer).map_or(Value::Null, Value::Float)
+}
+
+fn gb_text(gb: f64) -> String {
+    format!("{} GB", fixed(gb, 1))
+}
+
+fn gpu_ram_text(offer: &Dict) -> String {
+    gpu_ram_gb(offer).map_or_else(|| "? GB".into(), gb_text)
+}
+
 fn reliability(offer: &Dict) -> Result<f64> {
     offer_number(
         "reliability",
@@ -232,10 +293,11 @@ fn text_or(offer: &Dict, key: &str, default: &str) -> String {
 
 pub fn offer_label(offer: &Dict) -> Result<String> {
     Ok(format!(
-        "id={} {} x{} ${}/hr reliability={} location={} verification={}",
+        "id={} {} x{} gpu_ram={} ${}/hr reliability={} location={} verification={}",
         py_str(field(offer, "id")?),
         py_str(field(offer, "gpu_name")?),
         py_str(field(offer, "num_gpus")?),
+        gpu_ram_gb(offer).map_or_else(|| "?".into(), |gb| format!("{}GB", fixed(gb, 1))),
         fixed(offer_price(offer)?, 3),
         fixed(reliability(offer)?, 3),
         text_or(offer, "geolocation", "?"),
@@ -250,6 +312,7 @@ pub fn offer_rows(offers: &[Dict]) -> Result<Vec<String>> {
         .map(|offer| {
             Ok([
                 crate::table::hourly(offer_price(offer)?),
+                gpu_ram_text(offer),
                 format!("{:>6} reliable", percent(reliability(offer)?, 1)),
                 text_or(offer, "verification", "unknown"),
                 format!("id={}", py_str(field(offer, "id")?)),
@@ -260,6 +323,7 @@ pub fn offer_rows(offers: &[Dict]) -> Result<Vec<String>> {
     Ok(aligned_rows(
         &rows,
         [
+            Column::Right,
             Column::Right,
             Column::Plain,
             Column::Left,

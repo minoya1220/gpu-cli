@@ -426,6 +426,9 @@ pub struct UpFlags {
     /// Number of GPUs per instance (at least 1)
     #[arg(long, default_value_t = 1, allow_negative_numbers = true)]
     pub num_gpus: i64,
+    /// Vast: minimum memory per GPU in GB, e.g. 15 to skip 8 GB cards of a model
+    #[arg(long, value_name = "GB", allow_negative_numbers = true)]
+    pub min_gpu_ram: Option<f64>,
     /// Maximum total compute price in USD per hour
     #[arg(long, allow_negative_numbers = true)]
     pub max_price: Option<f64>,
@@ -505,6 +508,9 @@ pub struct RunFlags {
     /// Number of GPUs per instance (at least 1)
     #[arg(long, default_value_t = 1, allow_negative_numbers = true)]
     pub num_gpus: i64,
+    /// Vast: minimum memory per GPU in GB, e.g. 15 to skip 8 GB cards of a model
+    #[arg(long, value_name = "GB", allow_negative_numbers = true)]
+    pub min_gpu_ram: Option<f64>,
     /// Maximum total compute price in USD per hour
     #[arg(long, allow_negative_numbers = true)]
     pub max_price: Option<f64>,

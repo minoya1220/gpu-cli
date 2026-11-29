@@ -8,6 +8,7 @@ mod expiry;
 mod expiry_launch;
 mod gcp;
 mod gcp_prices;
+mod gpu_ram;
 mod instances;
 mod lifecycle;
 mod listing;

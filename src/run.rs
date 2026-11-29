@@ -239,6 +239,7 @@ impl From<&RunFlags> for UpArgs {
             mode: Some("container".into()),
             gpu: flags.gpu.clone(),
             num_gpus: flags.num_gpus,
+            min_gpu_ram: flags.min_gpu_ram,
             max_price: flags.max_price,
             offer: flags.offer,
             disk: flags.disk,
@@ -714,7 +715,10 @@ fn select_backend(
         Box::new(crate::modal::ModalBackend::new(None))
     } else {
         match choose(ctx, flags, &job.cfg, &job.args)? {
-            Selection::Vast(offer) => Box::new(crate::vast::run::VastBackend::new(offer)),
+            Selection::Vast(offer) => {
+                ctx.result("gpu_ram_gb", crate::vast::offers::gpu_ram_value(&offer));
+                Box::new(crate::vast::run::VastBackend::new(offer))
+            }
             Selection::Modal(name, rates) => {
                 selected.provider = Some(Provider::Modal);
                 selected.gpu = Some(name);

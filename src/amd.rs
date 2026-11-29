@@ -321,6 +321,7 @@ pub fn validate_up(flags: &UpFlags) -> Result<()> {
     if flags.tpu_flags()
         || flags.interruptible
         || flags.offer.is_some()
+        || flags.min_gpu_ram.is_some()
         || flags.reliability.is_some()
         || flags.unverified
     {
@@ -866,6 +867,7 @@ pub fn validate_run(flags: &RunFlags) -> Result<()> {
     }
     validate_gpu(flags.gpu.as_deref(), flags.num_gpus)?;
     if flags.offer.is_some()
+        || flags.min_gpu_ram.is_some()
         || flags.reliability.is_some()
         || flags.unverified
         || flags.cpu.is_some()

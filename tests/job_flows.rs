@@ -587,3 +587,53 @@ fn unknown_and_damaged_job_ids_are_clear_errors() {
         1
     );
 }
+
+#[test]
+fn start_and_run_search_with_the_gpu_ram_minimum_and_report_the_offer_memory() {
+    let s = sandbox();
+    // Vast filters `gpu_ram>=GB` itself; this stub records each query and
+    // answers with the 8 GB card only when no minimum excludes it.
+    s.stub(
+        "vastai",
+        r#"#!/bin/sh
+case "$1 $2" in
+ 'search offers') printf '%s\n' "$3" >>"$HOME/queries"
+   case "$3" in
+    *gpu_ram\>=15.0*) printf '[{"id":16,"gpu_name":"RTX 5060 Ti","gpu_ram":16311,"dph_total":0.09,"num_gpus":1,"reliability":0.99}]\n';;
+    *) printf '[{"id":8,"gpu_name":"RTX 5060 Ti","gpu_ram":8151,"dph_total":0.05,"num_gpus":1,"reliability":0.99}]\n';;
+   esac;;
+ *) exit 97;;
+esac
+"#,
+    );
+    for command in [&["job", "start"][..], &["run"]] {
+        let mut args = command.to_vec();
+        args.extend_from_slice(&[
+            "--gpu",
+            "RTX 5060 Ti",
+            "--min-gpu-ram",
+            "15",
+            "--expire",
+            "30m",
+            "--dry-run",
+            "--json",
+            "--",
+            "true",
+        ]);
+        let out = gpu(&s, &args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let result = result(&out);
+        assert_eq!(result.get("gpu_ram_gb"), Some(&Value::Float(16.311)));
+        let request = result.get("request").unwrap().as_list().unwrap();
+        assert_eq!(request[3], Value::str("16"));
+    }
+    let queries = std::fs::read_to_string(s.home.join("queries")).unwrap();
+    assert_eq!(queries.lines().count(), 2, "{queries}");
+    assert!(queries
+        .lines()
+        .all(|q| q.ends_with(" gpu_name=RTX_5060_Ti gpu_ram>=15.0")));
+}

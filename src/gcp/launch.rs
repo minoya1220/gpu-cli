@@ -108,6 +108,7 @@ fn reject_vast_flags(args: &crate::launch::UpArgs) -> Result<()> {
         || args.max_price.is_some()
         || args.interruptible
         || args.offer.is_some()
+        || args.min_gpu_ram.is_some()
         || args.disk.is_some()
         || args.reliability.is_some()
         || args.unverified

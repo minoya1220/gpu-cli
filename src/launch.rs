@@ -63,6 +63,8 @@ pub struct UpArgs {
     pub mode: Option<String>,
     pub gpu: Option<String>,
     pub num_gpus: i64,
+    /// Minimum memory per GPU in GB (Vast's `gpu_ram`).
+    pub min_gpu_ram: Option<f64>,
     pub max_price: Option<f64>,
     pub interruptible: bool,
     pub offer: Option<i64>,
@@ -87,6 +89,7 @@ impl From<&crate::cli::UpFlags> for UpArgs {
             mode: flags.mode.clone(),
             gpu: flags.gpu.clone(),
             num_gpus: flags.num_gpus,
+            min_gpu_ram: flags.min_gpu_ram,
             max_price: flags.max_price,
             interruptible: flags.interruptible,
             offer: flags.offer,
@@ -124,6 +127,12 @@ pub fn validate_launch_args(args: &UpArgs) -> Result<()> {
         return Err(Error::usage("--disk must be at least 1"));
     }
     check_max_price(args.max_price)?;
+    if args
+        .min_gpu_ram
+        .is_some_and(|gb| !gb.is_finite() || gb <= 0.0)
+    {
+        return Err(Error::usage("--min-gpu-ram must be greater than 0 (GB)"));
+    }
     if args.reliability.is_some_and(|r| !(0.0..=1.0).contains(&r)) {
         return Err(Error::usage("--reliability must be between 0 and 1"));
     }
@@ -280,7 +289,7 @@ pub fn select_offer(ctx: &Ctx, offers: Vec<Dict>, args: &UpArgs) -> Result<Dict>
         labels.push(offer_label(offer)?);
     }
     if args.offer.is_some() || args.yes {
-        ctx.println("Matching offers (hourly, reliability, location, verification):")?;
+        ctx.println("Matching offers (GPU RAM, hourly, reliability, location, verification):")?;
         for (n, label) in labels.iter().enumerate() {
             ctx.println(&format!("{}. {label}", n + 1))?;
         }
@@ -537,6 +546,7 @@ fn launch_offer(
     let rate = rate.is_finite().then_some(rate);
     let budget = crate::guardrails::spending(ctx, cfg, rate, deadline)?;
     planned_result(ctx, crate::provider::Provider::Vast, None, rate, deadline);
+    ctx.result("gpu_ram_gb", crate::vast::offers::gpu_ram_value(&offer));
     if args.dry_run {
         crate::guardrails::dry_run_budget(ctx, cfg)?;
         ctx.result("request", Value::List(request.clone()));

@@ -276,6 +276,7 @@ fn python_offer_queries() {
             unverified: row.get("unverified") == Some(&Value::Bool(true)),
             reliability: number("reliability"),
             num_gpus: 2,
+            min_gpu_ram: number("min_gpu_ram"),
             disk: number("disk").map(|d| d as i64),
             ..UpArgs::default()
         };

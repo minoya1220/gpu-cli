@@ -1,0 +1,365 @@
+//! `gpu offers --provider vast`: the filtered offer list. The fake `vastai`
+//! applies the query terms gpu sends as Vast does (GB in `gpu_ram>=`, MB in the
+//! offers), so an ID from the list can be checked against a launch's `--offer`
+//! search with the same flags. Nothing can rent: any other command panics.
+use crate::pyjson::{Dict, Value};
+use crate::testing::*;
+use std::sync::Arc;
+
+/// Deliberately not in price order; gpu sorts them as a launch does.
+const OFFERS: &[&str] = &[
+    r#"{"id": 24, "gpu_name": "RTX 4090", "num_gpus": 1, "gpu_ram": 24564, "dph_total": 0.30, "min_bid": 0.20, "reliability": 0.999, "geolocation": "Norway, NO", "verification": "verified"}"#,
+    r#"{"id": 16, "gpu_name": "RTX 5060 Ti", "num_gpus": 1, "gpu_ram": 16311, "dph_total": 0.09, "min_bid": 0.05, "reliability": 0.995, "geolocation": "Quebec, CA", "verification": "verified"}"#,
+    r#"{"id": 8, "gpu_name": "RTX 5060 Ti", "num_gpus": 1, "gpu_ram": 8151, "dph_total": 0.05, "min_bid": 0.03, "reliability": 0.999, "geolocation": "Texas, US", "verification": "verified"}"#,
+    r#"{"id": 7, "gpu_name": "RTX 5060 Ti", "num_gpus": 1, "gpu_ram": 16311, "dph_total": 0.07, "min_bid": 0.04, "reliability": 0.97, "verification": "unverified"}"#,
+    r#"{"id": 2, "gpu_name": "RTX 4090", "num_gpus": 2, "gpu_ram": 24564, "dph_total": 0.60, "min_bid": 0.40, "reliability": 0.99, "geolocation": "Utah, US", "verification": "verified"}"#,
+];
+
+fn number(offer: &Dict, key: &str) -> f64 {
+    crate::pyfmt::py_float(offer.get(key).unwrap()).unwrap()
+}
+
+/// Whether `offer` satisfies one query term, as Vast reads it.
+fn satisfies(offer: &Dict, term: &str) -> bool {
+    if let Some(name) = term.strip_prefix("gpu_name=") {
+        return offer.get("gpu_name") == Some(&Value::str(name.replace('_', " ")));
+    }
+    if let Some(n) = term.strip_prefix("num_gpus=") {
+        return number(offer, "num_gpus") == n.parse::<f64>().unwrap();
+    }
+    if let Some(gb) = term.strip_prefix("gpu_ram>=") {
+        return number(offer, "gpu_ram") >= gb.parse::<f64>().unwrap() * 1000.0;
+    }
+    if let Some(price) = term.strip_prefix("dph<=") {
+        return number(offer, "dph_total") <= price.parse::<f64>().unwrap();
+    }
+    if let Some(price) = term.strip_prefix("min_bid<=") {
+        return number(offer, "min_bid") <= price.parse::<f64>().unwrap();
+    }
+    if let Some(r) = term.strip_prefix("reliability>=") {
+        return number(offer, "reliability") >= r.parse::<f64>().unwrap();
+    }
+    if term == "verified=true" {
+        return offer.get("verification") == Some(&Value::str("verified"));
+    }
+    true
+}
+
+fn fake_vast() -> Arc<FakeRunner> {
+    FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
+        ["vastai", "search", "offers", query, ..] => {
+            let offers: Vec<&str> = OFFERS
+                .iter()
+                .copied()
+                .filter(|offer| {
+                    let offer = dict(offer);
+                    query.split_whitespace().all(|term| satisfies(&offer, term))
+                })
+                .collect();
+            ok(&format!("[{}]", offers.join(", ")))
+        }
+        _ => panic!("unexpected command: {:?}", cmd.argv),
+    })
+}
+
+fn search(ctx: &crate::ctx::Ctx, extra: &[&str]) -> i32 {
+    let mut args = vec!["offers", "--provider", "vast"];
+    args.extend_from_slice(extra);
+    main(ctx, &args)
+}
+
+fn queries(runner: &FakeRunner) -> Vec<String> {
+    runner
+        .argvs()
+        .into_iter()
+        .filter(|argv| argv[1] == "search")
+        .map(|argv| argv[3].clone())
+        .collect()
+}
+
+fn listed(ctx: &crate::ctx::Ctx) -> (Dict, Vec<Dict>) {
+    let object = dict(&out(ctx));
+    assert_eq!(object.get("command"), Some(&Value::str("offers")));
+    assert_eq!(object.get("ok"), Some(&Value::Bool(true)));
+    let result = object.get("result").unwrap().as_dict().unwrap().clone();
+    let offers = result
+        .get("offers")
+        .unwrap()
+        .as_list()
+        .unwrap()
+        .iter()
+        .map(|o| o.as_dict().unwrap().clone())
+        .collect();
+    (result, offers)
+}
+
+fn ids(offers: &[Dict]) -> Vec<i64> {
+    offers
+        .iter()
+        .map(|o| match o.get("id") {
+            Some(Value::Int(id)) => *id,
+            other => panic!("id {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn every_launch_filter_reaches_the_vast_query() {
+    let t = TestEnv::new();
+    let runner = fake_vast();
+    let ctx = t.ctx().runner(&runner).build();
+    let code = search(
+        &ctx,
+        &[
+            "--gpu",
+            "RTX 4090",
+            "--num-gpus",
+            "2",
+            "--min-gpu-ram",
+            "20",
+            "--max-price",
+            "0.7",
+            "--disk",
+            "55",
+            "--reliability",
+            "0.98",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{}", err(&ctx));
+    assert_eq!(
+        queries(&runner),
+        ["external=false rentable=true verified=true num_gpus=2 reliability>=0.98 disk_space>=55 gpu_name=RTX_4090 gpu_ram>=20.0 dph<=0.7"]
+    );
+    let (result, offers) = listed(&ctx);
+    assert_eq!(ids(&offers), [2]);
+    assert_eq!(result.get("query"), Some(&Value::str(&queries(&runner)[0])));
+
+    // --unverified drops verified=true; --mode vm and --interruptible change
+    // the disk default, vms_enabled and the price field exactly as gpu up does.
+    let code = search(
+        &ctx,
+        &[
+            "--unverified",
+            "--mode",
+            "vm",
+            "--interruptible",
+            "--max-price",
+            "0.1",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{}", err(&ctx));
+    let query = queries(&runner).pop().unwrap();
+    assert!(!query.contains("verified=true"), "{query}");
+    assert!(query.contains(" vms_enabled=true"), "{query}");
+    assert!(query.ends_with(" min_bid<=0.1"), "{query}");
+    let argv = runner.argvs().pop().unwrap();
+    assert!(argv.contains(&"--interruptible".to_string()), "{argv:?}");
+}
+
+#[test]
+fn without_gpu_every_model_is_listed_cheapest_first_with_the_json_shape() {
+    let t = TestEnv::new();
+    let runner = fake_vast();
+    let ctx = t.ctx().runner(&runner).build();
+    assert_eq!(search(&ctx, &["--json"]), 0, "{}", err(&ctx));
+    assert!(!queries(&runner)[0].contains("gpu_name"));
+    let (result, offers) = listed(&ctx);
+    assert_eq!(result.get("provider"), Some(&Value::str("vast")));
+    assert_eq!(result.get("mode"), Some(&Value::str("container")));
+    assert_eq!(result.get("matched"), Some(&Value::Int(3)));
+    // As in a flag launch, the unverified offer 7 is left out, and the
+    // two-GPU offer 2 needs --num-gpus 2.
+    assert_eq!(ids(&offers), [8, 16, 24]);
+    let first = &offers[0];
+    let keys: Vec<&str> = first.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            "id",
+            "gpu",
+            "num_gpus",
+            "gpu_ram_gb",
+            "price_per_hour",
+            "reliability",
+            "verification",
+            "location"
+        ]
+    );
+    assert_eq!(first.get("gpu"), Some(&Value::str("RTX 5060 Ti")));
+    assert_eq!(first.get("num_gpus"), Some(&Value::Int(1)));
+    assert_eq!(first.get("gpu_ram_gb"), Some(&Value::Float(8.151)));
+    assert_eq!(first.get("price_per_hour"), Some(&Value::Float(0.05)));
+    assert_eq!(first.get("reliability"), Some(&Value::Float(0.999)));
+    assert_eq!(first.get("verification"), Some(&Value::str("verified")));
+    assert_eq!(first.get("location"), Some(&Value::str("Texas, US")));
+
+    // --unverified includes offer 7, whose missing location is null.
+    assert_eq!(search(&ctx, &["--unverified", "--json"]), 0);
+    let (_, offers) = listed(&ctx);
+    assert_eq!(ids(&offers), [8, 7, 16, 24]);
+    assert_eq!(offers[1].get("location"), Some(&Value::Null));
+}
+
+#[test]
+fn limit_caps_rows_and_sort_reorders_them() {
+    let t = TestEnv::new();
+    let runner = fake_vast();
+    let ctx = t.ctx().runner(&runner).build();
+    assert_eq!(search(&ctx, &["--limit", "2", "--json"]), 0);
+    let (result, offers) = listed(&ctx);
+    assert_eq!(ids(&offers), [8, 16]);
+    assert_eq!(result.get("matched"), Some(&Value::Int(3)));
+
+    // Highest first; ties keep the cheapest first.
+    assert_eq!(search(&ctx, &["--sort", "gpu-ram", "--json"]), 0);
+    assert_eq!(ids(&listed(&ctx).1), [24, 16, 8]);
+    assert_eq!(search(&ctx, &["--sort", "reliability", "--json"]), 0);
+    assert_eq!(ids(&listed(&ctx).1), [8, 24, 16]);
+    assert_eq!(search(&ctx, &["--sort", "price", "--json"]), 0);
+    assert_eq!(ids(&listed(&ctx).1), [8, 16, 24]);
+
+    // --interruptible reports and sorts by the minimum bid, as a launch prices it.
+    assert_eq!(search(&ctx, &["--interruptible", "--json"]), 0);
+    let offers = listed(&ctx).1;
+    assert_eq!(offers[0].get("price_per_hour"), Some(&Value::Float(0.03)));
+
+    for bad in ["0", "-3"] {
+        assert_eq!(search(&ctx, &["--limit", bad]), 2, "{bad}");
+        assert!(err(&ctx).contains("--limit must be at least 1"));
+    }
+    assert_eq!(search(&ctx, &["--num-gpus", "0"]), 2);
+    assert!(err(&ctx).contains("--num-gpus must be at least 1"));
+    assert_eq!(search(&ctx, &["--min-gpu-ram", "0"]), 2);
+    assert!(err(&ctx).contains("--min-gpu-ram must be greater than 0"));
+}
+
+#[test]
+fn the_table_fits_a_terminal_and_names_the_launch() {
+    let t = TestEnv::new();
+    let runner = fake_vast();
+    let ctx = t.ctx().runner(&runner).build();
+    assert_eq!(
+        search(&ctx, &["--gpu", "RTX 5060 Ti", "--min-gpu-ram", "15"]),
+        0,
+        "{}",
+        err(&ctx)
+    );
+    let output = out(&ctx);
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(
+        lines[..3],
+        [
+            "ID  GPU           N  GPU RAM      Price  Reliable  Verification  Location",
+            "16  RTX 5060 Ti  x1  16.3 GB  $0.090/hr     99.5%  verified      Quebec, CA",
+            "1 of 1 matching offer.",
+        ]
+    );
+    assert!(lines
+        .iter()
+        .all(|line| line.chars().count() <= 80 || line.starts_with("Next:")));
+    assert_eq!(
+        lines[3],
+        "Next: gpu run --gpu 'RTX 5060 Ti' --offer 16 --min-gpu-ram 15.0 --expire 30m --yes -- COMMAND (gpu job start takes the same flags; gpu up adds --mode container)"
+    );
+}
+
+#[test]
+fn a_listed_offer_passes_the_launch_offer_check_with_the_same_flags() {
+    let t = TestEnv::new();
+    let runner = fake_vast();
+    let ctx = t.ctx().runner(&runner).build();
+    let filters = ["--min-gpu-ram", "15", "--max-price", "0.5"];
+    let mut args = filters.to_vec();
+    args.extend(["--gpu", "RTX 5060 Ti", "--json"]);
+    assert_eq!(search(&ctx, &args), 0, "{}", err(&ctx));
+    let (_, offers) = listed(&ctx);
+    assert_eq!(ids(&offers), [16]);
+    let listed_query = queries(&runner).pop().unwrap();
+
+    // gpu run and gpu job start are checked across processes in tests/job_flows.rs.
+    let mut args = vec!["up", "--no-repo", "--mode", "container", "--expire", "2h"];
+    args.extend(filters);
+    args.extend([
+        "--gpu",
+        "RTX 5060 Ti",
+        "--offer",
+        "16",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(main(&ctx, &args), 0, "{}", err(&ctx));
+    let object = dict(&out(&ctx));
+    let result = object.get("result").unwrap().as_dict().unwrap();
+    let request = result.get("request").unwrap().as_list().unwrap();
+    assert_eq!(request[3], Value::str("16"));
+    assert_eq!(result.get("price_per_hour"), Some(&Value::Float(0.09)));
+    assert_eq!(result.get("gpu_ram_gb"), Some(&Value::Float(16.311)));
+    // The launch searched exactly the listed query.
+    assert_eq!(queries(&runner).pop().unwrap(), listed_query);
+    // An offer the same flags exclude is not listed and not accepted.
+    let code = main(
+        &ctx,
+        &[
+            "up",
+            "--no-repo",
+            "--mode",
+            "container",
+            "--expire",
+            "2h",
+            "--gpu",
+            "RTX 5060 Ti",
+            "--min-gpu-ram",
+            "15",
+            "--max-price",
+            "0.5",
+            "--offer",
+            "7",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(code, 1);
+    assert!(err(&ctx).contains("Offer 7 does not match the current search"));
+    assert!(runner.argvs().iter().all(|argv| argv[1] == "search"));
+}
+
+#[test]
+fn no_match_exits_like_the_launch_would() {
+    let t = TestEnv::new();
+    let runner = fake_vast();
+    let ctx = t.ctx().runner(&runner).build();
+    assert_eq!(search(&ctx, &["--gpu", "H100 SXM", "--json"]), 10);
+    let object = dict(&out(&ctx));
+    assert_eq!(object.get("ok"), Some(&Value::Bool(false)));
+    // Offers exist, but all above --max-price.
+    assert_eq!(
+        search(&ctx, &["--gpu", "RTX 4090", "--max-price", "0.01"]),
+        11
+    );
+    assert!(err(&ctx).contains("Offers exceed --max-price"));
+}
+
+#[test]
+fn amd_catalogs_refuse_vast_flags() {
+    let t = TestEnv::new();
+    let ctx = t.ctx().runner(&FakeRunner::forbid()).build();
+    let code = main(
+        &ctx,
+        &[
+            "offers",
+            "--provider",
+            "runpod",
+            "--gpu",
+            "MI300X",
+            "--limit",
+            "3",
+        ],
+    );
+    assert_eq!(code, 2);
+    assert!(
+        err(&ctx).contains("--gpu, --limit are Vast-only; AMD catalogs take only --provider."),
+        "{}",
+        err(&ctx)
+    );
+}

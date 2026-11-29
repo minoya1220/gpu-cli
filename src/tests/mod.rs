@@ -13,6 +13,7 @@ mod instances;
 mod lifecycle;
 mod listing;
 mod not_found;
+mod offer_list;
 mod owner;
 mod picker;
 mod properties;

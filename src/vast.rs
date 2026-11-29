@@ -3,6 +3,7 @@
 pub(crate) mod billing;
 pub mod expiry;
 pub(crate) mod instance;
+pub(crate) mod offer_list;
 pub mod offers;
 pub(crate) mod run;
 pub(crate) mod ssh_config;

@@ -42,9 +42,14 @@ pub struct OfferSearch {
     max_price: Option<f64>,
     /// `--min-gpu-ram` in GB, as Vast's `gpu_ram` query takes it.
     min_gpu_ram: Option<f64>,
-    /// `--offer`, to explain why a GPU RAM minimum leaves it out.
+    /// `--offer`. Vast's offer IDs are not stable between two searches, so
+    /// one missing from a fresh search is looked for on its machine.
     offer: Option<i64>,
     hide_deverified: bool,
+    /// The structured filters in `base`, to name the one an `--offer` fails.
+    num_gpus: i64,
+    reliability: String,
+    verified_only: bool,
     base: String,
     container_disk: String,
     vm_disk: String,
@@ -85,6 +90,9 @@ impl OfferSearch {
             offer: args.offer,
             // An interactive offer choice shows unverified hosts but never deverified ones.
             hide_deverified: choosing_offer && !args.unverified,
+            num_gpus: args.num_gpus,
+            reliability: reliability.clone(),
+            verified_only: !verified.is_empty(),
             base: format!(
                 "external=false rentable=true{verified} num_gpus={} reliability>={reliability}",
                 args.num_gpus
@@ -117,10 +125,13 @@ impl OfferSearch {
         query
     }
 
-    /// Matching offers, cheapest first. Blocks on the Vast CLI.
+    /// Matching offers, cheapest first; with `--offer`, just that offer.
+    /// Blocks on the Vast CLI.
     pub fn offers(&self, mode: &str, gpu: Option<&str>) -> Result<Vec<Dict>> {
-        let mut items = offer_dicts(self.vast.offers(&self.query(mode, gpu), self.bid)?)?;
-        self.check_offer_gpu_ram(mode, gpu, &items)?;
+        if let Some(wanted) = self.offer {
+            return self.named_offer(mode, gpu, wanted).map(|offer| vec![offer]);
+        }
+        let mut items = self.search(&self.query(mode, gpu))?;
         // An empty price-filtered response does not distinguish capacity from
         // price. One read-only unpriced query supplies that distinction.
         if items.is_empty() && self.max_price.is_some() && !self.vast.ctx.interactive() {
@@ -156,38 +167,334 @@ impl OfferSearch {
         Ok(keyed.into_iter().map(|(_, offer)| offer).collect())
     }
 
-    /// Refuse an `--offer` that the search left out only because its GPU RAM
-    /// is below `--min-gpu-ram`, naming its memory. Blocks on the Vast CLI.
-    fn check_offer_gpu_ram(&self, mode: &str, gpu: Option<&str>, found: &[Dict]) -> Result<()> {
-        let (Some(wanted), Some(minimum)) = (self.offer, self.min_gpu_ram) else {
-            return Ok(());
-        };
-        let wanted_value = Value::Int(wanted);
-        let is_wanted = |o: &Dict| o.get("id").is_some_and(|id| id.py_eq(&wanted_value));
-        if found.iter().any(is_wanted) {
-            return Ok(());
+    /// Offer dicts for one query; records each offer's machine and model.
+    fn search(&self, query: &str) -> Result<Vec<Dict>> {
+        let items = offer_dicts(self.vast.offers(query, self.bid)?)?;
+        record_machines(&self.vast.ctx, &items);
+        Ok(items)
+    }
+
+    /// The `--offer` offer, or another offer on its machine that matches
+    /// the same flags. Vast ignores `id=` filters, and every search (a
+    /// machine search too) shows one offer per machine but varies which, so
+    /// a listed ID is often missing from the next search while still for
+    /// sale. An offer missing from a fresh search is searched for on its
+    /// machine, known from recent searches; when that search shows another
+    /// offer meeting every filter instead, that offer is launched and
+    /// reported as `offer_id` beside `offer_requested`. Blocks on the Vast CLI.
+    fn named_offer(&self, mode: &str, gpu: Option<&str>, wanted: i64) -> Result<Dict> {
+        let ctx = &self.vast.ctx;
+        ctx.result("offer_requested", Value::Int(wanted));
+        let query = self.query(mode, gpu);
+        let items = self.search(&query)?;
+        update_gpu_cache(&ctx.env, &items, None);
+        if let Some(offer) = self.pick(items, wanted) {
+            ctx.result("offer_id", Value::Int(wanted));
+            return Ok(offer);
         }
-        let mut unfiltered = self.clone();
-        unfiltered.min_gpu_ram = None;
-        let all = offer_dicts(self.vast.offers(&unfiltered.query(mode, gpu), self.bid)?)?;
-        let Some(offer) = all.iter().find(|o| is_wanted(o)) else {
-            return Ok(());
+        let Some(machine) = known_machine(ctx, wanted) else {
+            return Err(self.refuse_unknown(mode, gpu, wanted)?);
         };
-        match gpu_ram_gb(offer) {
-            Some(gb) if gb >= minimum => Ok(()),
-            gb => Err(Error::msg(format!(
+        let mut on_machine: Vec<(f64, Dict)> = self
+            .search(&format!("{query} machine_id={machine}"))?
+            .into_iter()
+            .filter(|o| self.within_price(o))
+            .map(|o| (offer_price(&o).unwrap_or(f64::INFINITY), o))
+            .collect();
+        stable_sort_by_key(&mut on_machine, |pair| pair.0);
+        let named = on_machine.iter().position(|(_, o)| is_offer(o, wanted));
+        let Some((_, offer)) = named
+            .or((!on_machine.is_empty()).then_some(0))
+            .map(|i| on_machine.swap_remove(i))
+        else {
+            return Err(self.refuse_on_machine(mode, gpu, wanted, &machine)?);
+        };
+        let launched = offer.get("id").cloned().unwrap_or(Value::Null);
+        if named.is_none() {
+            let note = format!(
+                "Offer {wanted} is not shown on machine {machine} now; using its offer {} there, which matches the same flags.",
+                py_str(&launched)
+            );
+            if !ctx.interactive() {
+                ctx.println(&note)?;
+            }
+        }
+        ctx.result("offer_id", launched);
+        Ok(offer)
+    }
+
+    fn within_price(&self, offer: &Dict) -> bool {
+        self.max_price
+            .is_none_or(|max| offer_price(offer).is_ok_and(|price| price <= max))
+    }
+
+    fn pick(&self, items: Vec<Dict>, wanted: i64) -> Option<Dict> {
+        items
+            .into_iter()
+            .find(|o| is_offer(o, wanted))
+            .filter(|o| self.within_price(o))
+    }
+
+    /// Refuse an offer gpu has no recent machine record for: name the filter
+    /// it fails when a search without the GPU RAM and price limits still
+    /// shows it. Blocks on the Vast CLI.
+    fn refuse_unknown(&self, mode: &str, gpu: Option<&str>, wanted: i64) -> Result<Error> {
+        let mut relaxed = self.clone();
+        relaxed.min_gpu_ram = None;
+        relaxed.max_price = None;
+        let all = self.search(&relaxed.query(mode, gpu))?;
+        match all.iter().find(|o| is_offer(o, wanted)) {
+            Some(offer) => self.refuse_failing(offer, mode, gpu, wanted),
+            None => Ok(Error::msg(format!(
+                "Offer {wanted} does not match the current search, and no recent gpu offers listing names it"
+            ))
+            .next(AGAIN)),
+        }
+    }
+
+    /// Refuse an offer that its machine no longer has with these flags.
+    /// Blocks on the Vast CLI.
+    fn refuse_on_machine(
+        &self,
+        mode: &str,
+        gpu: Option<&str>,
+        wanted: i64,
+        machine: &str,
+    ) -> Result<Error> {
+        let all = self.search(&format!("machine_id={machine}"))?;
+        if let Some(offer) = all.iter().find(|o| is_offer(o, wanted)) {
+            return self.refuse_failing(offer, mode, gpu, wanted);
+        }
+        Ok(Error::status(
+            crate::error::ExitCode::NoCapacity,
+            format!("Offer {wanted} is no longer offered on Vast: its machine {machine} has no offer matching these flags"),
+        )
+        .next(AGAIN))
+    }
+
+    /// Refuse `offer`, which Vast still has, naming the filters it fails.
+    fn refuse_failing(
+        &self,
+        offer: &Dict,
+        mode: &str,
+        gpu: Option<&str>,
+        wanted: i64,
+    ) -> Result<Error> {
+        let failed = self.failed_filters(offer, mode, gpu)?;
+        if let [Failed::GpuRam(gb)] = failed[..] {
+            return Ok(Error::msg(format!(
                 "Offer {wanted} has {} of GPU RAM, below --min-gpu-ram {}",
                 gb.map_or_else(|| "an unknown amount".into(), gb_text),
-                float_repr(minimum)
+                float_repr(self.min_gpu_ram.unwrap_or_default())
             ))
-            .next("choose an offer from the matching list, or lower --min-gpu-ram.")),
+            .next("choose an offer from the matching list, or lower --min-gpu-ram."));
         }
+        if let [Failed::Price(text)] = &failed[..] {
+            return Ok(Error::status(
+                crate::error::ExitCode::OverMaxPrice,
+                format!("Offer {wanted} {text}"),
+            )
+            .next(AGAIN));
+        }
+        let reasons: Vec<String> = failed.iter().map(|f| f.text(self)).collect();
+        Ok(Error::msg(if reasons.is_empty() {
+            format!("Offer {wanted} does not match the current search")
+        } else {
+            format!(
+                "Offer {wanted} does not match these flags: {}",
+                reasons.join("; ")
+            )
+        })
+        .next(AGAIN))
+    }
+
+    /// The filters `offer` fails, in query order.
+    fn failed_filters(&self, offer: &Dict, mode: &str, gpu: Option<&str>) -> Result<Vec<Failed>> {
+        let mut failed = Vec::new();
+        let flag = |key: &str| offer.get(key).map(crate::pyfmt::truthy);
+        let number = |key: &str| offer.get(key).and_then(|v| py_float(v).ok());
+        if flag("rentable") == Some(false) {
+            failed.push(Failed::Text("it is not rentable".into()));
+        }
+        if flag("external") == Some(true) {
+            failed.push(Failed::Text("it is an external offer".into()));
+        }
+        let verified = match offer.get("verification") {
+            Some(value) => py_str(value) == "verified",
+            None => flag("verified").unwrap_or(true),
+        };
+        if self.verified_only && !verified {
+            let state = offer
+                .get("verification")
+                .map_or("unverified".into(), py_str);
+            failed.push(Failed::Text(format!(
+                "its host is {state} (pass --unverified to allow it)"
+            )));
+        }
+        if let Some(count) = number("num_gpus").filter(|n| *n != self.num_gpus as f64) {
+            failed.push(Failed::Text(format!(
+                "it has {} GPUs, not --num-gpus {}",
+                py_str(offer.get("num_gpus").unwrap_or(&Value::Float(count))),
+                self.num_gpus
+            )));
+        }
+        let minimum = crate::pyfmt::parse_float(&self.reliability);
+        let actual = number("reliability").or_else(|| number("reliability2"));
+        if let (Some(minimum), Some(actual)) = (minimum, actual) {
+            if actual < minimum {
+                failed.push(Failed::Text(format!(
+                    "its reliability {} is below {}",
+                    fixed(actual, 3),
+                    self.reliability
+                )));
+            }
+        }
+        let disk = if mode == "vm" {
+            &self.vm_disk
+        } else {
+            &self.container_disk
+        };
+        if let (Some(needed), Some(space)) = (crate::pyfmt::parse_float(disk), number("disk_space"))
+        {
+            if space < needed {
+                failed.push(Failed::Text(format!(
+                    "it has {} GB of disk, below the {disk} GB requested",
+                    fixed(space, 1)
+                )));
+            }
+        }
+        if mode == "vm" && flag("vms_enabled") == Some(false) {
+            failed.push(Failed::Text("it does not support --mode vm".into()));
+        }
+        if let Some(gpu) = gpu.filter(|g| !g.is_empty()) {
+            let name = offer.get("gpu_name").map(py_str).unwrap_or_default();
+            if name.replace(' ', "_") != gpu.replace(' ', "_") {
+                failed.push(Failed::Text(format!("it is a {name}, not --gpu {gpu}")));
+            }
+        }
+        if let Some(minimum) = self.min_gpu_ram {
+            let gb = gpu_ram_gb(offer);
+            if gb.is_none_or(|gb| gb < minimum) {
+                failed.push(Failed::GpuRam(gb));
+            }
+        }
+        if let Some(max_price) = self.max_price {
+            let price = if self.bid {
+                number("min_bid").unwrap_or(f64::INFINITY)
+            } else {
+                offer_price(offer)?
+            };
+            if price > max_price {
+                failed.push(Failed::Price(format!(
+                    "costs {}, above --max-price {}",
+                    crate::table::hourly(price),
+                    float_repr(max_price)
+                )));
+            }
+        }
+        Ok(failed)
     }
 
     /// Cheapest hourly price and offer count per GPU model. Blocks on the Vast CLI.
     pub fn stats(&self, mode: &str) -> Result<Stats> {
         gpu_stats(&self.offers(mode, None)?)
     }
+}
+
+const AGAIN: &str =
+    "re-run gpu offers --provider vast with the same flags and pass a listed --offer ID.";
+
+/// How long a search's offer-to-machine record can name an `--offer`'s machine.
+const MACHINE_TTL: i64 = 6 * 3600;
+const MACHINES: &str = "vast_offer_machines.json";
+const MACHINES_CAP: usize = 20_000;
+
+/// Remember each offer's `machine_id`, so a later `--offer` can be searched
+/// for on its machine. Best effort: a failed write only loses the hint.
+fn record_machines(ctx: &crate::ctx::Ctx, items: &[Dict]) {
+    let now = ctx.clock.now().as_second();
+    let seen: Vec<(String, Value)> = items
+        .iter()
+        .filter_map(|o| {
+            let id = o.get("id").filter(|v| matches!(v, Value::Int(_)))?;
+            let machine = o.get("machine_id").filter(|v| matches!(v, Value::Int(_)))?;
+            Some((py_str(id), machine.clone()))
+        })
+        .collect();
+    if seen.is_empty() {
+        return;
+    }
+    let path = crate::cache::dir(&ctx.env).join(MACHINES);
+    let _ = crate::atomic_file::update(&path, |original| {
+        let mut kept: Vec<(String, Value, i64)> = std::str::from_utf8(original)
+            .ok()
+            .and_then(|text| crate::pyjson::loads(text).ok())
+            .and_then(|value| value.as_dict().cloned())
+            .map(|dict| {
+                dict.iter()
+                    .filter_map(|(id, entry)| {
+                        let entry = entry.as_list()?;
+                        let (Some(machine), Some(Value::Int(at))) = (entry.first(), entry.get(1))
+                        else {
+                            return None;
+                        };
+                        (now - at < MACHINE_TTL && !seen.iter().any(|(s, _)| s == id))
+                            .then(|| (id.clone(), machine.clone(), *at))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        kept.extend(
+            seen.iter()
+                .map(|(id, machine)| (id.clone(), machine.clone(), now)),
+        );
+        let skip = kept.len().saturating_sub(MACHINES_CAP);
+        let mut dict = Dict::new();
+        for (id, machine, at) in kept.into_iter().skip(skip) {
+            dict.insert(id, Value::List(vec![machine, Value::Int(at)]));
+        }
+        Ok(crate::pyjson::dumps(&Value::Dict(dict), None).into_bytes())
+    });
+}
+
+/// The machine a recent search showed `offer` on.
+fn known_machine(ctx: &crate::ctx::Ctx, offer: i64) -> Option<String> {
+    let path = crate::cache::dir(&ctx.env).join(MACHINES);
+    let value = crate::pyjson::loads(&std::fs::read_to_string(path).ok()?).ok()?;
+    let entry = value.as_dict()?.get(&offer.to_string())?.as_list()?.clone();
+    let (Some(machine @ Value::Int(_)), Some(Value::Int(at))) = (entry.first(), entry.get(1))
+    else {
+        return None;
+    };
+    let age = ctx.clock.now().as_second() - at;
+    (0..MACHINE_TTL).contains(&age).then(|| py_str(machine))
+}
+
+/// A filter an `--offer` offer fails.
+enum Failed {
+    GpuRam(Option<f64>),
+    Price(String),
+    Text(String),
+}
+
+impl Failed {
+    fn text(&self, search: &OfferSearch) -> String {
+        match self {
+            Failed::GpuRam(gb) => format!(
+                "it has {} of GPU RAM, below --min-gpu-ram {}",
+                gb.map_or_else(|| "an unknown amount".into(), gb_text),
+                float_repr(search.min_gpu_ram.unwrap_or_default())
+            ),
+            Failed::Price(text) => format!("it {text}"),
+            Failed::Text(text) => text.clone(),
+        }
+    }
+}
+
+fn is_offer(offer: &Dict, wanted: i64) -> bool {
+    offer
+        .get("id")
+        .is_some_and(|id| id.py_eq(&Value::Int(wanted)))
 }
 
 /// The search result as offer dicts, rejecting unsupported response shapes.

@@ -637,3 +637,72 @@ esac
         .lines()
         .all(|q| q.ends_with(" gpu_name=RTX_5060_Ti gpu_ram>=15.0")));
 }
+
+#[test]
+fn an_offer_listed_by_gpu_offers_is_accepted_by_run_and_job_start_with_the_same_flags() {
+    let s = sandbox();
+    // Vast filters `gpu_ram>=GB` itself; this stub records each query.
+    s.stub(
+        "vastai",
+        r#"#!/bin/sh
+case "$1 $2" in
+ 'search offers') printf '%s\n' "$3" >>"$HOME/queries"
+   case "$3" in
+    *gpu_ram\>=15.0*) printf '[{"id":17,"gpu_name":"RTX 5060 Ti","gpu_ram":16311,"dph_total":0.11,"num_gpus":1,"reliability":0.99},{"id":16,"gpu_name":"RTX 5060 Ti","gpu_ram":16311,"dph_total":0.09,"num_gpus":1,"reliability":0.99}]\n';;
+    *) printf '[{"id":8,"gpu_name":"RTX 5060 Ti","gpu_ram":8151,"dph_total":0.05,"num_gpus":1,"reliability":0.99}]\n';;
+   esac;;
+ *) exit 97;;
+esac
+"#,
+    );
+    let filters = ["--gpu", "RTX 5060 Ti", "--min-gpu-ram", "15"];
+    let mut args = vec!["offers", "--provider", "vast", "--json"];
+    args.extend(filters);
+    let out = gpu(&s, &args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let offers = result(&out)
+        .get("offers")
+        .unwrap()
+        .as_list()
+        .unwrap()
+        .clone();
+    let ids: Vec<&Value> = offers
+        .iter()
+        .map(|o| o.as_dict().unwrap().get("id").unwrap())
+        .collect();
+    assert_eq!(ids, [&Value::Int(16), &Value::Int(17)]);
+    // The second-cheapest offer, which --yes would not pick.
+    for command in [&["job", "start"][..], &["run"]] {
+        let mut args = command.to_vec();
+        args.extend(filters);
+        args.extend([
+            "--offer",
+            "17",
+            "--expire",
+            "30m",
+            "--dry-run",
+            "--json",
+            "--",
+            "true",
+        ]);
+        let out = gpu(&s, &args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let result = result(&out);
+        assert_eq!(result.get("price_per_hour"), Some(&Value::Float(0.11)));
+        let request = result.get("request").unwrap().as_list().unwrap();
+        assert_eq!(request[3], Value::str("17"));
+    }
+    let queries = std::fs::read_to_string(s.home.join("queries")).unwrap();
+    let queries: Vec<&str> = queries.lines().collect();
+    assert_eq!(queries.len(), 3, "{queries:?}");
+    assert!(queries.iter().all(|q| *q == queries[0]), "{queries:?}");
+    assert!(!s.home.join("created").exists());
+}

@@ -200,7 +200,20 @@ fn dispatch(ctx: &Ctx, mut command: Command) -> Result<()> {
     }
     match command {
         Command::Setup(flags) => setup::run(ctx, &cfg, &flags),
-        Command::Offers { provider } => amd::offers(ctx, provider),
+        Command::Offers(flags) => match flags.provider {
+            provider::Provider::Vast => vast::offer_list::list(ctx, &flags, &cfg),
+            provider => {
+                let vast_only = flags.vast_flags();
+                if !vast_only.is_empty() {
+                    return Err(Error::usage(format!(
+                        "{} {} Vast-only; AMD catalogs take only --provider.",
+                        vast_only.join(", "),
+                        if vast_only.len() == 1 { "is" } else { "are" }
+                    )));
+                }
+                amd::offers(ctx, provider)
+            }
+        },
         Command::Run(flags) => run::run(ctx, &flags, &cfg, &std::env::current_dir()?),
         Command::Job(action) => match action {
             cli::JobCommand::Start(flags) => {

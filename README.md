@@ -35,6 +35,19 @@ In the picker, type to filter, use arrows to move, and type `yes` then Enter to 
 - Private GitHub repos need `GH_TOKEN` set in your Vast account environment. `gpu` never uploads your local GitHub token or Vast API key.
 - `--expire 2h` counts from now, boot included, and is armed on the instance before SSH works, so it holds if you press Ctrl-C or your computer dies.
 
+### Compare Vast offers: `gpu offers --provider vast`
+
+```sh
+gpu offers --provider vast --gpu 'RTX 5060 Ti'                      # cheapest 20, rents nothing
+gpu offers --provider vast --gpu 'RTX 5060 Ti' --min-gpu-ram 15 --json
+gpu offers --provider vast --num-gpus 2 --max-price 1.5 --sort reliability --limit 50
+gpu run --gpu 'RTX 5060 Ti' --min-gpu-ram 15 --offer 12345 --expire 30m --yes -- python train.py
+```
+
+It lists every matching offer with its ID, Vast machine, GPU model and count, memory per GPU, hourly price, reliability, verification and location. It takes the launch filters with their `gpu up` meanings: `--gpu` (omit it to search every model), `--num-gpus`, `--min-gpu-ram`, `--max-price`, `--interruptible`, `--disk`, `--reliability`, `--unverified` and `--mode` (default `container`, which `gpu run` and `gpu job start` use). It runs the same search as a launch with `--yes`, verified hosts only unless `--unverified`, so an ID it lists is one `gpu up`, `gpu run` or `gpu job start` accepts with the same flags and `--offer ID`. Without `--sort` the rows are in the order `--yes` picks from, cheapest first, so the first row is what `--yes` rents; `--sort price|gpu-ram|reliability` reorders them. `--limit` (default 20) caps the rows; `matched` counts them all. With `--interruptible` the price is the minimum bid, as a launch reports it, while the default order stays the one `--yes` uses (`--sort price` orders by the bid). No match exits 10, or (without a terminal) 11 when only `--max-price` excludes offers, as the launch would.
+
+With `--json` the result has `provider`, `mode`, the Vast `query`, `matched`, and `offers`: a list of `{"id", "machine_id", "gpu", "num_gpus", "gpu_ram_gb", "price_per_hour", "reliability", "verification", "location"}`, in the units the launch commands report. A script or agent should search like this, pick an offer, then launch it with `--offer`, instead of retrying `--dry-run` or calling `vastai` itself. Vast offer IDs are not stable between searches: a search shows one offer per machine, but which of a machine's offers it shows changes, and Vast cannot search by offer ID. So `--offer ID` first looks for the ID in a fresh search with the same flags and, when it is missing there, searches that offer's machine (remembered for 6 hours from any recent search, in `~/.cache/gpu/vast_offer_machines.json`) with the same flags. A machine search also shows one offer per machine and varies which, so when it shows another offer on that machine that meets every filter instead of the named one, gpu launches that offer: it prints a one-line note, the dry run's request names it, and `--json` reports `offer_requested` (your ID) and `offer_id` (the one launched; the same ID when nothing was substituted). If the machine has no matching offer left, the launch exits 10; if Vast still has the offer but it fails a filter, the error names which (GPU RAM, price, GPU count, reliability, verification and so on). Nothing is rented in either case; run `gpu offers` again.
+
 ## Run a one-shot job
 
 ```sh
@@ -234,9 +247,10 @@ Every TPU launch needs a deadline, 1 minute to 29 days ahead. Cloud Tasks delete
 
 ## Scripts and JSON
 
-Without a terminal, `gpu` never prompts. Vast/TPU `up` needs hardware, `--repo` or `--no-repo`, `--mode` (Vast) or `--zone` (TPU), `--expire` and `--yes`. Manual AMD workspaces instead require explicit hardware/repo and `--yes`, with no supported deadline. `down` needs an ID and `--yes`.
+Without a terminal, `gpu` never prompts. Vast/TPU `up` needs hardware, `--repo` or `--no-repo`, `--mode` (Vast) or `--zone` (TPU), `--expire` and `--yes`. To choose a Vast offer, search with `gpu offers --provider vast --json` and the same filter flags, then pass `--offer ID` (see [Compare Vast offers](#compare-vast-offers-gpu-offers---provider-vast)). Manual AMD workspaces instead require explicit hardware/repo and `--yes`, with no supported deadline. `down` needs an ID and `--yes`.
 
 ```sh
+gpu offers --provider vast --gpu 'RTX 4090' --json        # read-only: matching offers, cheapest first
 gpu up --no-repo --mode container --gpu 'RTX 4090' --expire 2h --yes --wait --json
 gpu exec 12345678 -- python -c 'print("hello")'
 gpu cp 12345678 ./data :/workspace/data -r

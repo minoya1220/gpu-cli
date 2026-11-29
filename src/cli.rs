@@ -10,14 +10,15 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn up_help() -> String {
     let codes = crate::error::help_codes(false);
     format!("Non-terminal example: gpu up --gpu 'RTX 4090' --mode container --no-repo --expire 2h --yes --json\nIDs: \
-        numeric Vast ID; gcp:PROJECT:ZONE:NAME or an unambiguous TPU name; runpod:ID; do:REGION:ID.\nAMD providers support manual workspaces only (no --expire); use gpu offers --provider runpod|do.\nExit codes: 0 success; 1 error; 2 \
+        numeric Vast ID; gcp:PROJECT:ZONE:NAME or an unambiguous TPU name; runpod:ID; do:REGION:ID.\nCompare Vast offers first with gpu offers --provider vast and the same filter flags, then pass --offer ID.\n\
+        AMD providers support manual workspaces only (no --expire); use gpu offers --provider runpod|do.\nExit codes: 0 success; 1 error; 2 \
         usage; {codes}; 128+signal interrupted.")
 }
 
 fn run_help() -> String {
     let codes = crate::error::help_codes(true);
     format!("Example: gpu run --gpu 'RTX 4090' --expire 2h --yes --json -- python train.py\nNon-terminal launches \
-        require --gpu, --expire and --yes (or --dry-run).\nExit codes: remote job status, or 1 error; 2 usage; \
+        require --gpu, --expire and --yes (or --dry-run).\nCompare Vast offers first with gpu offers --provider vast and the same filter flags, then pass --offer ID.\nExit codes: remote job status, or 1 error; 2 usage; \
         {codes}; 130 cancelled. IDs: numeric Vast or modal:sb-<id>.")
 }
 
@@ -59,12 +60,9 @@ pub enum Command {
     /// Start, check, collect and cancel one-shot jobs in separate calls (Vast only)
     #[command(subcommand, after_help = job_help())]
     Job(JobCommand),
-    /// List single-MI300X catalog prices and stock hints (not a capacity guarantee)
-    Offers {
-        /// AMD provider whose current catalog to read (runpod or do)
-        #[arg(long, required = true, value_parser = Provider::parser(&[Provider::Runpod, Provider::DigitalOcean]))]
-        provider: Provider,
-    },
+    /// Search Vast offers with launch filters, or list AMD MI300X catalog prices; rents nothing
+    #[command(after_help = offers_help())]
+    Offers(OffersFlags),
     /// List rented instances
     Ls {
         /// Filled from the global JSON flag
@@ -199,7 +197,7 @@ impl Command {
             Self::Run(_) => "run",
             Self::Job(action) => action.name(),
             Self::Ls { .. } => "ls",
-            Self::Offers { .. } => "offers",
+            Self::Offers(_) => "offers",
             Self::Wait { .. } => "wait",
             Self::Exec { .. } => "exec",
             Self::Cp { .. } => "cp",
@@ -220,6 +218,7 @@ fn job_help() -> String {
     let codes = crate::error::help_codes(true);
     format!("A job is a gpu run split into separate calls, so a caller never has to wait for it:\n\
         gpu job start --gpu 'RTX 4090' --expire 2h --yes --json -- python train.py   (prints the job ID once the job runs)\n\
+        To choose the offer, search first with the same filter flags and pass one with --offer ID: gpu offers --provider vast --gpu 'RTX 4090' --json\n\
         gpu job status ID; gpu job logs ID [--follow]; gpu job outputs ID; gpu job cancel ID; gpu job ls [--owner NAME]\n\
         Job records live in ~/.local/state/gpu/jobs, so any later gpu process can resume a job by ID. An uncollected job's \
         instance is destroyed at --expire; keep outputs by running gpu job outputs ID before then.\n\
@@ -377,6 +376,79 @@ pub struct SetupFlags {
     /// Show the setup plan without changing cloud resources or config
     #[arg(long)]
     pub dry_run: bool,
+}
+
+fn offers_help() -> &'static str {
+    "Vast: search first, then launch the offer you want with the same filter flags plus --offer ID:\n  \
+    gpu offers --provider vast --gpu 'RTX 5060 Ti' --min-gpu-ram 15 --json\n  \
+    gpu run --gpu 'RTX 5060 Ti' --min-gpu-ram 15 --offer ID --expire 30m --yes --json -- python train.py\n\
+    Without --sort, rows are in the order gpu up/run/job start --yes choose from, so the first row is what --yes rents.\n\
+    No matching offer exits 10 (no capacity) or, without a terminal, 11 (all over --max-price), as a launch with the same flags would.\n\
+    AMD: gpu offers --provider runpod|do lists single-MI300X catalog prices and stock hints (not a capacity guarantee)."
+}
+
+/// `gpu offers`: Vast filters mirror `gpu up`/`run`/`job start`, so a listed
+/// offer ID is one those commands accept with the same flags via `--offer`.
+#[derive(clap::Args, Clone, Debug)]
+pub struct OffersFlags {
+    /// Provider whose offers to list: vast (search), runpod or do (MI300X catalogs)
+    #[arg(long, required = true, value_parser = Provider::parser(&[Provider::Vast, Provider::Runpod, Provider::DigitalOcean]))]
+    pub provider: Provider,
+    /// Vast: GPU model, e.g. 'RTX 4090' (default: every model)
+    #[arg(long)]
+    pub gpu: Option<String>,
+    /// Vast: number of GPUs per instance (at least 1) [default: 1]
+    #[arg(long, allow_negative_numbers = true)]
+    pub num_gpus: Option<i64>,
+    /// Vast: minimum memory per GPU in GB, e.g. 15 to skip 8 GB cards of a model
+    #[arg(long, value_name = "GB", allow_negative_numbers = true)]
+    pub min_gpu_ram: Option<f64>,
+    /// Vast: maximum total compute price in USD per hour
+    #[arg(long, allow_negative_numbers = true)]
+    pub max_price: Option<f64>,
+    /// Vast: interruptible bid pricing instead of on-demand (gpu up only)
+    #[arg(long)]
+    pub interruptible: bool,
+    /// Vast: instance disk size in GB (at least 1; otherwise config default)
+    #[arg(long, allow_negative_numbers = true)]
+    pub disk: Option<i64>,
+    /// Vast: minimum host reliability from 0 to 1
+    #[arg(long, allow_negative_numbers = true)]
+    pub reliability: Option<f64>,
+    /// Vast: include verified, unverified, and deverified hosts
+    #[arg(long)]
+    pub unverified: bool,
+    /// Vast: workspace type the offers must support (gpu run and gpu job start use container) [default: container]
+    #[arg(long, value_parser = ["container", "vm"])]
+    pub mode: Option<String>,
+    /// Vast: show at most this many offers (at least 1) [default: 20]
+    #[arg(long, allow_negative_numbers = true)]
+    pub limit: Option<i64>,
+    /// Vast: order rows by price (cheapest first), gpu-ram or reliability (highest first) [default: the order --yes picks from, cheapest first]
+    #[arg(long, value_parser = ["price", "gpu-ram", "reliability"])]
+    pub sort: Option<String>,
+}
+
+impl OffersFlags {
+    /// The Vast-only flags present, for refusing them on AMD providers.
+    pub fn vast_flags(&self) -> Vec<&'static str> {
+        [
+            (self.gpu.is_some(), "--gpu"),
+            (self.num_gpus.is_some(), "--num-gpus"),
+            (self.min_gpu_ram.is_some(), "--min-gpu-ram"),
+            (self.max_price.is_some(), "--max-price"),
+            (self.interruptible, "--interruptible"),
+            (self.disk.is_some(), "--disk"),
+            (self.reliability.is_some(), "--reliability"),
+            (self.unverified, "--unverified"),
+            (self.mode.is_some(), "--mode"),
+            (self.limit.is_some(), "--limit"),
+            (self.sort.is_some(), "--sort"),
+        ]
+        .into_iter()
+        .filter_map(|(set, flag)| set.then_some(flag))
+        .collect()
+    }
 }
 
 #[derive(clap::Args, Clone, Debug)]

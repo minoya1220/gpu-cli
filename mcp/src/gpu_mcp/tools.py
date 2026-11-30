@@ -10,6 +10,7 @@ tool again.
 
 from __future__ import annotations
 
+import math
 import asyncio
 import re
 import secrets
@@ -149,7 +150,8 @@ class GpuTools:
 
     async def search_offers(self, caller: str, gpu_name: str, num_gpus: int = 1,
                             max_price: float | None = None, expire: str = "1h",
-                            disk: int | None = None) -> dict[str, Any]:
+                            disk: int | None = None,
+                            min_gpu_ram: float | None = None) -> dict[str, Any]:
         owner = self._owner(caller)
         price, seconds = self._caps(max_price, expire)
         args = ["job", "start", "--dry-run", "--yes", f"--gpu={_gpu_name(gpu_name)}",
@@ -157,6 +159,8 @@ class GpuTools:
                 f"--expire={expire}", f"--owner={owner}"]
         if disk is not None:
             args.append(f"--disk={_int(disk, 'disk', 1, 2000)}")
+        if min_gpu_ram is not None:
+            args.append(f"--min-gpu-ram={_gpu_ram(min_gpu_ram)}")
         probe = self.work / "offers"
         probe.mkdir(parents=True, exist_ok=True, mode=0o700)
         res = await self._gpu([*args, "--", "true"], cwd=probe)
@@ -222,7 +226,8 @@ class GpuTools:
                       max_price: float | None = None, outputs: str = "outputs",
                       files: dict[str, str] | None = None, setup: str | None = None,
                       no_setup: bool = False, image: str | None = None,
-                      disk: int | None = None) -> dict[str, Any]:
+                      disk: int | None = None,
+                      min_gpu_ram: float | None = None) -> dict[str, Any]:
         owner = self._owner(caller)
         price, seconds = self._caps(max_price, expire)
         if (not isinstance(source_repo, str) or not REPO.fullmatch(source_repo)
@@ -240,6 +245,8 @@ class GpuTools:
                 f"--ref={ref}", f"--outputs={outputs}"]
         if disk is not None:
             args.append(f"--disk={_int(disk, 'disk', 1, 2000)}")
+        if min_gpu_ram is not None:
+            args.append(f"--min-gpu-ram={_gpu_ram(min_gpu_ram)}")
         if setup is not None and no_setup:
             raise refuse("Pass setup or no_setup, not both.")
         if setup is not None:
@@ -327,11 +334,16 @@ class GpuTools:
             # all (the process died) an instance may exist, so it stays.
             if res.envelope is not None and r.get("created", False) is False:
                 self.ledger.settle(caller, reservation, None)
+            elif r.get("created") is True and _price(r.get("price_per_hour")):
+                # The instance was rented and gpu destroyed it after the
+                # failure: it could have cost no more than its rented price
+                # for the lifetime, not the worst case reserved.
+                self.ledger.settle(caller, reservation, r["price_per_hour"] * seconds / 3600)
             return {"ok": False, "launch_id": op.id, "error": res.error}
         job_id = r.get("job_id")
         op.job_id = job_id
         rate = r.get("price_per_hour")
-        if isinstance(rate, (int, float)):
+        if _price(rate):
             self.ledger.settle(caller, reservation, rate * seconds / 3600, job_id)
         return {"ok": True, "launch_id": op.id, **_job_view(r)}
 
@@ -556,6 +568,20 @@ def _job_view(result: dict[str, Any]) -> dict[str, Any]:
     if "id" in view:
         view["instance_id"] = view.pop("id")
     return view
+
+
+def _price(value: Any) -> bool:
+    """A usable hourly price from gpu's envelope."""
+    return (not isinstance(value, bool) and isinstance(value, (int, float))
+            and math.isfinite(value) and value >= 0)
+
+
+def _gpu_ram(value: Any) -> str:
+    """`min_gpu_ram` as gpu's --min-gpu-ram takes it: GB per GPU."""
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or not 0 < value <= 1024):
+        raise refuse("min_gpu_ram must be a number of GB per GPU from above 0 to 1024.")
+    return format(value, "g")
 
 
 def _int(value: Any, name: str, low: int, high: int) -> int:

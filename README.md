@@ -74,7 +74,7 @@ The job's exit code passes through. `run` adds 17 job timeout, 18 instance lost,
 
 ```sh
 gpu job start --gpu 'RTX 4090' --expire 2h --yes --json -- python train.py   # returns once the job runs
-gpu job status JOB_ID            # booting, running, succeeded, failed, cancelled, expired or lost; exit code; elapsed; cost
+gpu job status JOB_ID            # booting, running, succeeded, failed, cancelled, expired, lost or destroying; exit code; elapsed; cost
 gpu job logs JOB_ID --follow     # the output so far; --follow streams until the job ends
 gpu job outputs JOB_ID           # downloads outputs, then destroys the instance
 gpu job cancel JOB_ID            # stops the job and destroys the instance
@@ -87,6 +87,8 @@ gpu job ls --owner alice         # jobs and their states
 - `gpu job outputs` downloads `--outputs` into `./gpu-runs/JOB_ID/` (with `log.txt` and `result.json`) and then destroys the instance, unless the job was started with `--linger DURATION`, which keeps it that long. A job that is still running is refused. If the download fails the instance is kept so you can retry.
 - `status` cost is an estimate: the rented hourly price times the time since creation, until the instance is destroyed. `gpu job logs --json` returns the text in `log` with `next_offset`; pass it to `--offset` to read only what is new.
 - A job whose instance vanished before collection is `expired` (it reached its deadline) or `lost`; its exit code stays in `status`, its outputs are gone.
+- A job reads `destroying` when `gpu job outputs` or `gpu job cancel` asked Vast to destroy its instance and the destroy was not confirmed: the instance may still bill until its deadline. `gpu job outputs`, `gpu job cancel` and `gpu job ls` retry the destroy, and the job reads `cancelled`, `succeeded` and so on once it goes through. `--json` results carry `destroy_pending: true` until then.
+- Job records written by an earlier gpu (record version 1) keep working. One saved as `cancelled`, or as collected with no `--linger`, without its instance destroyed is read as `destroying`, so its destroy is retried. A record written by a newer gpu is refused with a message to upgrade.
 - `status`, `logs` and `ls` check the Vast instance list first and only SSH to a running instance, with a short connect timeout, so they return quickly. A stopped or exited instance is reported `lost` with its `provider_status`; it still bills until `gpu job cancel` destroys it. A job whose supervisor is gone (`lost` while the instance runs) will not finish; `gpu job outputs` still downloads what its outputs folder holds and destroys the instance.
 - Vast only. Modal sandboxes tie their helper process and output volume to one attached process, so Modal stays on blocking `gpu run`.
 

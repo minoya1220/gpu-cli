@@ -1,8 +1,10 @@
 //! Invariants of the job record. See docs/invariants-and-state-machines.md.
 
 use super::*;
-use crate::testing::{out, FakeRunner};
+use crate::testing::{ok, out, strs, FakeRunner};
 use proptest::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
 
 /// What one `refresh` can find, by number, so proptest can pick it.
 fn seen(n: u8) -> Seen {
@@ -29,7 +31,7 @@ fn seen(n: u8) -> Seen {
 fn refreshed(record: &mut Record, last: &mut Option<Option<i32>>, n: u8, now: i64) {
     if n % 10 == 9 {
         if !record.done() && last.is_some() {
-            record.collected = true;
+            record.collection = Outputs::Collected;
         }
         return;
     }
@@ -49,9 +51,12 @@ fn refreshed(record: &mut Record, last: &mut Option<Option<i32>>, n: u8, now: i6
     apply(record, &observed, now);
 }
 
-/// A destroyed instance runs nothing, so the record must not say so.
+/// An instance that is gone or going runs nothing, so the record must not
+/// say so.
 fn settled(record: &Record) -> bool {
-    !record.destroyed || (record.state != BOOTING && record.state != RUNNING)
+    record.instance_state == Instance::Up
+        || record.instance_state == Instance::Stopped
+        || (record.state() != BOOTING && record.state() != RUNNING)
 }
 
 proptest! {
@@ -73,9 +78,9 @@ proptest! {
             refreshed(&mut r, &mut last, *n, 2_000 + 100 * i as i64);
             save(&ctx, &mut r).unwrap();
             prop_assert!(settled(&r), "{:?}", r);
-            prop_assert!(r.destroyed >= before.destroyed);
-            prop_assert!(r.collected >= before.collected);
-            prop_assert!(r.exit_code.is_some() >= before.exit_code.is_some());
+            prop_assert!(r.done() >= before.done());
+            prop_assert!(r.collected() >= before.collected());
+            prop_assert!(r.job.exit().is_some() >= before.job.exit().is_some());
         }
     }
 
@@ -97,22 +102,22 @@ proptest! {
         }
         let mut merged = a.clone();
         merged.merge(&b);
-        prop_assert_eq!(merged.destroyed, a.destroyed || b.destroyed);
-        prop_assert_eq!(merged.collected, a.collected || b.collected);
-        prop_assert!(merged.exit_code.is_some() == (a.exit_code.is_some() || b.exit_code.is_some()));
-        if b.state == CANCELLED {
-            prop_assert_eq!(merged.state.as_str(), CANCELLED);
+        prop_assert_eq!(merged.done(), a.done() || b.done());
+        prop_assert_eq!(merged.collected(), a.collected() || b.collected());
+        prop_assert!(merged.job.exit().is_some() == (a.job.exit().is_some() || b.job.exit().is_some()));
+        if b.state() == CANCELLED {
+            prop_assert_eq!(merged.state(), CANCELLED);
         }
+        prop_assert!(settled(&merged), "{:?}", merged);
     }
 }
 
 /// INV-1, two processes. `status` A connects and sees the job running;
 /// meanwhile `status` B, working from the same older copy, finds the
-/// instance gone and saves `expired`, destroyed. A then saves. The merge
-/// keeps destroyed but takes A's `running`, and `refresh` never looks at
-/// a destroyed record again, so the job reads `running` for good.
+/// instance gone and saves `expired`. A then saves. Each field merges to
+/// the later value, and the label comes from the instance being gone, so
+/// the job never reads `running` again.
 #[test]
-#[ignore = "INV-1 is broken: see docs/invariants-and-state-machines.md"]
 fn a_destroyed_job_never_reads_running_after_two_saves() {
     let env = TestEnv::new();
     let ctx = env.ctx().build();
@@ -122,59 +127,112 @@ fn a_destroyed_job_never_reads_running_after_two_saves() {
     apply(&mut a, &live("job", None, false), 8_100);
     let mut b = stored.clone();
     apply(&mut b, &Seen::Gone, 8_200);
-    assert_eq!(b.state, EXPIRED);
+    assert_eq!(b.state(), EXPIRED);
     save(&ctx, &mut b).unwrap();
     save(&ctx, &mut a).unwrap();
     // `gpu job status` runs no command for a destroyed record.
     status(&ctx, &stored.job_id).unwrap();
     let shown = out(&ctx);
-    assert!(a.destroyed);
-    assert!(settled(&a), "saved as {} and destroyed", a.state);
+    assert!(a.done());
+    assert!(settled(&a), "saved as {} and destroyed", a.state());
     assert!(!shown.contains(": running"), "{shown}");
 }
 
-/// INV-2. `gpu job outputs` downloads, sets collected, then fails to
-/// destroy (linger 0) and saves collected and not destroyed. A second
-/// `gpu job outputs` returns at once ("collecting twice is harmless")
-/// and `gpu job ls` skips collected records, so nothing retries the
-/// destroy or reports that the instance still bills.
+/// A Vast whose destroy fails until `heal` is set. The instance stays
+/// listed, and so billing, until a destroy goes through.
+fn breaking_vast() -> (Arc<FakeRunner>, Arc<AtomicBool>) {
+    let healed = Arc::new(AtomicBool::new(false));
+    let gone = Arc::new(AtomicBool::new(false));
+    let (h, g) = (healed.clone(), gone.clone());
+    let runner = FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
+        ["vastai", "destroy", "instance", "123", "--yes"] if h.load(Relaxed) => {
+            g.store(true, Relaxed);
+            ok("")
+        }
+        ["vastai", "show", "instances", ..] if g.load(Relaxed) => ok("[]"),
+        ["vastai", "show", "instances", ..] => ok(r#"[{"id":123,"actual_status":"running"}]"#),
+        _ => Err(crate::process::RunError::TimedOut),
+    });
+    (runner, healed)
+}
+
+fn destroys(runner: &FakeRunner) -> usize {
+    runner
+        .calls()
+        .iter()
+        .filter(|c| strs(&c.argv).starts_with(&["vastai", "destroy"]))
+        .count()
+}
+
+/// INV-2. A job whose outputs were collected but whose destroy failed is
+/// saved with the destroy still owed, reads `destroying`, and the next
+/// `gpu job outputs` and `gpu job ls` retry the destroy until it works.
 #[test]
-#[ignore = "INV-2 is broken: see docs/invariants-and-state-machines.md"]
 fn collected_outputs_never_leave_a_billing_instance_unnoticed() {
     let env = TestEnv::new();
-    let mut r = record();
-    r.state = SUCCEEDED.into();
-    r.exit_code = Some(0);
-    r.collected = true;
-    let runner = FakeRunner::new(|_| Err(crate::process::RunError::TimedOut));
+    let (runner, healed) = breaking_vast();
     let ctx = env.ctx().runner(&runner).build();
+    let mut r = record();
+    r.job = Job::Exited(Exit {
+        code: 0,
+        timed_out: false,
+    });
+    r.collection = Outputs::Collected;
+    r.instance_state = Instance::Destroying;
     save(&ctx, &mut r).unwrap();
-    let again = outputs(&ctx, &r.job_id);
+    assert_eq!(r.state(), DESTROYING);
+
+    let again = outputs(&ctx, &r.job_id).unwrap_err();
+    assert!(again.text().contains("may still bill"), "{}", again.text());
+    assert!(destroys(&runner) > 0, "outputs did not retry the destroy");
+    let before = destroys(&runner);
     ls(&ctx, None).unwrap();
-    assert!(
-        again.is_err() || !runner.calls().is_empty(),
-        "outputs reported success for an instance nobody destroyed"
+    assert!(destroys(&runner) > before, "ls did not retry the destroy");
+    assert_eq!(load(&ctx, &r.job_id).unwrap().state(), DESTROYING);
+
+    healed.store(true, Relaxed);
+    ls(&ctx, None).unwrap();
+    let saved = load(&ctx, &r.job_id).unwrap();
+    assert!(saved.done(), "{saved:?}");
+    assert_eq!(saved.state(), SUCCEEDED);
+    let before = destroys(&runner);
+    outputs(&ctx, &r.job_id).unwrap();
+    assert_eq!(
+        destroys(&runner),
+        before,
+        "a destroyed instance is not destroyed twice"
     );
 }
 
-/// INV-C. `gpu job cancel` saves `cancelled` before it knows the destroy
-/// worked, and keeps it when the destroy fails. The MCP server counts
-/// `cancelled` as ended, and `gpu job outputs` refuses a cancelled job, so
-/// the record reads ended while the instance bills until its deadline.
+/// INV-C. `gpu job cancel` never saves `cancelled` while the destroy is
+/// unconfirmed: the record reads `destroying`, `gpu job outputs` retries
+/// the destroy, and the label becomes `cancelled` once it went through.
 #[test]
-#[ignore = "INV-C is broken: see docs/invariants-and-state-machines.md"]
 fn a_cancelled_job_has_no_billing_instance() {
     let env = TestEnv::new();
-    let runner = FakeRunner::new(|_| Err(crate::process::RunError::TimedOut));
+    let (runner, healed) = breaking_vast();
     let ctx = env.ctx().runner(&runner).build();
     let mut r = record();
-    r.state = RUNNING.into();
+    r.job = Job::Running;
     save(&ctx, &mut r).unwrap();
-    assert!(cancel(&ctx, &r.job_id).is_err(), "the destroy failed");
+    let error = cancel(&ctx, &r.job_id).unwrap_err();
+    assert!(error.text().contains("may still bill"), "{}", error.text());
     let saved = load(&ctx, &r.job_id).unwrap();
     assert!(
-        saved.state != CANCELLED || saved.destroyed,
+        saved.state() != CANCELLED || saved.done(),
         "saved as {} with the instance not destroyed",
-        saved.state
+        saved.state()
     );
+    assert_eq!(saved.state(), DESTROYING);
+
+    healed.store(true, Relaxed);
+    let refused = outputs(&ctx, &r.job_id).unwrap_err();
+    assert!(
+        refused.text().contains("was cancelled"),
+        "{}",
+        refused.text()
+    );
+    let saved = load(&ctx, &r.job_id).unwrap();
+    assert!(saved.done());
+    assert_eq!(saved.state(), CANCELLED);
 }

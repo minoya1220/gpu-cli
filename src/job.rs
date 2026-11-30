@@ -28,6 +28,10 @@ use crate::vast::run::VastBackend;
 
 #[cfg(kani)]
 mod proofs;
+mod record;
+pub(crate) use record::{Exit, Instance, Job, Outputs, Record};
+#[cfg(test)]
+use record::{BOOTING, EXPIRED, FAILED, LOST, RUNNING, SUCCEEDED};
 #[cfg(test)]
 mod tests;
 
@@ -44,44 +48,6 @@ pub(crate) fn vast_only() -> Error {
         "gpu job supports Vast only. Modal sandboxes, their helper process and output volume belong to one \
          attached process, so use gpu run for Modal.",
     )
-}
-
-pub(crate) const BOOTING: &str = "booting";
-pub(crate) const RUNNING: &str = "running";
-pub(crate) const SUCCEEDED: &str = "succeeded";
-pub(crate) const FAILED: &str = "failed";
-pub(crate) const CANCELLED: &str = "cancelled";
-pub(crate) const EXPIRED: &str = "expired";
-pub(crate) const LOST: &str = "lost";
-
-/// What `gpu job start` saved: everything a later process needs to find, read,
-/// collect and destroy the job without the flags it started with.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Record {
-    pub(crate) job_id: String,
-    pub(crate) provider: String,
-    pub(crate) instance: String,
-    pub(crate) owner: Option<String>,
-    pub(crate) gpu: Option<String>,
-    pub(crate) command: Vec<String>,
-    /// The git repository and exact commit the code came from, if any.
-    pub(crate) source: Option<crate::source::SourceInfo>,
-    pub(crate) rate: f64,
-    pub(crate) created_at: i64,
-    pub(crate) expires_at: i64,
-    pub(crate) linger: i64,
-    pub(crate) outputs: String,
-    pub(crate) local: PathBuf,
-    pub(crate) root: String,
-    pub(crate) jobdir: String,
-    /// Last observed state; see the `BOOTING`..`LOST` constants.
-    pub(crate) state: String,
-    pub(crate) exit_code: Option<i32>,
-    pub(crate) timed_out: bool,
-    /// When the instance stopped billing, once known.
-    pub(crate) ended_at: Option<i64>,
-    pub(crate) collected: bool,
-    pub(crate) destroyed: bool,
 }
 
 /// The facts `gpu run` already has when its job has started.
@@ -107,203 +73,12 @@ pub(crate) fn jobs_dir(env: &Env) -> PathBuf {
         .join("jobs")
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 fn record_path(env: &Env, id: &str) -> PathBuf {
     jobs_dir(env).join(format!("{id}.json"))
-}
-
-impl Record {
-    fn to_value(&self) -> Value {
-        let text = |value: &Option<String>| value.as_deref().map_or(Value::Null, Value::str);
-        let mut d = Dict::new();
-        d.insert("version", Value::Int(1));
-        d.insert("job_id", Value::str(&self.job_id));
-        d.insert("provider", Value::str(&self.provider));
-        d.insert("instance", Value::str(&self.instance));
-        d.insert("owner", text(&self.owner));
-        d.insert("gpu", text(&self.gpu));
-        d.insert(
-            "command",
-            Value::List(self.command.iter().map(Value::str).collect()),
-        );
-        self.insert_source(&mut d);
-        d.insert("price_per_hour", Value::Float(self.rate));
-        d.insert("created_at", Value::Int(self.created_at));
-        d.insert("expires_at", Value::Int(self.expires_at));
-        d.insert("linger_seconds", Value::Int(self.linger));
-        d.insert("outputs", Value::str(&self.outputs));
-        d.insert("local_dir", Value::str(self.local.to_string_lossy()));
-        d.insert("remote_root", Value::str(&self.root));
-        d.insert("remote_jobdir", Value::str(&self.jobdir));
-        d.insert("state", Value::str(&self.state));
-        d.insert(
-            "exit_code",
-            self.exit_code.map_or(Value::Null, |c| Value::Int(c.into())),
-        );
-        d.insert("timed_out", Value::Bool(self.timed_out));
-        d.insert("ended_at", self.ended_at.map_or(Value::Null, Value::Int));
-        d.insert("outputs_collected", Value::Bool(self.collected));
-        d.insert("destroyed", Value::Bool(self.destroyed));
-        Value::Dict(d)
-    }
-
-    fn insert_source(&self, d: &mut Dict) {
-        if let Some(source) = &self.source {
-            d.insert("source_repo", Value::str(&source.repo));
-            d.insert("source_ref", Value::str(&source.git_ref));
-            d.insert("source_commit", Value::str(&source.commit));
-        }
-    }
-
-    fn from_value(value: &Value) -> Option<Record> {
-        let d = value.as_dict()?;
-        let text = |key: &str| d.get(key).and_then(Value::as_str).map(String::from);
-        let int = |key: &str| match d.get(key) {
-            Some(Value::Int(v)) => Some(*v),
-            _ => None,
-        };
-        let flag = |key: &str| matches!(d.get(key), Some(Value::Bool(true)));
-        let rate = match d.get("price_per_hour")? {
-            Value::Float(v) => *v,
-            Value::Int(v) => *v as f64,
-            _ => return None,
-        };
-        let Some(Value::List(command)) = d.get("command") else {
-            return None;
-        };
-        let record = Record {
-            job_id: text("job_id")?,
-            provider: text("provider")?,
-            instance: text("instance")?,
-            owner: text("owner"),
-            gpu: text("gpu"),
-            command: command
-                .iter()
-                .map(|c| c.as_str().map(String::from))
-                .collect::<Option<_>>()?,
-            source: match (
-                text("source_repo"),
-                text("source_ref"),
-                text("source_commit"),
-            ) {
-                (Some(repo), Some(git_ref), Some(commit)) => Some(crate::source::SourceInfo {
-                    repo,
-                    git_ref,
-                    commit,
-                }),
-                _ => None,
-            },
-            rate,
-            created_at: int("created_at")?,
-            expires_at: int("expires_at")?,
-            linger: int("linger_seconds")?,
-            outputs: text("outputs")?,
-            local: PathBuf::from(text("local_dir")?),
-            root: text("remote_root")?,
-            jobdir: text("remote_jobdir")?,
-            state: text("state")?,
-            exit_code: int("exit_code").and_then(|c| i32::try_from(c).ok()),
-            timed_out: flag("timed_out"),
-            ended_at: int("ended_at"),
-            collected: flag("outputs_collected"),
-            destroyed: flag("destroyed"),
-        };
-        (valid_id(&record.job_id) && rate.is_finite() && rate >= 0.0).then_some(record)
-    }
-
-    /// Keep what another command already recorded: a concurrent command
-    /// working from an older copy never clears collected, destroyed or
-    /// cancelled, nor forgets the exit code.
-    fn merge(&mut self, stored: &Record) {
-        if stored.collected && !self.collected {
-            self.collected = true;
-            self.state = stored.state.clone();
-        }
-        if stored.state == CANCELLED {
-            self.state = CANCELLED.into();
-        }
-        self.destroyed |= stored.destroyed;
-        if self.exit_code.is_none() && stored.exit_code.is_some() {
-            self.exit_code = stored.exit_code;
-            self.timed_out = stored.timed_out;
-        }
-        self.ended_at = match (self.ended_at, stored.ended_at) {
-            (Some(mine), Some(theirs)) => Some(mine.min(theirs)),
-            (mine, theirs) => mine.or(theirs),
-        };
-    }
-
-    fn finished(&self) -> bool {
-        self.exit_code.is_some()
-    }
-
-    /// No instance is left to bill or to ask.
-    fn done(&self) -> bool {
-        self.destroyed
-    }
-
-    fn deadline(&self) -> Result<Timestamp> {
-        Timestamp::from_second(self.expires_at).map_err(|_| Error::msg("Invalid job expiry."))
-    }
-
-    /// Seconds the instance has billed: until it was destroyed, else until now.
-    fn elapsed(&self, now: i64) -> i64 {
-        (self.ended_at.unwrap_or(now) - self.created_at).max(0)
-    }
-
-    /// Compute estimate at the rented hourly price; billing stops at destroy.
-    fn cost(&self, now: i64) -> f64 {
-        self.rate * self.elapsed(now) as f64 / 3600.0
-    }
-
-    fn entry(&self, now: i64) -> Dict {
-        let mut d = Dict::new();
-        d.insert("job_id", Value::str(&self.job_id));
-        d.insert("state", Value::str(&self.state));
-        d.insert(
-            "exit_code",
-            self.exit_code.map_or(Value::Null, |c| Value::Int(c.into())),
-        );
-        d.insert("timed_out", Value::Bool(self.timed_out));
-        d.insert("elapsed_seconds", Value::Int(self.elapsed(now)));
-        d.insert("cost_usd", Value::Float(self.cost(now)));
-        d.insert("price_per_hour", Value::Float(self.rate));
-        d.insert("provider", Value::str(&self.provider));
-        d.insert("id", Value::str(&self.instance));
-        d.insert(
-            "owner",
-            self.owner.as_deref().map_or(Value::Null, Value::str),
-        );
-        d.insert("gpu", self.gpu.as_deref().map_or(Value::Null, Value::str));
-        d.insert(
-            "expires_at",
-            Value::str(
-                Timestamp::from_second(self.expires_at)
-                    .map(|t| t.to_string())
-                    .unwrap_or_default(),
-            ),
-        );
-        d.insert("outputs_collected", Value::Bool(self.collected));
-        d.insert("destroyed", Value::Bool(self.destroyed));
-        d.insert(
-            "outputs_dir",
-            if self.collected {
-                Value::str(self.local.join(&self.outputs).to_string_lossy())
-            } else {
-                Value::Null
-            },
-        );
-        d.insert("results_dir", Value::str(self.local.to_string_lossy()));
-        d.insert(
-            "command",
-            Value::List(self.command.iter().map(Value::str).collect()),
-        );
-        self.insert_source(&mut d);
-        d
-    }
 }
 
 /// Save a record, merged under the file lock with the one on disk.
@@ -324,8 +99,17 @@ fn save(ctx: &Ctx, record: &mut Record) -> Result<()> {
 
 fn read(path: &Path) -> Result<Record> {
     let bytes = fs::read(path).map_err(|e| os_error(&e, path))?;
-    pyjson::loads(&String::from_utf8_lossy(&bytes))
-        .ok()
+    let value = pyjson::loads(&String::from_utf8_lossy(&bytes)).ok();
+    if value
+        .as_ref()
+        .is_some_and(|v| v.as_dict().is_some() && record::version(v).is_none())
+    {
+        return Err(Error::msg(format!(
+            "Job record {} was written by a newer gpu; upgrade gpu to read it.",
+            path.display()
+        )));
+    }
+    value
         .and_then(|value| Record::from_value(&value))
         .ok_or_else(|| {
             Error::msg(format!(
@@ -408,12 +192,9 @@ pub(crate) fn save_started(ctx: &Ctx, start: Start) -> Result<()> {
         local: start.local.into(),
         root: start.paths.0.clone(),
         jobdir: start.paths.1.clone(),
-        state: BOOTING.into(),
-        exit_code: None,
-        timed_out: false,
-        ended_at: None,
-        collected: false,
-        destroyed: false,
+        job: Job::Booting,
+        instance_state: Instance::Up,
+        collection: Outputs::Pending,
     };
     if !valid_id(&record.job_id) {
         return Err(Error::msg(format!("Unusable job ID {}.", record.job_id)));
@@ -527,46 +308,34 @@ fn stopped(provider: &str) -> bool {
 }
 
 /// Fold an observation into the record. True when the record changed.
+/// Each field only moves forward, so an observation can never undo an exit,
+/// a cancel or a destroy.
 fn apply(record: &mut Record, seen: &Seen, now: i64) -> bool {
     let before = record.clone();
     match seen {
         Seen::Live(_, status) => {
-            if status.phase == "lost" {
-                if !record.finished() {
-                    record.state = LOST.into();
-                }
-            } else if let Some(exit) = status.exit {
-                record.exit_code = Some(exit);
-                record.timed_out = status.timed;
-                if record.state != CANCELLED {
-                    record.state = if exit == 0 { SUCCEEDED } else { FAILED }.into();
-                }
-            } else if record.state != CANCELLED {
-                record.state = if status.phase == "setup" {
-                    BOOTING
-                } else {
-                    RUNNING
-                }
-                .into();
-            }
+            let job = if status.phase == "lost" {
+                Job::SupervisorLost
+            } else if let Some(code) = status.exit {
+                Job::Exited(Exit {
+                    code,
+                    timed_out: status.timed,
+                })
+            } else if status.phase == "setup" {
+                Job::Booting
+            } else {
+                Job::Running
+            };
+            record.job = record.job.later(job);
         }
         Seen::Down(provider) => {
-            if stopped(provider) && !record.finished() && record.state != CANCELLED {
-                record.state = LOST.into();
+            if stopped(provider) {
+                record.instance_state = record.instance_state.later(Instance::Stopped);
             }
         }
         Seen::Gone => {
-            record.destroyed = true;
-            record.ended_at.get_or_insert(now.min(record.expires_at));
-            if !record.collected && record.state != CANCELLED {
-                // Outputs that were never collected are gone with the instance.
-                record.state = if now >= record.expires_at - 60 {
-                    EXPIRED
-                } else {
-                    LOST
-                }
-                .into();
-            }
+            let at = now.min(record.expires_at);
+            record.instance_state = record.instance_state.later(Instance::Gone { at });
         }
         Seen::Unreachable(_) => {}
     }
@@ -608,15 +377,16 @@ fn report(ctx: &Ctx, record: &Record) {
 }
 
 fn exit_text(record: &Record) -> String {
-    record.exit_code.map_or("-".into(), |c| c.to_string())
+    record.job.exit().map_or("-".into(), |e| e.code.to_string())
 }
 
 fn summary(record: &Record, now: i64) -> String {
-    let mut text = format!("Job {}: {}", record.job_id, record.state);
-    if let Some(code) = record.exit_code {
+    let mut text = format!("Job {}: {}", record.job_id, record.state());
+    if let Some(exit) = record.job.exit() {
         text.push_str(&format!(
-            " (exit {code}{})",
-            if record.timed_out {
+            " (exit {}{})",
+            exit.code,
+            if exit.timed_out {
                 ", hit its time limit"
             } else {
                 ""
@@ -638,10 +408,15 @@ fn summary(record: &Record, now: i64) -> String {
             .map_or(String::new(), |o| format!(", owner {o}")),
         timestamp(record.expires_at)
     ));
-    if record.destroyed {
-        text.push_str("\n  instance destroyed");
+    match record.instance_state {
+        Instance::Gone { .. } => text.push_str("\n  instance destroyed"),
+        Instance::Destroying => text.push_str(&format!(
+            "\n  destroying the instance failed, so it may still bill until {}; gpu job outputs, gpu job cancel and gpu job ls retry it",
+            timestamp(record.expires_at)
+        )),
+        _ => {}
     }
-    if record.collected {
+    if record.collected() {
         text.push_str(&format!(
             "\n  outputs: {}",
             record.local.join(&record.outputs).display()
@@ -672,7 +447,7 @@ pub fn status(ctx: &Ctx, id: &str) -> Result<()> {
     if !ctx.json() {
         let mut text = summary(&record, ctx.clock.now().as_second());
         match &seen {
-            Seen::Live(_, status) if status.phase == "lost" && !record.collected => {
+            Seen::Live(_, status) if status.phase == "lost" && !record.collected() => {
                 text.push_str(&format!(
                     "\n  the job supervisor is gone, so the job will not finish; collect what it left: gpu job outputs {}",
                     record.job_id
@@ -788,7 +563,7 @@ pub fn logs(ctx: &Ctx, id: &str, follow: bool, offset: u64) -> Result<()> {
             (next, size)
         }
         // Collected jobs keep their log beside the outputs.
-        _ if record.collected => {
+        _ if record.collected() => {
             let path = record.local.join("log.txt");
             let bytes = fs::read(&path).map_err(|e| os_error(&e, &path))?;
             let skip = (offset as usize).min(bytes.len());
@@ -830,10 +605,49 @@ pub fn logs(ctx: &Ctx, id: &str, follow: bool, offset: u64) -> Result<()> {
     Ok(())
 }
 
+/// Destroy the job's instance and record what happened: gone once the
+/// destroy is confirmed, a destroy still owed when it is not. The record is
+/// saved either way, so a failed destroy is never forgotten.
+fn destroy(ctx: &Ctx, record: &mut Record) -> Result<()> {
+    let destroyed = VastBackend::resumed("").destroy(ctx, &record.instance);
+    let now = ctx.clock.now().as_second();
+    record.instance_state = record.instance_state.later(match destroyed {
+        Ok(()) => Instance::Gone { at: now },
+        Err(_) => Instance::Destroying,
+    });
+    save(ctx, record)?;
+    ctx.result("destroyed", Value::Bool(record.done()));
+    destroyed.map_err(|error| still_owed(record, &error))
+}
+
+/// A failed destroy, with what happens next: the instance may bill until
+/// its deadline, and the next `outputs`, `cancel` or `ls` tries again.
+fn still_owed(record: &Record, error: &Error) -> Error {
+    error
+        .clone()
+        .with_text(format!(
+            "Destroying Vast instance {} of job {} failed ({}), so it may still bill until {}. \
+             gpu job outputs, gpu job cancel and gpu job ls retry the destroy",
+            record.instance,
+            record.job_id,
+            error.summary(),
+            timestamp(record.expires_at)
+        ))
+        .next(format!("gpu job cancel {}", record.job_id))
+}
+
 pub fn outputs(ctx: &Ctx, id: &str) -> Result<()> {
     let mut record = load(ctx, id)?;
-    if record.collected || record.state == CANCELLED {
-        if record.state == CANCELLED {
+    if record.instance_state == Instance::Destroying {
+        // An earlier `outputs` or `cancel` could not destroy the instance.
+        if let Err(error) = destroy(ctx, &mut record) {
+            report(ctx, &record);
+            return Err(error);
+        }
+    }
+    if record.collected() || matches!(record.job, Job::Cancelled(_)) {
+        if let Job::Cancelled(_) = record.job {
+            report(ctx, &record);
             return Err(Error::msg(format!(
                 "Job {} was cancelled; it has no outputs.",
                 record.job_id
@@ -861,7 +675,8 @@ pub fn outputs(ctx: &Ctx, id: &str) -> Result<()> {
             } else if status.exit.is_none() {
                 return Err(Error::msg(format!(
                     "Job {} is still {}; outputs can be collected once it finishes",
-                    record.job_id, record.state
+                    record.job_id,
+                    record.state()
                 ))
                 .next(format!("gpu job logs {} --follow", record.job_id)));
             }
@@ -883,10 +698,11 @@ pub fn outputs(ctx: &Ctx, id: &str) -> Result<()> {
                 format!(
                     "Job {} is {}: its instance is gone and the outputs were not collected{}.",
                     record.job_id,
-                    record.state,
-                    record
-                        .exit_code
-                        .map_or(String::new(), |c| format!(" (the job exited with {c})"))
+                    record.state(),
+                    record.job.exit().map_or(String::new(), |e| format!(
+                        " (the job exited with {})",
+                        e.code
+                    ))
                 ),
             ));
         }
@@ -931,17 +747,13 @@ pub fn outputs(ctx: &Ctx, id: &str) -> Result<()> {
         ))
         .next(format!("gpu job outputs {}", record.job_id)));
     }
-    record.collected = true;
+    record.collection = Outputs::Collected;
     let now = ctx.clock.now().as_second();
     let closing: Result<()>;
     phase.set("cleanup");
     if record.linger == 0 {
-        closing = backend.destroy(ctx, &record.instance);
-        if closing.is_ok() {
-            record.destroyed = true;
-            record.ended_at = Some(now);
-            ctx.result("destroyed", Value::Bool(true));
-        }
+        // Saves the record, collected, whether or not the destroy worked.
+        closing = destroy(ctx, &mut record);
     } else {
         // `--linger`: keep the instance for that long, never past its ceiling.
         let until = (now + record.linger).min(record.expires_at);
@@ -959,8 +771,8 @@ pub fn outputs(ctx: &Ctx, id: &str) -> Result<()> {
             });
         ctx.result("destroyed", Value::Bool(false));
         ctx.result("retained_until", Value::str(timestamp(until)));
+        save(ctx, &mut record)?;
     }
-    save(ctx, &mut record)?;
     report(ctx, &record);
     ctx.result(
         "log_path",
@@ -995,25 +807,23 @@ pub fn cancel(ctx: &Ctx, id: &str) -> Result<()> {
     if !record.done() {
         // Best effort: ask the supervisor to stop the job before the
         // instance goes, so its last log is not cut mid-write on the host.
-        if let Ok(backend) = connect(ctx, &record, CANCEL_CONNECT_TIMEOUT) {
-            let _ = checked(
-                ctx,
-                &backend,
-                &backend.remote(&control(&record.root, &record.job_id, "stop"), 10.0),
-                "Stop unverified.",
-            );
+        if record.instance_state != Instance::Destroying {
+            if let Ok(backend) = connect(ctx, &record, CANCEL_CONNECT_TIMEOUT) {
+                let _ = checked(
+                    ctx,
+                    &backend,
+                    &backend.remote(&control(&record.root, &record.job_id, "stop"), 10.0),
+                    "Stop unverified.",
+                );
+            }
         }
-        if !record.finished() {
-            record.state = CANCELLED.into();
+        // Collected outputs are safe locally: the job keeps its exit.
+        if !record.collected() {
+            record.job = record.job.later(Job::Cancelled(None));
         }
-        let destroyed = VastBackend::resumed("").destroy(ctx, &record.instance);
-        if destroyed.is_ok() {
-            record.destroyed = true;
-            record.ended_at = Some(ctx.clock.now().as_second());
-            ctx.result("destroyed", Value::Bool(true));
-        }
-        // Remember the intent even when destroying failed, so a retry is safe.
-        save(ctx, &mut record)?;
+        // Until the destroy is confirmed the label is `destroying`, never
+        // `cancelled`, and a retry destroys again.
+        let destroyed = destroy(ctx, &mut record);
         report(ctx, &record);
         destroyed?;
     } else {
@@ -1032,14 +842,21 @@ pub fn ls(ctx: &Ctx, owner: Option<&str>) -> Result<()> {
         found.retain(|r| r.owner.as_deref() == Some(owner));
     }
     let mut unreachable = 0;
+    let mut still_billing = 0;
     let mut providers = Vec::with_capacity(found.len());
     let live = found
         .iter()
-        .any(|r| !r.done() && !r.collected)
+        .any(|r| !r.done() && !r.collected() && r.instance_state != Instance::Destroying)
         .then(|| listed(ctx));
     for record in &mut found {
         let mut provider = None;
-        if let (Some(live), false, false) = (&live, record.done(), record.collected) {
+        if record.instance_state == Instance::Destroying {
+            // A destroy an earlier `outputs` or `cancel` could not finish.
+            if let Err(error) = destroy(ctx, record) {
+                still_billing += 1;
+                ctx.eprintln(&ctx.safe_diagnostic(error.text()))?;
+            }
+        } else if let (Some(live), false, false) = (&live, record.done(), record.collected()) {
             match refresh_from(ctx, record, live, REFRESH_CONNECT_TIMEOUT)? {
                 Seen::Unreachable(_) => unreachable += 1,
                 Seen::Down(status) => provider = Some(status),
@@ -1066,6 +883,7 @@ pub fn ls(ctx: &Ctx, owner: Option<&str>) -> Result<()> {
         ),
     );
     ctx.result("unreachable", Value::Int(unreachable));
+    ctx.result("destroy_failed", Value::Int(still_billing));
     ctx.result(
         "damaged_records",
         Value::List(damaged.iter().map(Value::str).collect()),
@@ -1081,7 +899,7 @@ pub fn ls(ctx: &Ctx, owner: Option<&str>) -> Result<()> {
             for r in &found {
                 rows.push([
                     r.job_id.clone(),
-                    r.state.clone(),
+                    r.state().to_string(),
                     exit_text(r),
                     duration_text(r.elapsed(now)),
                     format!("${}", fixed(r.cost(now), 3)),

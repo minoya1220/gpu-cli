@@ -162,12 +162,16 @@ def test_old_launch_folders_of_ended_jobs_are_removed(tools, fake_gpu, config):
     ended = folder("launch-" + "1" * 16, "job-ended", 10)
     running = folder("launch-" + "2" * 16, "job-running", 10)
     recent = folder("launch-" + "3" * 16, "job-recent", 1)
+    # Collected, but its instance destroy failed: it may still bill.
+    billing = folder("launch-" + "4" * 16, "job-billing", 10)
     fake_gpu.reply("job ls", {"jobs": [job("job-ended", state="succeeded"), job("job-running", state="running"),
-                                       job("job-recent", state="succeeded")]})
+                                       job("job-recent", state="succeeded"),
+                                       job("job-billing", state="destroying", outputs_collected=True,
+                                           destroy_pending=True)]})
     started(fake_gpu)
     call(tools, "run_job", **RUN)
     assert not ended.exists()
-    assert running.exists() and recent.exists()
+    assert running.exists() and recent.exists() and billing.exists()
 
 
 def test_slow_launch_returns_a_launch_id_to_poll(tools, fake_gpu, config):

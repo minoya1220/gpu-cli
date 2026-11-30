@@ -142,8 +142,10 @@ fn start_returns_while_the_job_runs_and_status_follows_its_states() {
         .unwrap()
         .contains("\"exit_code\": 0"));
 
+    // A recorded exit is final: a later, different report does not rewrite it
+    // (a_failed_job_still_hands_over_its_outputs_and_exit_code covers `failed`).
     finish(&s, 3);
-    assert_eq!(state(&s, &id).get("state"), Some(&Value::str("failed")));
+    assert_eq!(state(&s, &id).get("state"), Some(&Value::str("succeeded")));
     // The instance is addressable by its Vast ID as well.
     assert_eq!(
         state(&s, "123").get("job_id").and_then(Value::as_str),

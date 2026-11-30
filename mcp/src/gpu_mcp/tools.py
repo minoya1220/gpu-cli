@@ -528,7 +528,7 @@ class GpuTools:
 
 JOB_FIELDS = (
     "job_id", "state", "exit_code", "timed_out", "elapsed_seconds", "cost_usd", "price_per_hour",
-    "gpu", "id", "owner", "expires_at", "outputs_collected", "destroyed", "command",
+    "gpu", "id", "owner", "expires_at", "outputs_collected", "destroyed", "destroy_pending", "command",
     "source_repo", "source_ref", "source_commit", "provider_status", "stale", "warning",
     "log_bytes", "retained_until",
 )
@@ -538,9 +538,15 @@ ENDED = {"succeeded", "failed", "cancelled", "expired"}
 
 
 def _unended(job: dict[str, Any] | None) -> bool:
-    """Whether a job record shows a job that has not ended; no record means it is gone."""
+    """Whether a job record shows a job that has not ended; no record means it is gone.
+
+    A job whose instance destroy failed (state `destroying`) has not ended,
+    whatever else it shows: its instance may still bill.
+    """
     if job is None:
         return False
+    if job.get("destroy_pending") is True:
+        return True
     return not (job.get("state") in ENDED or job.get("outputs_collected") is True)
 
 

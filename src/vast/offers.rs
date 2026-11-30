@@ -143,6 +143,7 @@ impl OfferSearch {
             }
         }
         update_gpu_cache(&self.vast.ctx.env, &items, None);
+        items = self.meeting_flags(items, mode, gpu)?;
         if let Some(max_price) = self.max_price {
             let had_offers = !items.is_empty();
             let mut kept = Vec::new();
@@ -167,6 +168,44 @@ impl OfferSearch {
         Ok(keyed.into_iter().map(|(_, offer)| offer).collect())
     }
 
+    /// The offers that meet every requested filter but the price, checked
+    /// here rather than trusted to Vast's search (INV-O1). When Vast listed
+    /// offers and none passes, a non-interactive launch is refused with
+    /// what the cheapest one fails.
+    fn meeting_flags(&self, items: Vec<Dict>, mode: &str, gpu: Option<&str>) -> Result<Vec<Dict>> {
+        let listed = items.len();
+        let mut kept = Vec::new();
+        let mut cheapest: Option<(f64, Dict, Vec<Failed>)> = None;
+        for offer in items {
+            let mut failed = self.failed_filters(&offer, mode, gpu)?;
+            failed.retain(|f| !matches!(f, Failed::Price(_)));
+            if failed.is_empty() {
+                kept.push(offer);
+                continue;
+            }
+            let price = offer_price(&offer).unwrap_or(f64::INFINITY);
+            if cheapest.as_ref().is_none_or(|(best, ..)| price < *best) {
+                cheapest = Some((price, offer, failed));
+            }
+        }
+        if let (true, Some((_, offer, failed))) = (kept.is_empty(), cheapest) {
+            if !self.vast.ctx.interactive() {
+                let reasons: Vec<String> = failed.iter().map(|f| f.text(self)).collect();
+                return Err(Error::status(
+                    crate::error::ExitCode::NoCapacity,
+                    format!(
+                        "Vast listed {} for this search, but none meets these flags; the cheapest, {}, fails: {}",
+                        plural(listed, "offer"),
+                        py_str(offer.get("id").unwrap_or(&Value::Null)),
+                        reasons.join("; ")
+                    ),
+                )
+                .next("relax the flag named above, or re-run gpu offers --provider vast with the same flags and pass a listed --offer ID."));
+            }
+        }
+        Ok(kept)
+    }
+
     /// Offer dicts for one query; records each offer's machine and model.
     fn search(&self, query: &str) -> Result<Vec<Dict>> {
         let items = offer_dicts(self.vast.offers(query, self.bid)?)?;
@@ -188,19 +227,25 @@ impl OfferSearch {
         let query = self.query(mode, gpu);
         let items = self.search(&query)?;
         update_gpu_cache(&ctx.env, &items, None);
-        if let Some(offer) = self.pick(items, wanted) {
-            ctx.result("offer_id", Value::Int(wanted));
-            return Ok(offer);
+        if let Some(offer) = items.into_iter().find(|o| is_offer(o, wanted)) {
+            // Listed, so the search saw it: check it here rather than trust
+            // Vast's filter (INV-O1), and name what it fails.
+            if self.failed_filters(&offer, mode, gpu)?.is_empty() {
+                ctx.result("offer_id", Value::Int(wanted));
+                return Ok(offer);
+            }
+            return Err(self.refuse_failing(&offer, mode, gpu, wanted)?);
         }
         let Some(machine) = known_machine(ctx, wanted) else {
             return Err(self.refuse_unknown(mode, gpu, wanted)?);
         };
-        let mut on_machine: Vec<(f64, Dict)> = self
-            .search(&format!("{query} machine_id={machine}"))?
-            .into_iter()
-            .filter(|o| self.within_price(o))
-            .map(|o| (offer_price(&o).unwrap_or(f64::INFINITY), o))
-            .collect();
+        let mut on_machine = Vec::new();
+        for o in self.search(&format!("{query} machine_id={machine}"))? {
+            let elsewhere = o.get("machine_id").is_some_and(|m| py_str(m) != machine);
+            if !elsewhere && self.failed_filters(&o, mode, gpu)?.is_empty() {
+                on_machine.push((offer_price(&o).unwrap_or(f64::INFINITY), o));
+            }
+        }
         stable_sort_by_key(&mut on_machine, |pair| pair.0);
         let named = on_machine.iter().position(|(_, o)| is_offer(o, wanted));
         let Some((_, offer)) = named
@@ -221,18 +266,6 @@ impl OfferSearch {
         }
         ctx.result("offer_id", launched);
         Ok(offer)
-    }
-
-    fn within_price(&self, offer: &Dict) -> bool {
-        self.max_price
-            .is_none_or(|max| offer_price(offer).is_ok_and(|price| price <= max))
-    }
-
-    fn pick(&self, items: Vec<Dict>, wanted: i64) -> Option<Dict> {
-        items
-            .into_iter()
-            .find(|o| is_offer(o, wanted))
-            .filter(|o| self.within_price(o))
     }
 
     /// Refuse an offer gpu has no recent machine record for: name the filter

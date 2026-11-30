@@ -12,10 +12,15 @@ pub const REDACTED: &str = "REDACTED";
 static SECRET_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)api[_-]?key|token|secret|password|passwd|authorization").unwrap()
 });
+// A secret-named key, then its value: a double- or single-quoted value up to
+// the closing quote, or one unquoted token. An HTTP auth scheme word (IANA's
+// registry plus the common `Token` and `Bot`) before the value is kept and
+// the credential after it redacted.
 static SECRET_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)([\w-]*(?:api[_-]?key|token|secret|password|passwd|authorization)[\w-]*["']?\s*[:=]\s*["']?(?:Bearer\s+)?)[^\s,;'"}\]]+"#,
-    )
+    const SCHEME: &str = r"(?:basic|bearer|bot|concealed|digest|dpop|gnap|hoba|mutual|negotiate|oauth|privatetoken|scram-sha-1|scram-sha-256|token|vapid|aws4-hmac-sha256)\s+";
+    Regex::new(&format!(
+        r#"(?i)([\w-]*(?:api[_-]?key|token|secret|password|passwd|authorization)[\w-]*["']?\s*[:=]\s*)(?:"((?:{SCHEME})?)[^"\n]+("?)|'((?:{SCHEME})?)[^'\n]+('?)|((?:{SCHEME})?)[^\s,;'"}}\]]+)"#
+    ))
     .unwrap()
 });
 
@@ -49,6 +54,16 @@ pub fn redact(value: &Value) -> Value {
 /// `redact` for a plain string.
 pub fn redact_text(text: &str) -> String {
     SECRET_ASSIGNMENT
-        .replace_all(text, format!("${{1}}{REDACTED}"))
+        .replace_all(text, |c: &regex::Captures| {
+            let group = |i| c.get(i).map_or("", |m| m.as_str());
+            let (quote, scheme, close) = if c.get(2).is_some() {
+                ("\"", group(2), group(3))
+            } else if c.get(4).is_some() {
+                ("'", group(4), group(5))
+            } else {
+                ("", group(6), "")
+            };
+            format!("{}{quote}{scheme}{REDACTED}{close}", group(1))
+        })
         .into_owned()
 }

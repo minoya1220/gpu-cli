@@ -172,10 +172,34 @@ proptest! {
 /// INV-S1 counterexamples: a value after a scheme other than `Bearer`,
 /// and the rest of a quoted value with a space in it.
 #[test]
-#[ignore = "INV-S1 is broken: see docs/invariants-and-state-machines.md"]
 fn a_basic_auth_or_quoted_secret_is_redacted() {
     let basic = crate::redact::redact_text("Authorization: Basic dXNlcjpodW50ZXIy");
     assert!(!basic.contains("dXNlcjpodW50ZXIy"), "{basic}");
     let quoted = crate::redact::redact_text(r#"password="correct horse battery""#);
     assert!(!quoted.contains("horse battery"), "{quoted}");
+    // The scheme word stays, so the text still says what kind of credential it was.
+    for (text, shown) in [
+        (
+            "Authorization: Basic dXNlcjpodW50ZXIy",
+            "Authorization: Basic REDACTED",
+        ),
+        (
+            "authorization: Negotiate YIIGhgYJKoZ tail",
+            "authorization: Negotiate REDACTED tail",
+        ),
+        (
+            r#"password="correct horse battery"; next=1"#,
+            r#"password="REDACTED"; next=1"#,
+        ),
+        ("secret='two words' x", "secret='REDACTED' x"),
+        (
+            r#""authorization": "Bearer abc def""#,
+            r#""authorization": "Bearer REDACTED""#,
+        ),
+        ("token=abc secret=def", "token=REDACTED secret=REDACTED"),
+        (r#"password="""#, r#"password="""#),
+    ] {
+        assert_eq!(crate::redact::redact_text(text), shown, "{text}");
+        assert_eq!(crate::redact::redact_text(shown), shown, "{shown}");
+    }
 }

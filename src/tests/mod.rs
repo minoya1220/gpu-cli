@@ -10,6 +10,7 @@ mod gcp;
 mod gcp_prices;
 mod gpu_ram;
 mod instances;
+mod invariants;
 mod lifecycle;
 mod listing;
 mod not_found;

@@ -1,0 +1,729 @@
+# Implicit state machines and invariants
+
+This report covers the Rust CLI (`src/`) and the MCP server (`mcp/`). It has
+two parts. The first part finds state that lives across flags, optional
+fields, files, status strings or call order instead of one type. The second
+part lists rules the code relies on without checking them. It tries to prove
+each rule or to find a counterexample.
+
+No code was fixed in this round. The tests that show a broken rule are in
+the tree but marked so that CI stays green:
+
+- Rust: `#[ignore = "INV-x is broken: see docs/invariants-and-state-machines.md"]`.
+  Run them with `cargo test --locked --lib invariants -- --ignored`; each one
+  fails today.
+- Python: `@pytest.mark.xfail(strict=True, reason="INV-x ...")`. pytest has no
+  plain "ignored" mark that still runs the test. `xfail(strict=True)` runs it,
+  expects it to fail, and fails CI once a fix makes it pass, so the mark gets
+  removed with the fix. Run them as plain failures with
+  `uv run --locked --directory mcp pytest tests/test_invariants.py --runxfail`.
+- Kani: harnesses that show a broken rule use `#[kani::should_panic]`, so
+  `cargo kani --lib` reports them as verified. Delete that line to see the
+  counterexample trace.
+
+Line numbers are as of this branch.
+
+## Contents
+
+1. [Findings ranked by consequence](#findings-ranked-by-consequence)
+2. [Invariant tally](#invariant-tally)
+3. [State machines](#state-machines)
+4. [Invariants, one by one](#invariants-one-by-one)
+5. [Other observations](#other-observations)
+6. [One coherent implementation PR](#one-coherent-implementation-pr)
+7. [How to run everything](#how-to-run-everything)
+
+## Findings ranked by consequence
+
+Ranked by what goes wrong for the person paying: money spent and instances
+left running first, then lost results and wrong refusals, then stuck or
+misleading state, then the rest.
+
+| # | Finding | Consequence | Status |
+|---|---------|-------------|--------|
+| 1 | [INV-2](#inv-2-collected-outputs-never-leave-a-billing-instance) `gpu job outputs` downloads, fails to destroy, saves `collected`. Every later `outputs` returns success and `job ls` stops looking. | The instance bills until its deadline and nothing says so after the first error. | Broken |
+| 2 | [INV-C](#inv-c-a-cancelled-job-has-no-billing-instance) `gpu job cancel` saves `cancelled` even when the destroy fails. The MCP server counts `cancelled` as ended. | Same: billing until the deadline while every view says the job ended. | Broken |
+| 3 | [INV-O1](#inv-o1-a-launched-offer-meets-every-requested-constraint) Offers are checked locally for price only. GPU name, count, GPU RAM, reliability and disk are trusted to Vast's server-side filter, on both the cheapest-pick and `--offer` paths. | Money spent on a card that does not meet the request, whenever Vast's answer is wider than the query. | Broken (depends on Vast) |
+| 4 | [INV-M4](#inv-m4-an-mcp-caller-can-ask-for-a-gpu-ram-minimum) The MCP `run_job` tool has no GPU RAM parameter. For a model sold in 8 GB and 16 GB variants, `--yes` picks the cheaper 8 GB card. | Wrong hardware. This is the most likely cause of the reported 8 GB launch if it went through the MCP server; I could not confirm which path the rental agent used. | Not well defined (cannot be asked) |
+| 5 | [INV-M2](#inv-m2-the-mcp-daily-cap-is-a-real-number) A config value `daily_spend_per_caller = nan` passes validation and disables the cap. | No daily spend limit, with no warning. Needs a config mistake. | Broken |
+| 6 | [INV-M3](#inv-m3-an-ended-mcp-launch-holds-at-most-what-it-could-have-cost) An MCP launch that created an instance and then failed keeps its worst-case reservation (price cap × lifetime) for 24 hours. | Wrong refusals: later launches are refused against money never spent. | Broken |
+| 7 | [Rust ledger estimates](#inv-l1-and-inv-l2-the-rust-spend-ledger) The CLI reserves rate × time to deadline and only `gpu down` replaces it with the bill. `gpu run`, `gpu job` and early destroys keep the full estimate for 24 hours. When `gpu down` does settle, the bill can push the total over the cap (INV-L2). | Wrong refusals (estimate kept) on one side; a total over `max_daily_spend` on the other, which then refuses launches, so no extra money is spent. | INV-L1 held, INV-L2 broken |
+| 8 | [INV-1](#inv-1-a-destroyed-job-never-reads-running) Two commands working from the same old copy of a job record can save `destroyed` together with `running`. `refresh` never looks at a destroyed record again. | The job reads `running` forever. MCP callers poll a job that will never end; `job outputs` says "Job … is running: its instance is gone". The instance is gone, so no money. | Broken (Kani and a test) |
+| 9 | [Expiry before boot](#inv-e-every-rented-instance-has-an-armed-expiry-or-is-destroyed) From the create request until the container's onstart script runs, only the CLI process stands between an instance and an unbounded rental. | If the CLI dies while Vast is still pulling the image, nothing arms or enforces the deadline until the container starts. | Not well defined (gap argued from code) |
+| 10 | [INV-S1](#inv-s1-a-secret-assignment-is-always-redacted) `redact_text` leaves the credential after `Authorization: Basic`, and the rest of a quoted value with a space in it. | A secret in an error message or echoed Vast output can reach the terminal or the JSON envelope. | Broken for those two shapes; held for one-token values |
+| 11 | [INV-M5](#inv-m5-an-oauth-client-mid-login-is-never-pruned) When the OAuth client store is full, a new registration evicts the oldest client without tokens, including one in the middle of its login. | Open registration lets anyone make a real user's login fail. | Broken |
+| 12 | [INV-9](#inv-9-elapsed-time-never-overflows) `Record::elapsed` subtracts without overflow checks; `apply` does the same with `expires_at - 60`. | A hand-edited or damaged record with extreme times panics `status` in debug builds and wraps in release. | Broken (Kani), low |
+
+What the rental agent reported, checked against the code:
+
+- **8 GB card when 16 GB was wanted.** The CLI puts `--min-gpu-ram` into the
+  Vast query and does not check it again (finding 3). If the launch went
+  through the MCP server, the minimum could not be passed at all (finding 4),
+  and `gpu job start --yes` picks the cheapest matching offer, which for an
+  RTX 5060 Ti or RTX 4060 Ti is the 8 GB variant. `src/tests/gpu_ram.rs`
+  already shows that without `--min-gpu-ram` the 8 GB offer is chosen. I could
+  not see the agent's command, so I can't say which of the two happened.
+- **Offers refused after they dropped off the list.** This is how
+  `named_offer` (`src/vast/offers.rs:185`) is meant to work, with two narrow
+  ways to refuse an offer that is still for sale. Vast shows one offer per
+  machine per search and varies which, so a listed ID is often missing from
+  the next search. The code then searches the offer's machine, but only if
+  the machine record (`vast_offer_machines.json`, `src/vast/offers.rs:408-471`)
+  holds it. That record lives in the gpu cache directory of whoever ran the
+  listing and expires after 6 hours. A listing made under another state
+  directory (another user, another `HOME`, or the MCP server's environment),
+  or more than 6 hours earlier, has no machine to fall back to, and the launch
+  is refused with "no recent gpu offers listing names it". If the machine
+  search finds no offer that meets the same flags, the refusal is "its
+  machine has no offer matching these flags". Neither is a bug in the code's
+  own terms; the first is a wrong refusal when the listing came from
+  elsewhere.
+
+## Invariant tally
+
+| Result | Count | Invariants |
+|--------|-------|------------|
+| Proved | 4 | INV-ID (Kani), INV-G (Kani), INV-DC (from the code), INV-ENV (from the code) |
+| Held under random cases | 9 | INV-J1 (500), INV-J2 (500), INV-L1 (500), INV-P1 (1,000), INV-S1 one-token (2,000), INV-S2 (2,000), INV-M1 (1,000), INV-M6 read (1,000), INV-M6 inline (2,000) |
+| Broken | 10 | INV-1, INV-2, INV-C, INV-O1, INV-L2, INV-S1 (two shapes), INV-M2, INV-M3, INV-M5, INV-9 |
+| Not well defined | 4 | INV-E (expiry), INV-SEC (printed output), INV-SUM (ledger total), INV-M4 (GPU RAM over MCP) |
+
+The case counts are what the committed tests run on every `cargo test` and
+`pytest`. I also ran the Rust properties once at ten times those counts
+(5,000 to 20,000 cases each) with no failure.
+
+## State machines
+
+Each section lists the states and transitions the code implements, any
+reachable illegal or stuck state, and a recommendation.
+
+### Job record (`src/job.rs`)
+
+The record keeps a state string and five more fields that carry state of
+their own:
+
+| Field | Where | Values |
+|-------|-------|--------|
+| `state` | `src/job.rs:49-55`, a `String` | `booting`, `running`, `succeeded`, `failed`, `cancelled`, `expired`, `lost` |
+| `exit_code`, `timed_out` | `src/job.rs:58-84` | `None`, or the supervisor's exit |
+| `ended_at` | same | `None`, or when billing stopped |
+| `collected` | same | outputs downloaded |
+| `destroyed` | same | instance known gone; `done()` is just this flag (`src/job.rs:244`) |
+
+Transitions, all in `apply` (`src/job.rs:530`) unless noted:
+
+| Observation or command | Effect |
+|------------------------|--------|
+| supervisor phase `setup` / job running, no exit | `state` = `booting` / `running` unless `cancelled`, even if the record already has an exit (see below) |
+| supervisor exit `n` | `exit_code` = `n`; `state` = `succeeded` or `failed` unless `cancelled` |
+| supervisor `lost` | `state` = `lost` unless the job has an exit |
+| instance `stopped` or `exited` | `state` = `lost` unless finished or `cancelled`; still bills |
+| instance gone | `destroyed`; `ended_at` set once; `state` = `expired` (within 60 s of the deadline) or `lost`, unless `collected` or `cancelled` |
+| `gpu job outputs` (`src/job.rs:833`) | after a download, `collected`; with linger 0, destroy, and on success `destroyed` and `ended_at` |
+| `gpu job cancel` (`src/job.rs:993`) | `state` = `cancelled` unless finished; destroy; on success `destroyed` and `ended_at`; saved either way |
+| `save` (`src/job.rs:310`) | `merge` (`src/job.rs:220`) with the stored copy: keeps stored `collected` (and its state), `cancelled`, `destroyed`, exit code and the earlier `ended_at` |
+
+`refresh` (`src/job.rs:577`) stops at a destroyed record. `gpu job ls`
+(`src/job.rs:1042`) refreshes only records that are neither destroyed nor
+collected.
+
+Reachable illegal or stuck states:
+
+- **`destroyed` with `running` or `booting` (INV-1).** `merge` ORs in the
+  stored `destroyed` flag but keeps the caller's state. Path: command A loads
+  the record and sees the job running; command B loads the same old record,
+  finds the instance gone and saves `expired, destroyed`; A then saves. The
+  file now says `running, destroyed`, and no later refresh ever runs `apply`
+  on it. Kani finds this in `merging_a_stale_copy_keeps_destroyed_records_settled`
+  and `a_destroyed_job_never_reads_running_after_two_saves` reproduces it.
+- **`collected` without `destroyed`, linger 0 (INV-2).** Stuck: every way out
+  checks `collected` first.
+- **`cancelled` without `destroyed` (INV-C).** Reads as ended everywhere but
+  bills.
+- **An exit followed by "running".** `apply` lets an observation without an
+  exit overwrite `succeeded` or `failed` with `running`
+  (`src/job.rs:544-550`). The supervisor's status file keeps the exit once
+  written, so this needs the supervisor to step back; the code relies on that
+  without checking it. The property test `one_process_never_leaves_a_destroyed_job_running`
+  had to model it as an assumption before it passed: without the assumption,
+  proptest finds `exit 0 → collect → "setup" → gone`, which leaves
+  `booting, collected, destroyed`.
+
+Recommendation: **make it explicit.** The flags are three independent
+dimensions plus a derived label. Store the dimensions and compute the label:
+
+```rust
+enum Job {
+    Booting,
+    Running,
+    Exited { code: i32, timed_out: bool },
+    SupervisorLost,
+    Cancelled,
+}
+
+enum Instance {
+    Up,
+    /// A destroy was asked for and not confirmed.
+    Destroying,
+    Gone { at: i64 },
+}
+
+enum Outputs {
+    Pending,
+    Collected,
+}
+
+struct Record {
+    job: Job,
+    instance: Instance,
+    outputs: Outputs,
+    // ids, paths, rate, created_at, expires_at, linger ...
+}
+
+impl Record {
+    /// What `status` and `ls` print; never stored.
+    fn state(&self) -> &'static str { /* from job, instance, outputs, expires_at */ }
+
+    /// Each field only moves forward: Up < Destroying < Gone,
+    /// Booting < Running < {Exited, SupervisorLost, Cancelled},
+    /// Pending < Collected. Merging two copies takes the later of each.
+    fn merge(&mut self, stored: &Record) { /* per-field max */ }
+}
+```
+
+With this, "destroyed and running" cannot be printed, because the label
+comes from `Instance::Gone`. `Destroying` is the missing state behind INV-2
+and INV-C: `outputs`, `cancel`, `ls` and the MCP server can all see that a
+destroy is owed and retry it. Each field being monotonic is what makes
+`merge` safe, and it is small enough for a Kani proof over all pairs.
+
+### Launch lifecycle (`src/run.rs`, `src/vast/run.rs`, `src/launch.rs`)
+
+The launch state is spread over the JSON `created` result, the `Session`
+struct (`src/run.rs:455`), an `Option<Reservation>` and call order:
+
+| Step | Marker |
+|------|--------|
+| planned | `created: false`, `expiry_armed: false` (`src/run.rs:653-655`, `src/launch.rs:55-56`) |
+| create request sent | `created: null` (`src/vast/run.rs:97`) |
+| Vast refused | `created: false` (`src/vast/run.rs:107`) |
+| created | `created: true`, `id` (`src/vast/run.rs:120`); the callback sets `session.created_id` and claims the reservation (`src/run.rs:843-849`) |
+| reachable | `wait_for_ssh` returns |
+| expiry armed | `expiry_armed: true` (`src/vast/run.rs:140-142`) |
+| upload, start, run, download | `phase` strings via `Phase::set` |
+| settled | `settle` (`src/run.rs:953`) destroys `session.created_id` |
+
+Illegal or stuck states: a create reply with no instance ID ends in
+`CleanupUnverified` with `created: null`; the reservation is kept and nothing
+can destroy the instance, by design, with a message to check `gpu ls`. No
+other illegal state is reachable: destroyed implies created is
+[INV-DC](#inv-dc-destroyed-implies-created).
+
+Recommendation: **make it explicit, as a typestate, when this code is next
+touched.** It is correct today, but the MCP server's decision to give a
+reservation back depends on the exact meaning of `created`
+(`mcp/src/gpu_mcp/tools.py:328`), so that meaning is an interface:
+
+```rust
+struct Planned { reservation: Option<Reservation> }
+struct Requested { reservation: Option<Reservation> }
+struct Created { id: String }          // the reservation is claimed here
+struct Armed { id: String, alias: String }
+
+impl Planned { fn request(self, ctx: &Ctx) -> Result<Requested> }
+impl Requested {
+    /// Err(Refused) gives the reservation back; Err(Unknown) keeps it.
+    fn created(self, reply: Reply) -> Result<Created, Requested>
+}
+impl Created { fn arm(self, ctx: &Ctx, deadline: Timestamp) -> Result<Armed> }
+```
+
+### Expiry (`src/vast/expiry.rs`, `remote/expiry_remote.sh`, `remote/expiry_guard.sh`)
+
+The deadline lives in three places: the record's `expires_at`, the remote
+state file (`deadline`, `token`, `pid`, `status`) and the onstart line that
+starts the boot guard. `manage_expiry` returns status strings `armed`,
+`retrying`, `inactive`, `none`, `cancelled` and `destroy-request-accepted`;
+the worker treats the last as terminal. The local record never stores
+whether the deadline is armed. After `gpu job outputs` with `--linger`, a
+failed `restore_expiry` (`src/job.rs:946-960`) is reported once and not
+written down. The instance then keeps the deadline the download set
+(`src/run.rs:1110`), which can be hours later than the linger asked for, and
+nothing in `status` or `ls` says so.
+
+Recommendation: **make it explicit** at the boundary. Parse the status string
+into an enum where it is read, and store the last known state in the record:
+
+```rust
+enum Expiry {
+    Armed { at: i64 },
+    /// Set when arming or restoring failed; `status` and `ls` say so.
+    Unknown { wanted: i64 },
+    Cancelled,
+}
+```
+
+### Vast offer resolution (`src/vast/offers.rs`)
+
+States of one `--offer` request: listed in a fresh search → picked; missing
+→ machine known from `vast_offer_machines.json` → same offer on the machine,
+or a substitute offer on the machine, or a refusal; machine unknown →
+refusal. The machine record is a file keyed by offer ID with a 6-hour TTL and
+a cap of 20,000 entries.
+
+The illegal state is an offer that reaches `launch` without meeting the
+flags (INV-O1). `failed_filters` (`src/vast/offers.rs:312`) already checks
+every flag locally, but it runs only on refusal paths.
+
+Recommendation: **make it explicit with a checked type.** Only a value that
+passed `failed_filters` can be launched:
+
+```rust
+/// An offer that meets every flag of the search that found it.
+pub struct Checked(Dict);
+
+impl OfferSearch {
+    fn check(&self, offer: Dict, mode: &str, gpu: Option<&str>) -> Result<Checked, Vec<Failed>> {
+        let failed = self.failed_filters(&offer, mode, gpu)?;
+        if failed.is_empty() { Ok(Checked(offer)) } else { Err(failed) }
+    }
+}
+```
+
+`offers()` then drops offers that fail (and says how many), and the launch
+functions take `Checked`.
+
+### Spend ledgers (`src/spend.rs`, `mcp/src/gpu_mcp/ledger.py`)
+
+Rust: an entry's state is in its key and in what its `usd` means. A key
+`pending:<time>:<n>` is a reservation; `vast:<id>` is a claimed launch holding
+its estimate, or, after `gpu down`, the billed amount. Nothing records which.
+
+Python: an entry `{id, at, usd}` is a reservation; once settled it also has
+`job_id` and `usd` becomes rate × lifetime. `settle(key, None)` removes it.
+Whether to give a reservation back is decided from the envelope's `created`
+field (`mcp/src/gpu_mcp/tools.py:328`).
+
+Stuck states: Rust claimed entries that are never settled (every launch not
+ended by `gpu down`), and Python entries left at the worst case after a
+created-then-failed launch (INV-M3). Both resolve only by ageing out after 24
+hours.
+
+Recommendation: **make it explicit** with a kind on each entry, in both
+ledgers:
+
+```rust
+enum Entry {
+    Reserved { key: String, at: i64, estimate: f64 },
+    Launched { key: String, at: i64, estimate: f64 },
+    Billed { key: String, at: i64, usd: f64 },
+}
+```
+
+and settle a launch from every place that destroys it (`settle` in
+`src/run.rs`, `gpu job outputs`, `gpu job cancel`, `destroy_created`), at
+rate × billed time when Vast's bill is not available.
+
+### OAuth clients and tokens (`mcp/src/gpu_mcp/auth.py`)
+
+A client is registered, then in a login (pending GitHub state and an
+authorization code, held in memory), then holds access and refresh tokens,
+then idle once they expire. Only the last two are visible to
+`_prune_clients` (`mcp/src/gpu_mcp/auth.py:119`), which treats every client
+without a live token as idle. That makes "in a login" indistinguishable from
+"abandoned" (INV-M5).
+
+Recommendation: **eliminate** the gap rather than add a state: treat a client
+as live while it has a pending login or an unexchanged code, which the
+provider already holds in memory, or give a client a `pending_until` set at
+`authorize` time.
+
+## Invariants, one by one
+
+### INV-2: collected outputs never leave a billing instance
+
+**Broken.** `gpu job outputs` sets `collected = true` after the download
+(`src/job.rs:934`). With linger 0 it then destroys the instance
+(`src/job.rs:939`); if that fails, `destroyed` stays false and the record is
+saved anyway (`src/job.rs:963`). The command returns the error once. After
+that:
+
+- a second `gpu job outputs` returns success at once, because "collecting
+  twice is harmless" (`src/job.rs:835-848`), without retrying the destroy;
+- `gpu job ls` skips collected records (`src/job.rs:1042`);
+- the MCP server treats `outputs_collected: true` as ended
+  (`mcp/src/gpu_mcp/tools.py:540`).
+
+Counterexample, `collected_outputs_never_leave_a_billing_instance_unnoticed`
+in `src/job/tests/invariants.rs`: save a record with `succeeded`,
+`collected`, not destroyed, linger 0; run `outputs` and `ls` with a runner
+that fails every command. Observed: `outputs` returns `Ok`, and neither
+command runs anything.
+
+Only `gpu job cancel` still destroys such a record, and nothing points the
+user to it. The instance bills until its armed deadline.
+
+### INV-C: a cancelled job has no billing instance
+
+**Broken.** `gpu job cancel` sets `cancelled` before the destroy and saves it
+whether or not the destroy worked (`src/job.rs:1003-1016`; the comment says
+this keeps a retry safe). After a failed destroy, `gpu job outputs` refuses
+the job as cancelled, and the MCP server lists it as ended.
+
+Counterexample, `a_cancelled_job_has_no_billing_instance`: a running record,
+a runner that fails every command, `cancel`. Observed: `cancel` returns an
+error, and the saved record is `cancelled` with `destroyed: false`.
+
+A retry of `gpu job cancel` does destroy it, since the record is not done.
+The fault is that the state label hides the bill; `Instance::Destroying` in
+the sketch above fixes both this and INV-2.
+
+### INV-O1: a launched offer meets every requested constraint
+
+**Broken, conditional on Vast.** `OfferSearch::offers`
+(`src/vast/offers.rs:130`) rechecks price (`src/vast/offers.rs:150`) and the
+`deverified` flag, nothing else. `named_offer` and `pick`
+(`src/vast/offers.rs:185-237`) check the offer ID and price. GPU name, GPU
+count, GPU RAM, reliability, disk, verification and VM support are all left
+to Vast's server-side query.
+
+Counterexamples in `src/tests/invariants.rs`, with a fake `vastai` that
+answers every search with an 8 GB offer (ID 8, $0.05/hr) and a 16 GB offer
+(ID 16, $0.09/hr), as a stale cache, a changed query syntax or a Vast bug
+would:
+
+- `gpu up --no-repo --mode container --gpu "RTX 5060 Ti" --expire 2h --dry-run --min-gpu-ram 15 --yes`
+  launches offer 8 (`the_cheapest_pick_meets_min_gpu_ram_even_if_vast_does_not_filter`).
+- the same with `--offer 8` instead of `--yes` exits 0 and launches offer 8
+  (`a_named_offer_meets_min_gpu_ram_even_if_vast_does_not_filter`).
+
+With a fake that filters as Vast does, `src/tests/gpu_ram.rs` shows both
+paths behave. The invariant holds exactly as far as Vast's filter does.
+
+### INV-M4: an MCP caller can ask for a GPU RAM minimum
+
+**Not well defined:** the MCP tool has no way to state the constraint, so a
+launch cannot violate it. `run_job` (`mcp/src/gpu_mcp/tools.py:220`) passes
+`--gpu`, `--num-gpus`, `--max-price`, `--expire`, `--disk` and source flags,
+and runs `gpu job start --yes`, which picks the cheapest match. For a model
+sold with two memory sizes the caller gets the smaller one.
+`test_run_job_passes_a_gpu_ram_minimum` (xfail) records the gap: the call
+fails with an unexpected keyword argument.
+
+### INV-M2: the MCP daily cap is a real number
+
+**Broken.** `_number` (`mcp/src/gpu_mcp/config.py:118`) rejects
+`value <= 0`, and `nan <= 0` is false, so `daily_spend_per_caller = nan` (valid
+TOML) loads. `Ledger.reserve` then compares `used + usd > nan + 1e-9`, which
+is always false (`mcp/src/gpu_mcp/ledger.py:64`). `inf` also loads; whether
+that should mean "no cap" is a choice the code does not make on purpose.
+`max_price_per_hour` goes through the same check.
+
+Counterexample: `test_a_daily_cap_that_is_not_a_number_is_refused` (xfail:
+config loads), and `test_a_nan_cap_lets_any_reservation_through` (passes:
+three reservations of $1,000,000 each go through).
+
+The Rust caps do not have this hole: `cap_setting` in `src/guardrails.rs`
+requires a finite positive number.
+
+### INV-M3: an ended MCP launch holds at most what it could have cost
+
+**Broken.** `run_job` reserves `price × seconds / 3600` with the price cap
+(`mcp/src/gpu_mcp/tools.py:259`). `_launch` (`mcp/src/gpu_mcp/tools.py:318`)
+gives it back only when gpu's envelope shows `created: false`, and settles it
+to the rented rate only on success. A launch that created an instance and
+then failed (setup error, readiness timeout after create, upload failure)
+keeps the worst case, although gpu destroyed the instance and its envelope
+carries `price_per_hour`.
+
+Counterexample, `test_a_failed_launch_that_created_an_instance_holds_its_rented_price`
+(xfail): cap $1.00/hr, `expire` 2h, fake gpu fails with `created: true` and
+`price_per_hour: 0.5`. Observed: $2.00 held for 24 hours. At most $1.00
+could have been spent. With the test config's $5 daily cap, two such
+failures refuse the third launch.
+
+The case with no envelope at all (the gpu process died) correctly keeps the
+reservation; `test_launch_that_dies_without_an_envelope_keeps_its_reservation`
+covers it.
+
+### INV-L1 and INV-L2: the Rust spend ledger
+
+- **INV-L1, held under 500 cases** (5,000 in a one-off run): any sequence of
+  `reserve`, `claim_best_effort` and `release_best_effort` keeps the 24-hour
+  total at or under the cap, a refused reserve writes nothing and exits 15,
+  claiming never changes the total and releasing never raises it
+  (`reserve_claim_and_release_keep_the_total_under_the_cap`,
+  `src/spend/tests/invariants.rs`). This rests on `reserve` checking
+  `spent + estimate > cap` and writing in one locked update
+  (`src/spend.rs:135-170`).
+- **INV-L2, broken:** `settle` (`src/spend.rs:219`) replaces an estimate with
+  the bill without looking at the cap. Counterexample,
+  `the_total_never_exceeds_the_cap_after_settling`: cap $1.00, reserve
+  $0.90, claim, settle at $1.20. Observed: total $1.20. Vast bills storage and
+  bandwidth on top of the hourly rate, so a bill above the estimate is
+  possible. The next reserve is refused, so this costs refusals, not money.
+- Only `gpu down` settles (`src/vast/instance.rs:310`). `gpu run`, `gpu job`
+  and `destroy_created` (`src/vast/instance.rs:227`) leave the estimate,
+  which is the full rate × time to deadline (`src/guardrails.rs:140-145`). A
+  2-hour `gpu run` that finishes in 5 minutes counts as 2 hours for a day.
+
+### INV-1: a destroyed job never reads running
+
+**Broken.** See the job record state machine. Two pieces of evidence:
+
+- Kani: `merging_a_stale_copy_keeps_destroyed_records_settled`
+  (`src/job/proofs.rs`) assumes both copies are settled (destroyed implies
+  not booting or running), merges, and reaches a failed assertion. It is
+  marked `should_panic`.
+- Test: `a_destroyed_job_never_reads_running_after_two_saves`
+  (`src/job/tests/invariants.rs`). A record is saved; copy A applies "job
+  running" at t=8100; copy B applies "instance gone" at t=8200 (deadline 8200)
+  and saves `expired, destroyed`; A saves. Observed: the file holds
+  `running, destroyed`, and `gpu job status` prints it without running any
+  command.
+
+In one process it holds: `one_process_never_leaves_a_destroyed_job_running`
+(INV-J1, 500 cases, 5,000 one-off) runs random sequences of observations and
+`outputs` collections through `save`, and checks that a destroyed record is
+never booting or running and that `destroyed`, `collected` and the exit code
+are never lost. It assumes the supervisor does not report a job as running
+after reporting its exit or being lost.
+
+INV-J2, `merging_never_forgets_what_either_copy_recorded` (500, 5,000
+one-off): after `merge`, `destroyed`, `collected`, the exit code and
+`cancelled` are each set when either copy had them. This is the property
+`merge` was written for, and it holds; it is the state label it does not
+merge.
+
+### INV-G: observing a gone instance settles the record
+
+**Proved (Kani).** `a_gone_instance_always_settles_the_record`: for every
+state, exit code, flags and time (bounded away from `i64::MIN`), with outputs
+not collected, `apply(Seen::Gone)` sets `destroyed` and leaves a state other
+than booting or running.
+
+### INV-ID: a valid job ID is one file name
+
+**Proved (Kani)** for IDs up to 8 bytes: `valid_ids_stay_one_file_name`. Any
+string `valid_id` (`src/job.rs:110`) accepts is non-empty and has no `/`, `.`
+or NUL, so `record_path` cannot leave the state directory. The function
+checks each character independently, so the 8-byte bound covers every
+pattern that matters; a longer proof only costs time.
+
+### INV-9: elapsed time never overflows
+
+**Broken, low.** `Record::elapsed` (`src/job.rs:253`) computes
+`ended_at.unwrap_or(now) - created_at`. `Record::from_value` accepts any
+integer, so a damaged or hand-edited record with `created_at` near
+`i64::MIN` overflows: Kani's `elapsed_never_overflows` finds "attempt to
+subtract with overflow" (`should_panic`). `apply`'s `expires_at - 60` has the
+same shape. Debug builds panic, release builds wrap and print a wrong
+duration or state. A real record cannot get there.
+
+### INV-DC: destroyed implies created
+
+**Proved from the code.** The only Vast destroys during a launch are in
+`settle` (`src/run.rs:953`) and `destroy_created`, and both take
+`session.created_id`. That is set only in the `created` callback
+(`src/run.rs:843`), which `VastBackend::launch` calls after it has the
+instance ID and has set `created: true` (`src/vast/run.rs:110-122`).
+`gpu job outputs` and `gpu job cancel` destroy the instance of a saved
+record, and records are saved only after a launch (`save_started`,
+`src/job.rs:394`).
+
+### INV-ENV: JSON envelopes agree about `ok` and `error`
+
+**Proved from the code.** `envelope` (`src/output.rs:23-39`) sets
+`ok = outcome.is_ok()` and inserts `error` only for `Err`, so `ok` is false
+exactly when `error` is present, and the error message passes through
+`redact_text`. The process exit status agrees: `main_with` returns
+`error.exit_code()` (`src/lib.rs:113`), which is non-zero for every error
+built from a non-zero remote exit (`src/remote.rs:130-134`,
+`src/modal/transport.rs:74-78`, `src/run.rs:1284-1288`). The MCP side
+requires both, `code == 0 and envelope.ok` (`mcp/src/gpu_mcp/gpu.py`).
+
+### INV-P1: output paths never escape the work folder
+
+**Held under 1,000 random archives** (10,000 one-off).
+`unpacking_never_writes_or_links_outside_the_outputs`
+(`src/run_files/tests/invariants.rs`) writes tar archives byte for byte from
+files, directories and symlinks with names that include `.`, `..` and paths
+outside `outputs/`, and link targets such as `..`, `../..`, `a/../..`,
+absolute paths and `../outside`. After `unpack` (`src/run_files.rs:346`),
+whether it succeeds or refuses, nothing new exists outside `outputs/` and
+every link under the destination that resolves, resolves inside it. About
+half the archives unpack fully and about a quarter keep at least one link,
+so the link checks in `link_inside` and `resolve`
+(`src/run_files.rs:384-426`) are exercised. Dangling links are not followed
+by the check; the code rejects them lexically.
+
+### INV-M6: the MCP server serves only files inside the job's results
+
+**Held.** `test_read_output_never_serves_a_file_outside_the_results` (1,000
+examples) asks `_read_output` (`mcp/src/gpu_mcp/tools.py:457`) for random
+paths built from file names, `..`, `.`, a symlink to an outside file and a
+symlink to an outside directory, absolute or not. Every answer is a refusal
+or a file inside the results. `test_listing_never_shows_a_file_outside_the_results`
+checks the listing with the same tree. `test_inline_files_land_inside_the_launch_folder`
+(2,000 examples) gives `_inline_files` (`mcp/src/gpu_mcp/tools.py:576`) random
+paths over `a b . / \ NUL - _`; every accepted path stays inside the launch
+folder and outside `gpu-runs/` and `.git/`.
+
+### INV-M1: the MCP ledger never passes the daily cap
+
+**Held under 1,000 examples.** `test_ledger_never_passes_the_cap`: random
+reserve, release and settle sequences. After each step the 24-hour total is
+at most the cap (plus the code's own 1e-9 slack), and a refused reserve
+changes nothing. It assumes a launch settles at or below its reservation,
+which holds because gpu keeps the rented price at or under `--max-price`
+(`src/vast/offers.rs:150`, `src/vast/offers.rs:226`).
+
+### INV-S1: a secret assignment is always redacted
+
+- **Held under 2,000 cases** for one-token values:
+  `a_one_token_secret_assignment_is_always_redacted` puts a key matching
+  `SECRET_ASSIGNMENT` (`src/redact.rs:15`) in front of a 6-24 character value
+  as `k=v`, `k: v`, `"k": "v"` or `k: Bearer v`, inside random text. The
+  value never survives `redact_text`.
+- **Broken** for two shapes (`a_basic_auth_or_quoted_secret_is_redacted`):
+  - `Authorization: Basic dXNlcjpodW50ZXIy` becomes
+    `Authorization: REDACTED dXNlcjpodW50ZXIy`. The pattern skips only
+    `Bearer`, so it redacts the word `Basic`.
+  - `password="correct horse battery"` becomes
+    `password="REDACTED horse battery"`. The value ends at the first space.
+
+### INV-S2: a protected secret never survives a diagnostic
+
+**Held under 2,000 cases.** `a_protected_secret_never_survives_a_diagnostic`
+registers 1-3 random lowercase secrets with `protect_secret` and embeds them
+in random text; `safe_diagnostic` (`src/ctx.rs:415`) removes every one. It
+also follows from the code: replacements go longest first and insert
+`REDACTED`, which is upper case, so a replacement cannot create a new
+lowercase match.
+
+### INV-SEC: secrets never reach printed output
+
+**Not well defined.** There is no single place output passes through.
+Errors are redacted (`src/lib.rs:94`, `src/lib.rs:110`, `src/output.rs:33`), Vast output that
+is echoed goes through `redact` (`src/vast.rs:260`), and protected values
+through `safe_diagnostic`. `ctx.println` itself does not redact, and job logs
+print the remote program's output as it is, by design. What can be stated
+and tested is INV-S1 and INV-S2. A stronger rule would need one output
+writer that applies both.
+
+### INV-E: every rented instance has an armed expiry or is destroyed
+
+**Not well defined as a local invariant; argued from the code.** The
+deadline is enforced in three ways:
+
+1. the onstart script starts `remote/expiry_guard.sh` with the deadline, so
+   it holds from the container's first boot even if the CLI never reaches
+   SSH, and resumes after a reboot;
+2. the CLI arms `remote/expiry_remote.sh` once SSH works
+   (`src/vast/run.rs:140`) and fails the launch, destroying the instance, if
+   that fails;
+3. `settle` destroys on any launch failure the CLI lives to see.
+
+The gap is between the create request (`src/vast/run.rs:101`) and the first
+container start. If the CLI process dies there (closed laptop, kill, lost
+terminal) while Vast is still pulling the image or the host never starts the
+container, nothing is armed. The interrupt notice tells the user to check
+`gpu ls`. Whether Vast bills the GPU while an instance is loading I could
+not check. Two further conditions are assumed, not checked: the boot guard
+needs `curl` and `flock` in the image, which a custom `--image` may lack (the
+CLI's own arming would then fail and destroy the instance, but only if the
+CLI is alive), and `destroy-request-accepted` is terminal, so a destroy that
+Vast accepted and did not carry out is not retried.
+
+### INV-SUM: ledger totals equal the sum of entries
+
+**Not well defined.** Neither ledger stores a total. Rust's `window_total`
+(`src/spend.rs:96`) and Python's `Ledger.spent` sum the entries in the
+window each time, so the rule is true by definition. The meaningful version
+is INV-L1/INV-L2 and INV-M1.
+
+### INV-M5: an OAuth client mid-login is never pruned
+
+**Broken.** `_prune_clients` (`mcp/src/gpu_mcp/auth.py:119-136`) counts a
+client as live only if it holds an unexpired access or refresh token. When
+the store holds `MAX_CLIENTS` (100) clients, each registration deletes the
+oldest idle one, even inside the one-hour grace period
+(`mcp/src/gpu_mcp/auth.py:135`). Registration is open.
+
+Counterexample, `test_a_client_mid_login_survives_other_registrations`
+(xfail): a client registers, authorizes and returns from GitHub with a code;
+100 more clients register; the code exchange then fails with
+`401 invalid_client`.
+
+## Other observations
+
+Low-consequence notes without a test:
+
+- `sweep_work` (`mcp/src/gpu_mcp/tools.py:290`) treats a job missing from
+  `gpu job ls` as ended (`_unended(None)` is false). `gpu job ls` lists a
+  damaged record under `damaged_records`, not `jobs`, so the launch folder of
+  a damaged record is removed after the retention period whatever the job's
+  state. With the default retention (7 days) and a `max_expire` shorter than
+  that, the job has ended by then, so this only loses the server's copy of
+  its downloaded outputs.
+- `exchange_refresh_token` revokes the family of a token it rotates, but a
+  replayed old refresh token is only refused; the new family keeps working.
+  OAuth 2.1 recommends revoking on reuse. This is a policy choice, not an
+  invariant the code relies on.
+- The MCP ledger lock is a `threading.Lock`; two server processes sharing a
+  data directory would race. The server is run as one process.
+- Owner-identifying text already committed: the git history's commit author
+  name and email. `.DS_Store` at the repository root holds only the entry
+  name `target`. The README's macOS example paths use a placeholder account
+  name. Nothing was changed.
+
+## One coherent implementation PR
+
+These recommendations fit together in one PR, because they touch the same
+types and the same four commands (`status`, `outputs`, `cancel`, `ls`):
+
+1. **Typed job record** (job record state machine): `Job`, `Instance` with
+   `Destroying`, `Outputs`, a derived label and a per-field monotonic
+   `merge`. Read the old JSON shape and write a new one with a version
+   field. This fixes INV-1, INV-2 and INV-C: `outputs`, `cancel` and `ls`
+   retry a destroy that is owed, and nothing prints `cancelled` or `running`
+   for an instance in the wrong state. Turn the three ignored tests and the
+   `should_panic` Kani harness into normal ones, and add a Kani proof that
+   the new `merge` is monotonic.
+2. **Settle the ledger wherever an instance is destroyed** (spend ledgers):
+   add the entry kind, and settle from `settle` in `src/run.rs`, `outputs`
+   and `cancel`, at rate × billed time. It shares the destroy paths with
+   step 1, and fixes the wrong refusals of finding 7.
+
+A second, smaller PR can take the independent guard rails, each a few lines
+with its test already written:
+
+- `Checked` offers through `failed_filters` (INV-O1);
+- MCP: refuse non-finite caps (INV-M2), settle a created-then-failed launch
+  at its envelope's `price_per_hour` (INV-M3), add `min_gpu_ram` to
+  `run_job` (INV-M4), and keep clients with a pending login (INV-M5);
+- `redact_text`: any auth scheme word, and quoted values to the closing quote
+  (INV-S1);
+- checked subtraction in `elapsed` and `apply` (INV-9).
+
+The launch typestate and the stored expiry state are worth doing when that
+code is next changed, not on their own.
+
+## How to run everything
+
+```sh
+# Rust: property tests run with the rest.
+cargo test --locked
+# Tests that show broken invariants (each fails today).
+cargo test --locked --lib invariants -- --ignored
+# Kani (needs cargo-kani); 4 harnesses, about 2 minutes.
+cargo kani --lib
+# MCP: property tests run with the rest; xfail tests fail as expected.
+uv run --locked --directory mcp pytest
+uv run --locked --directory mcp pytest tests/test_invariants.py --runxfail
+```
+
+Dev dependencies: `hypothesis` (MCP dev group) for the Python property tests.
+Rust uses the `proptest` dev dependency the crate already had. `Cargo.toml`
+gains a `check-cfg` entry for `cfg(kani)` so normal builds don't warn about
+the Kani module; Kani itself is not a dependency.

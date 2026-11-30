@@ -1,6 +1,8 @@
 use super::*;
 use crate::testing::*;
 
+mod invariants;
+
 fn seed(ctx: &Ctx, entries: &[(&str, i64, f64)]) {
     let entries: Vec<Entry> = entries
         .iter()

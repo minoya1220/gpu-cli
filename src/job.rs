@@ -26,6 +26,8 @@ use crate::run::{
 use crate::vast;
 use crate::vast::run::VastBackend;
 
+#[cfg(kani)]
+mod proofs;
 #[cfg(test)]
 mod tests;
 

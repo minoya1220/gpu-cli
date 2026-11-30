@@ -4,6 +4,8 @@ use crate::testing::{FakeRunner, TestEnv};
 use std::fs;
 use std::path::Path;
 
+mod invariants;
+
 #[test]
 fn git_upload_respects_ignores_edits_and_cwd_subtree_without_recursing_links() {
     let env = TestEnv::new();

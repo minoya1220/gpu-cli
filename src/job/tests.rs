@@ -1,6 +1,8 @@
 use super::*;
 use crate::testing::TestEnv;
 
+mod invariants;
+
 fn record() -> Record {
     Record {
         job_id: "20260101T000000Z-123".into(),

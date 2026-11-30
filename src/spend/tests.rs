@@ -10,6 +10,11 @@ fn seed(ctx: &Ctx, entries: &[(&str, i64, f64)]) {
             key: key.to_string(),
             at: *at,
             usd: *usd,
+            kind: if key.starts_with("pending:") {
+                Kind::Reserved
+            } else {
+                Kind::Launched
+            },
         })
         .collect();
     let path = ledger_path(&ctx.env);
@@ -163,4 +168,60 @@ fn settle_without_a_ledger_creates_nothing() {
     let ctx = t.ctx().build();
     settle(&ctx, "vast:1", 1.0).unwrap();
     assert!(!ledger_path(&ctx.env).exists());
+}
+
+#[test]
+fn entries_without_a_kind_are_read_as_before() {
+    let t = TestEnv::new();
+    let ctx = t.ctx().build();
+    let now = ctx.clock.now().as_second();
+    let path = ledger_path(&ctx.env);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{"launches":[{{"key":"pending:{now}:0","at":{now},"usd":0.5}},{{"key":"vast:1","at":{now},"usd":2}}]}}"#
+        ),
+    )
+    .unwrap();
+    let entries = parse(&ctx.env, &std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(entries[0].kind, Kind::Reserved);
+    assert_eq!(entries[1].kind, Kind::Launched);
+    assert_eq!(window_total(&ctx).unwrap(), 2.5);
+}
+
+#[test]
+fn a_bill_under_the_estimate_counts_the_bill_and_keeps_the_estimate() {
+    let t = TestEnv::new();
+    let ctx = t.ctx().build();
+    let r = reserve(&ctx, budget(10.0, 2.0)).unwrap();
+    claim_best_effort(&ctx, r, "vast:7");
+    settle(&ctx, "vast:7", 0.5).unwrap();
+    let text = std::fs::read_to_string(ledger_path(&ctx.env)).unwrap();
+    assert!(text.contains(r#""kind": "billed""#), "{text}");
+    assert!(text.contains(r#""estimate": 2.0"#), "{text}");
+    assert!(text.contains(r#""billed": 0.5"#), "{text}");
+    assert_eq!(window_total(&ctx).unwrap(), 0.5);
+    // A later, larger bill for the same launch is still held to the
+    // estimate it was approved at, not to the first bill.
+    settle(&ctx, "vast:7", 3.0).unwrap();
+    assert_eq!(window_total(&ctx).unwrap(), 2.0);
+}
+
+#[test]
+fn a_bill_that_is_not_an_amount_is_ignored() {
+    let t = TestEnv::new();
+    let ctx = t.ctx().build();
+    let r = reserve(&ctx, budget(10.0, 2.0)).unwrap();
+    claim_best_effort(&ctx, r, "vast:7");
+    for billed in [f64::NAN, f64::INFINITY, -1.0] {
+        settle(&ctx, "vast:7", billed).unwrap();
+    }
+    assert_eq!(window_total(&ctx).unwrap(), 2.0);
+}
+
+#[test]
+fn at_rate_bills_by_the_second_and_never_below_zero() {
+    assert_eq!(at_rate(0.36, 1800), 0.18);
+    assert_eq!(at_rate(0.36, -5), 0.0);
 }

@@ -1011,6 +1011,14 @@ fn settle(owned: &Owned, mut outcome: Result<()>, started: f64) -> Result<()> {
         failure_phase = Value::str("cleanup");
     } else {
         ctx.result("destroyed", Value::Bool(true));
+        crate::spend::settle_best_effort(
+            ctx,
+            &crate::spend::key(backend.provider().key(), id),
+            crate::spend::at_rate(
+                session.rate,
+                ctx.clock.now().as_second() - session.created_at,
+            ),
+        );
         ctx.set_interrupt_notice(None);
         if let Err(Error::Status(ExitCode::WaitTimeout, message)) = &mut outcome {
             *message = format!("Instance {id} was destroyed. {message}").into();

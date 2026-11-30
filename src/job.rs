@@ -357,10 +357,26 @@ fn refresh_from(
     timeout: f64,
 ) -> Result<Seen> {
     let seen = observe(ctx, record, live, timeout);
+    let was_gone = record.done();
     if apply(record, &seen, ctx.clock.now().as_second()) {
         save(ctx, record)?;
+        if !was_gone {
+            settle(ctx, record);
+        }
     }
     Ok(seen)
+}
+
+/// Replace a destroyed job's spend estimate with its rate times the time
+/// it billed. A record whose instance is not gone yet is left alone.
+fn settle(ctx: &Ctx, record: &Record) {
+    if let Some(at) = record.ended_at() {
+        crate::spend::settle_best_effort(
+            ctx,
+            &crate::spend::key(&record.provider, &record.instance),
+            record.cost(at),
+        );
+    }
 }
 
 fn down_text(record: &Record, provider: &str) -> String {
@@ -616,6 +632,7 @@ fn destroy(ctx: &Ctx, record: &mut Record) -> Result<()> {
         Err(_) => Instance::Destroying,
     });
     save(ctx, record)?;
+    settle(ctx, record);
     ctx.result("destroyed", Value::Bool(record.done()));
     destroyed.map_err(|error| still_owed(record, &error))
 }

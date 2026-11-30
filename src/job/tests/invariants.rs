@@ -236,3 +236,66 @@ fn a_cancelled_job_has_no_billing_instance() {
     assert!(saved.done());
     assert_eq!(saved.state(), CANCELLED);
 }
+
+/// INV-L1. Destroying a job's instance settles its launch in the spend
+/// ledger at the rented rate times the time it ran, so a finished job
+/// stops holding its whole estimate for 24 hours.
+#[test]
+fn a_destroyed_job_settles_its_spend_at_the_time_it_billed() {
+    let env = TestEnv::new();
+    let (runner, healed) = breaking_vast();
+    healed.store(true, Relaxed);
+    let ctx = env.ctx().runner(&runner).build();
+    let now = ctx.clock.now().as_second();
+    let path = crate::spend::ledger_path(&ctx.env);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{"launches":[{{"key":"vast:123","at":{},"usd":2.0}}]}}"#,
+            now - 1800
+        ),
+    )
+    .unwrap();
+    let mut r = record();
+    r.created_at = now - 1800;
+    r.expires_at = now + 7200;
+    r.job = Job::Running;
+    save(&ctx, &mut r).unwrap();
+    cancel(&ctx, &r.job_id).unwrap();
+    // Half an hour at $0.36 an hour.
+    let total = crate::spend::window_total(&ctx).unwrap();
+    assert!((total - 0.18).abs() < 0.01, "{total}");
+}
+
+/// INV-L1, found gone. A job whose instance another command destroyed
+/// settles the first time a refresh sees it gone.
+#[test]
+fn a_job_found_gone_settles_its_spend() {
+    let env = TestEnv::new();
+    let runner = FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
+        ["vastai", "show", "instances", ..] => ok("[]"),
+        _ => Err(crate::process::RunError::TimedOut),
+    });
+    let ctx = env.ctx().runner(&runner).build();
+    let now = ctx.clock.now().as_second();
+    let path = crate::spend::ledger_path(&ctx.env);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{"launches":[{{"key":"vast:123","at":{},"usd":2.0}}]}}"#,
+            now - 3600
+        ),
+    )
+    .unwrap();
+    let mut r = record();
+    r.created_at = now - 3600;
+    r.expires_at = now + 7200;
+    r.job = Job::Running;
+    save(&ctx, &mut r).unwrap();
+    ls(&ctx, None).unwrap();
+    assert!(load(&ctx, &r.job_id).unwrap().done());
+    let total = crate::spend::window_total(&ctx).unwrap();
+    assert!((total - 0.36).abs() < 0.01, "{total}");
+}

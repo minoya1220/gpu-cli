@@ -44,8 +44,8 @@ def test_run_job_maps_arguments_and_keeps_secrets_out(tools, fake_gpu, config):
     [c] = fake_gpu.calls()
     assert c["argv"] == [
         "--json", "job", "start", "--yes", "--gpu=RTX 4090", "--num-gpus=1", "--max-price=0.8",
-        "--expire=2h", "--owner=owner", "--source-repo=acme/widgets", "--ref=my-branch",
-        "--outputs=outputs", "--disk=40", "--setup=pip install -e .", "--include=scripts/job.sh",
+        "--disk=40", "--expire=2h", "--owner=owner", "--source-repo=acme/widgets", "--ref=my-branch",
+        "--outputs=outputs", "--setup=pip install -e .", "--include=scripts/job.sh",
         "--", "python", "train.py",
     ]
     workdir = config.data_dir / "work"
@@ -380,18 +380,81 @@ def test_list_jobs_is_the_callers_own(tools, fake_gpu):
     assert result["server_caps"]["daily_spend_per_caller"] == 5.0
 
 
-def test_search_offers_is_a_dry_run(tools, fake_gpu, config):
-    fake_gpu.reply("job start dry", {"gpu": "RTX 4090", "price_per_hour": 0.35, "estimated_spend": 0.35,
-                                     "request": ["vastai", "create", "instance", "987", "--image", "x"],
-                                     "dry_run": True})
-    result = call(tools, "search_offers", gpu_name="RTX 4090", max_price=0.5, expire="1h")
+def offer(offer_id, price, gpu_ram=24.0, location="Sweden, SE"):
+    """One row of gpu offers --provider vast --json."""
+    return {"id": offer_id, "machine_id": 5000 + offer_id, "gpu": "RTX 4090", "num_gpus": 1,
+            "gpu_ram_gb": gpu_ram, "price_per_hour": price, "reliability": 0.995,
+            "verification": "verified", "location": location}
+
+
+def test_search_offers_lists_matching_offers_cheapest_first(tools, fake_gpu, config):
+    fake_gpu.reply("offers", {"provider": "vast", "mode": "container", "query": "gpu_name=RTX_4090",
+                              "matched": 7, "offers": [offer(987, 0.35), offer(988, 0.42, location=None)]})
+    result = call(tools, "search_offers", gpu_name="RTX 4090", max_price=0.5, expire="2h",
+                  min_gpu_ram=20, disk=40, limit=2)
     [c] = fake_gpu.calls()
-    assert c["argv"] == ["--json", "job", "start", "--dry-run", "--yes", "--gpu=RTX 4090", "--num-gpus=1",
-                         "--max-price=0.5", "--expire=1h", "--owner=owner", "--", "true"]
-    assert c["cwd"].endswith("work/offers")
-    assert result["offer_id"] == "987" and result["price_per_hour"] == 0.35
-    assert result["daily_remaining"] == 5.0
-    assert "request" not in result
+    assert c["argv"] == ["--json", "offers", "--provider=vast", "--gpu=RTX 4090", "--num-gpus=1",
+                         "--max-price=0.5", "--disk=40", "--min-gpu-ram=20", "--sort=price", "--limit=2"]
+    assert [o["offer_id"] for o in result["offers"]] == [987, 988]
+    assert result["offers"][0] == {"offer_id": 987, "gpu": "RTX 4090", "num_gpus": 1, "gpu_ram_gb": 24.0,
+                                   "price_per_hour": 0.35, "estimated_spend": 0.7, "reliability": 0.995,
+                                   "location": "Sweden, SE"}
+    assert result["offers"][1]["location"] is None
+    assert result["matched"] == 7 and result["daily_remaining"] == 5.0
+    assert "query" not in result and "machine_id" not in result["offers"][0]
+
+
+def test_search_offers_default_and_capped_count(tools, fake_gpu):
+    fake_gpu.reply("offers", {"matched": 0, "offers": []})
+    call(tools, "search_offers", gpu_name="RTX 4090")
+    assert fake_gpu.calls()[-1]["argv"][-1] == "--limit=10"
+    for bad in (0, 26, True, "5"):
+        with pytest.raises(ToolError, match="limit"):
+            call(tools, "search_offers", gpu_name="RTX 4090", limit=bad)
+    with pytest.raises(ToolError, match="over the server cap"):
+        call(tools, "search_offers", gpu_name="RTX 4090", max_price=1.5)
+    assert len(fake_gpu.calls()) == 1
+
+
+def test_search_offers_with_no_match_is_an_empty_list(tools, fake_gpu):
+    fake_gpu.reply("offers", {"provider": "vast"}, code=10, error="No matching Vast offers.")
+    result = call(tools, "search_offers", gpu_name="RTX 4090")
+    assert result["offers"] == [] and result["matched"] == 0
+    assert result["note"] == "No matching Vast offers."
+    fake_gpu.reply("offers", {}, code=1, error="vastai failed")
+    with pytest.raises(ToolError, match="vastai failed"):
+        call(tools, "search_offers", gpu_name="RTX 4090")
+
+
+def test_run_job_passes_an_offer_through_with_every_cap(tools, fake_gpu, config):
+    started(fake_gpu, rate=0.35)
+    call(tools, "run_job", **RUN, offer=987, max_price=0.5, min_gpu_ram=20)
+    argv = fake_gpu.calls()[-1]["argv"]
+    assert argv[:9] == ["--json", "job", "start", "--yes", "--gpu=RTX 4090", "--num-gpus=1",
+                        "--max-price=0.5", "--min-gpu-ram=20", "--expire=2h"]
+    assert "--offer=987" in argv and argv.index("--offer=987") < argv.index("--")
+    # The caps still refuse before gpu runs, offer or not.
+    for change, message in [({"max_price": 1.5}, "over the server cap"),
+                            ({"expire": "5h"}, "over the server cap"),
+                            ({"offer": 0}, "offer must be"), ({"offer": "987"}, "offer must be"),
+                            ({"offer": True}, "offer must be")]:
+        with pytest.raises(ToolError, match=message):
+            call(tools, "run_job", **{**RUN, "offer": 987, **change})
+    assert len(fake_gpu.calls()) == 1
+    # The daily cap counts the price cap times the lifetime, as without an offer:
+    # 0.7 spent plus 2.0 held elsewhere leaves less than 4h at $1/hr.
+    tools.ledger.reserve("owner", 2.0, 5.0)
+    with pytest.raises(ToolError, match="daily spend cap"):
+        call(tools, "run_job", **{**RUN, "expire": "4h", "offer": 987})
+    assert len(fake_gpu.calls()) == 1
+
+
+def test_an_offer_gpu_refuses_gives_the_reservation_back(tools, fake_gpu):
+    fake_gpu.reply("job start", {"created": False, "offer_requested": 987}, code=11,
+                   error="Offer 987 costs $0.90/hr, above --max-price 0.5")
+    with pytest.raises(ToolError, match="above --max-price"):
+        call(tools, "run_job", **RUN, offer=987, max_price=0.5)
+    assert tools.ledger.spent("owner") == 0
 
 
 def test_login_without_valid_owner_label_is_refused(tmp_path, fake_gpu):

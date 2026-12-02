@@ -40,7 +40,12 @@ GPU_NAME = re.compile(r"[A-Za-z0-9 _.+-]{1,64}")
 OUTPUTS = re.compile(r"[A-Za-z0-9_.-][A-Za-z0-9_./-]{0,199}")
 MIN_EXPIRE = 600  # gpu reserves 10 minutes of the lifetime for collecting outputs
 NOT_FOUND = "Job {} not found."
-WAIT_TIMEOUT = 14  # gpu's exit status when an instance did not answer in time
+# gpu exit statuses this server acts on.
+NO_CAPACITY = 10
+OVER_MAX_PRICE = 11
+WAIT_TIMEOUT = 14  # an instance did not answer in time
+OFFERS_DEFAULT = 10
+OFFERS_MAX = 25
 RESERVED_TOP = {"gpu-runs", ".git"}
 
 
@@ -151,32 +156,28 @@ class GpuTools:
 
     async def search_offers(self, caller: str, gpu_name: str, num_gpus: int = 1,
                             max_price: float | None = None, expire: str = "1h",
-                            disk: int | None = None,
-                            min_gpu_ram: float | None = None) -> dict[str, Any]:
-        owner = self._owner(caller)
+                            disk: int | None = None, min_gpu_ram: float | None = None,
+                            limit: int = OFFERS_DEFAULT) -> dict[str, Any]:
+        self._owner(caller)
         price, seconds = self._caps(max_price, expire)
-        args = ["job", "start", "--dry-run", "--yes", f"--gpu={_gpu_name(gpu_name)}",
-                f"--num-gpus={_int(num_gpus, 'num_gpus', 1, 16)}", f"--max-price={price!r}",
-                f"--expire={expire}", f"--owner={owner}"]
-        if disk is not None:
-            args.append(f"--disk={_int(disk, 'disk', 1, 2000)}")
-        if min_gpu_ram is not None:
-            args.append(f"--min-gpu-ram={_gpu_ram(min_gpu_ram)}")
-        probe = self.work / "offers"
-        probe.mkdir(parents=True, exist_ok=True, mode=0o700)
-        res = await self._gpu([*args, "--", "true"], cwd=probe)
-        if not res.ok:
+        filters = _filters(gpu_name, num_gpus, price, disk, min_gpu_ram)
+        count = _int(limit, "limit", 1, OFFERS_MAX)
+        # The same search run_job's gpu job start --yes picks from, so a listed
+        # offer passes its --offer check with these filters.
+        res = await self._gpu(["offers", "--provider=vast", *filters, "--sort=price", f"--limit={count}"])
+        if res.ok:
+            offers = [_offer_view(o, seconds) for o in res.result.get("offers", []) if isinstance(o, dict)]
+            matched, note = res.result.get("matched"), None
+        elif res.code in (NO_CAPACITY, OVER_MAX_PRICE):
+            offers, matched, note = [], 0, res.error
+        else:
             raise ToolError(res.error)
-        r = res.result
-        request = r.get("request")
-        offer_id = request[3] if isinstance(request, list) and len(request) > 3 else None
         spent = self._spent(caller)
         return {
-            "note": "The cheapest matching Vast offer that run_job would rent now; offers change quickly.",
-            "gpu": r.get("gpu"),
-            "offer_id": offer_id,
-            "price_per_hour": r.get("price_per_hour"),
-            "estimated_spend": r.get("estimated_spend"),
+            "offers": offers,
+            "matched": matched,
+            "note": note or ("Cheapest first. Pass an offer_id to run_job as offer, with the same gpu, "
+                             "num_gpus, max_price, disk and min_gpu_ram; offers change quickly."),
             "expire_seconds": seconds,
             "max_price_per_hour": price,
             "server_caps": self._cap_view(),
@@ -227,8 +228,8 @@ class GpuTools:
                       max_price: float | None = None, outputs: str = "outputs",
                       files: dict[str, str] | None = None, setup: str | None = None,
                       no_setup: bool = False, image: str | None = None,
-                      disk: int | None = None,
-                      min_gpu_ram: float | None = None) -> dict[str, Any]:
+                      disk: int | None = None, min_gpu_ram: float | None = None,
+                      offer: int | None = None) -> dict[str, Any]:
         owner = self._owner(caller)
         price, seconds = self._caps(max_price, expire)
         if (not isinstance(source_repo, str) or not REPO.fullmatch(source_repo)
@@ -240,14 +241,12 @@ class GpuTools:
         if not isinstance(outputs, str) or not OUTPUTS.fullmatch(outputs) or ".." in outputs.split("/"):
             raise refuse("outputs must be a relative folder such as outputs.")
         inline = _inline_files(files or {}, self.config.limits)
-        args = ["job", "start", "--yes", f"--gpu={_gpu_name(gpu_name)}",
-                f"--num-gpus={_int(num_gpus, 'num_gpus', 1, 16)}", f"--max-price={price!r}",
+        args = ["job", "start", "--yes", *_filters(gpu_name, num_gpus, price, disk, min_gpu_ram),
                 f"--expire={expire}", f"--owner={owner}", f"--source-repo={source_repo}",
                 f"--ref={ref}", f"--outputs={outputs}"]
-        if disk is not None:
-            args.append(f"--disk={_int(disk, 'disk', 1, 2000)}")
-        if min_gpu_ram is not None:
-            args.append(f"--min-gpu-ram={_gpu_ram(min_gpu_ram)}")
+        if offer is not None:
+            # gpu checks the offer against every filter, the price cap included.
+            args.append(f"--offer={_int(offer, 'offer', 1, 2**62)}")
         if setup is not None and no_setup:
             raise refuse("Pass setup or no_setup, not both.")
         if setup is not None:
@@ -599,6 +598,32 @@ def _price(value: Any) -> bool:
     """A usable hourly price from gpu's envelope."""
     return (not isinstance(value, bool) and isinstance(value, (int, float))
             and math.isfinite(value) and value >= 0)
+
+
+def _filters(gpu_name: Any, num_gpus: Any, price: float, disk: Any, min_gpu_ram: Any) -> list[str]:
+    """The offer filters search_offers and run_job both pass, so they match the same offers."""
+    args = [f"--gpu={_gpu_name(gpu_name)}", f"--num-gpus={_int(num_gpus, 'num_gpus', 1, 16)}",
+            f"--max-price={price!r}"]
+    if disk is not None:
+        args.append(f"--disk={_int(disk, 'disk', 1, 2000)}")
+    if min_gpu_ram is not None:
+        args.append(f"--min-gpu-ram={_gpu_ram(min_gpu_ram)}")
+    return args
+
+
+def _offer_view(offer: dict[str, Any], seconds: int) -> dict[str, Any]:
+    """One row of gpu offers --json, with the estimated cost for the planned lifetime."""
+    price = offer.get("price_per_hour")
+    return {
+        "offer_id": offer.get("id"),
+        "gpu": offer.get("gpu"),
+        "num_gpus": offer.get("num_gpus"),
+        "gpu_ram_gb": offer.get("gpu_ram_gb"),
+        "price_per_hour": price,
+        "estimated_spend": round(price * seconds / 3600, 4) if _price(price) else None,
+        "reliability": offer.get("reliability"),
+        "location": offer.get("location"),
+    }
 
 
 def _gpu_ram(value: Any) -> str:

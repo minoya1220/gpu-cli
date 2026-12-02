@@ -339,6 +339,14 @@ class GpuTools:
                       workdir: Path, op: Op) -> dict[str, Any]:
         res = await self._gpu(args, cwd=workdir, timeout=None)
         r = res.result
+        attempts = _attempts(r)
+        # Every attempt but the last failed before its job started, and gpu
+        # retried only after destroying it: bill each one now. The last
+        # attempt is the one the envelope's own fields describe.
+        for attempt in attempts[:-1]:
+            price, billed = attempt.get("price_per_hour"), attempt.get("billed_seconds")
+            if _price(price) and _seconds(billed):
+                self.ledger.charge(caller, reservation, price * billed / 3600)
         if not res.ok:
             # gpu sets created to false while planning and to null once it sends
             # the create request; a failure before planning reports an empty
@@ -357,13 +365,16 @@ class GpuTools:
                     # The destroy is not confirmed: the instance may bill at
                     # its rented price until its deadline.
                     self.ledger.settle(caller, reservation, rate * seconds / 3600)
-            return {"ok": False, "launch_id": op.id, "error": res.error}
+            error = res.error
+            if len(attempts) > 1:
+                error += f" ({len(attempts)} attempts: " + "; ".join(map(_attempt_text, attempts)) + ")"
+            return {"ok": False, "launch_id": op.id, "error": error, "attempts": attempts}
         job_id = r.get("job_id")
         op.job_id = job_id
         rate = r.get("price_per_hour")
         if _price(rate):
             self.ledger.settle(caller, reservation, rate * seconds / 3600, job_id)
-        return {"ok": True, "launch_id": op.id, **_job_view(r)}
+        return {"ok": True, "launch_id": op.id, **_job_view(r), "attempts": attempts}
 
     # job_status ------------------------------------------------------------
 
@@ -376,7 +387,10 @@ class GpuTools:
                 return {"launch_id": job_id, "state": "starting",
                         "elapsed_seconds": int(time.time() - op.started)}
             if not op.result.get("ok"):
-                return {"launch_id": job_id, "state": "start_failed", "error": op.result["error"]}
+                failed = {"launch_id": job_id, "state": "start_failed", "error": op.result["error"]}
+                if op.result.get("attempts"):
+                    failed["attempts"] = op.result["attempts"]
+                return failed
             job_id = op.result["job_id"]
         status = await self._owned(caller, job_id)
         view = _job_view(status)
@@ -615,6 +629,33 @@ def _job_view(result: dict[str, Any]) -> dict[str, Any]:
     if "id" in view:
         view["instance_id"] = view.pop("id")
     return view
+
+
+ATTEMPT_FIELDS = ("machine_id", "offer_id", "id", "gpu", "location", "price_per_hour", "phase", "error",
+                  "billed_seconds", "cost", "job_id")
+
+
+def _attempts(result: dict[str, Any]) -> list[dict[str, Any]]:
+    """gpu's launch attempts, oldest first, with only the fields a caller needs."""
+    attempts = result.get("attempts")
+    if not isinstance(attempts, list):
+        return []
+    views = []
+    for attempt in attempts:
+        if isinstance(attempt, dict):
+            view = {k: attempt[k] for k in ATTEMPT_FIELDS if k in attempt}
+            if "id" in view:
+                view["instance_id"] = view.pop("id")
+            views.append(view)
+    return views
+
+
+def _attempt_text(attempt: dict[str, Any]) -> str:
+    """One attempt in a few words, for an error message."""
+    cost = attempt.get("cost")
+    paid = f", ${cost:.4f}" if _price(cost) else ""
+    return (f"machine {attempt.get('machine_id')} {attempt.get('phase')} "
+            f"{attempt.get('error') or 'ok'}{paid}")
 
 
 def _price(value: Any) -> bool:

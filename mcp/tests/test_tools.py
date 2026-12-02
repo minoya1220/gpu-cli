@@ -158,6 +158,56 @@ def test_a_launch_that_fails_after_create_settles_at_the_time_billed(tools, fake
     assert tools.ledger.spent("owner") == pytest.approx(0.05 + 1.0)
 
 
+FAILED_ATTEMPT = {"machine_id": 11, "offer_id": 1, "id": "1001", "gpu": "RTX 4090", "location": "Region, ZZ",
+                  "price_per_hour": 0.4, "phase": "booting", "error": "wait_timeout", "billed_seconds": 90,
+                  "cost": 0.01, "job_id": None}
+
+
+def test_a_retried_launch_bills_each_failed_attempt(tools, fake_gpu):
+    # gpu's first machine never booted ($0.4/hr for 90 s, $0.01); the second ran the job.
+    final = {**FAILED_ATTEMPT, "machine_id": 12, "offer_id": 2, "id": "1002", "phase": "started",
+             "error": None, "billed_seconds": None, "cost": None, "job_id": "job-1"}
+    fake_gpu.reply("job start", {**job("job-1"), "price_per_hour": 0.5, "phase": "started", "created": True,
+                                 "attempts": [FAILED_ATTEMPT, final]})
+    result = call(tools, "run_job", **RUN)
+    assert [a["phase"] for a in result["attempts"]] == ["booting", "started"]
+    assert result["attempts"][0]["instance_id"] == "1001" and "id" not in result["attempts"][0]
+    # The failed attempt's bill plus the running job's rented price times its lifetime.
+    assert tools.ledger.spent("owner") == pytest.approx(0.01 + 1.0)
+    # Billing the job later replaces only the job's own entry.
+    tools.ledger.bill("owner", "job-1", 0.25)
+    assert tools.ledger.spent("owner") == pytest.approx(0.01 + 0.25)
+
+
+def test_a_launch_whose_retries_all_fail_bills_every_attempt(tools, fake_gpu):
+    last = {**FAILED_ATTEMPT, "machine_id": 12, "offer_id": 2, "id": "1002", "phase": "uploading",
+            "error": "error", "price_per_hour": 0.5, "billed_seconds": 360, "cost": 0.05}
+    fake_gpu.reply("job start", {"created": True, "price_per_hour": 0.5, "destroyed": True,
+                                 "billed_seconds": 360, "attempts": [FAILED_ATTEMPT, last]},
+                   code=1, error="Upload failed")
+    with pytest.raises(ToolError, match=r"Upload failed.*2 attempts.*machine 11.*booting"):
+        call(tools, "run_job", **RUN)
+    assert tools.ledger.spent("owner") == pytest.approx(0.01 + 0.05)
+    # Together they never count more than the launch's reservation.
+    entries = json.loads(tools.ledger.path.read_text())["owner"]
+    assert sum(e["estimate"] for e in entries) == pytest.approx(2.0)
+
+
+def test_a_slow_launch_failure_reports_its_attempts_on_poll(tools, fake_gpu):
+    fake_gpu.reply("job start", {"created": True, "price_per_hour": 0.4, "destroyed": True,
+                                 "billed_seconds": 90, "attempts": [FAILED_ATTEMPT]},
+                   code=14, error="Readiness timeout", sleep=3)
+
+    async def go():
+        first = await tools.run_job("owner", **RUN)
+        await tools.ops[first["launch_id"]].task
+        polled = await tools.job_status("owner", first["launch_id"])
+        assert polled["state"] == "start_failed"
+        assert polled["attempts"][0]["machine_id"] == 11
+
+    run(go())
+
+
 def ended(job_id="job-1", elapsed=900, **extra):
     """A job record whose instance is destroyed after `elapsed` seconds at $0.5/hr."""
     fields = {"state": "succeeded", "exit_code": 0, "destroyed": True, "elapsed_seconds": elapsed,

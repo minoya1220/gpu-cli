@@ -73,6 +73,9 @@ pub(crate) struct Attempt {
     pub(crate) billed_seconds: Option<i64>,
     /// The job record a started `gpu job start` saved.
     pub(crate) job_id: Option<String>,
+    /// The results folder whose `result.json` is still to be written, once
+    /// the attempt was cleaned up.
+    pub(crate) results: Option<std::path::PathBuf>,
 }
 
 impl Attempt {
@@ -85,6 +88,76 @@ impl Attempt {
         self.billed_seconds
             .map(|seconds| crate::spend::at_rate(self.rate, seconds))
     }
+
+    fn offer_field(&self, key: &str) -> Value {
+        self.offer
+            .as_ref()
+            .and_then(|offer| offer.get(key))
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    /// The attempt as one entry of the JSON `attempts` list.
+    pub(crate) fn to_value(&self) -> Value {
+        let mut entry = Dict::new();
+        entry.insert("machine_id", self.offer_field("machine_id"));
+        entry.insert("offer_id", self.offer_field("id"));
+        entry.insert("id", self.stage.id().map_or(Value::Null, Value::str));
+        entry.insert("gpu", self.offer_field("gpu_name"));
+        entry.insert("location", self.offer_field("geolocation"));
+        entry.insert("price_per_hour", Value::Float(self.rate));
+        entry.insert("phase", Value::str(self.stage.name()));
+        entry.insert(
+            "error",
+            self.error
+                .as_ref()
+                .map_or(Value::Null, |error| Value::str(error.code_name())),
+        );
+        entry.insert(
+            "billed_seconds",
+            self.billed_seconds.map_or(Value::Null, Value::Int),
+        );
+        entry.insert("cost", self.cost().map_or(Value::Null, Value::Float));
+        entry.insert(
+            "job_id",
+            self.job_id.as_deref().map_or(Value::Null, Value::str),
+        );
+        Value::Dict(entry)
+    }
+
+    /// One line for a failed attempt: where it ran, how far it got, why it
+    /// failed and what it cost. `n` counts from 1.
+    pub(crate) fn summary(&self, n: usize) -> String {
+        let mut host = match self.machine() {
+            Some(machine) if !machine.starts_with("offer:") => format!("machine {machine}"),
+            _ => format!("offer {}", py_str(&self.offer_field("id"))),
+        };
+        if let Value::Str(location) = self.offer_field("geolocation") {
+            host.push_str(&format!(" in {location}"));
+        }
+        let why = self.error.as_ref().map_or("", Error::text);
+        let why = why.lines().next().unwrap_or("").trim_end_matches('.');
+        let mut why: String = why.chars().take(160).collect();
+        if why.is_empty() {
+            why = self.error.as_ref().map_or("", Error::code_name).into();
+        }
+        let cost = match (self.billed_seconds, self.cost()) {
+            (Some(seconds), Some(cost)) => {
+                format!("billed {seconds} s, ${}", crate::pyfmt::fixed(cost, 4))
+            }
+            _ => "bill unknown".into(),
+        };
+        format!(
+            "Attempt {n} failed before the command started, {} on {host} at ${}/hr: {why}. It was destroyed; {cost}.",
+            self.stage.name(),
+            crate::pyfmt::fixed(self.rate, 3),
+        )
+    }
+}
+
+/// The JSON `attempts` list.
+pub(crate) fn report(attempts: &[Attempt]) -> Value {
+    Value::List(attempts.iter().map(Attempt::to_value).collect())
 }
 
 #[cfg(test)]

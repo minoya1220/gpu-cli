@@ -371,7 +371,7 @@ fn run_inner(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, cwd: &Path, detached: bool
     };
     // gpu retries only an offer it chose itself; a named offer is the user's.
     let may_retry = backend.provider() == Provider::Vast && flags.yes && flags.offer.is_none();
-    let mut retries = retry::DEFAULT_RETRIES;
+    let mut retries = flags.retries;
     let mut attempts: Vec<Attempt> = Vec::new();
     // Before create, Ctrl-C cancels at once: nothing has been rented yet.
     ctx.begin_run();
@@ -391,7 +391,16 @@ fn run_inner(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, cwd: &Path, detached: bool
             .is_some_and(|error| retry::host_failed_before_start(&attempt.stage, error))
             && attempt.billed_seconds.is_some()
             && ctx.interrupts() == 0;
+        if host_failed {
+            let _ = ctx.eprintln(&attempt.summary(attempts.len() + 1));
+        }
+        let results = attempt.results.clone();
         attempts.push(attempt);
+        ctx.result("attempts", retry::report(&attempts));
+        let outcome = match results {
+            Some(local) => write_result(ctx, &local, outcome),
+            None => outcome,
+        };
         if !host_failed {
             return outcome;
         }
@@ -465,6 +474,7 @@ impl Launch<'_> {
             error: None,
             billed_seconds: None,
             job_id: None,
+            results: None,
         };
         let outcome = self.attempt_inner(backend, quote, &mut attempt);
         attempt.error = outcome.as_ref().err().cloned();
@@ -546,6 +556,7 @@ impl Launch<'_> {
         };
         let (outcome, billed) = settle(&owned, outcome, self.started);
         attempt.billed_seconds = billed;
+        attempt.results = Some(session.local.clone());
         outcome
     }
 
@@ -1257,6 +1268,12 @@ fn settle(owned: &Owned, mut outcome: Result<()>, started: f64) -> (Result<()>, 
     } else {
         ctx.result("phase", failure_phase);
     }
+    (outcome, billed_seconds)
+}
+
+/// Write the run's envelope to `result.json` in its results folder, once
+/// the attempt is recorded in it.
+fn write_result(ctx: &Ctx, local: &Path, mut outcome: Result<()>) -> Result<()> {
     let object = crate::output::envelope(ctx, "run", &outcome);
     if local.exists() {
         if let Err(error) = fs::write(local.join("result.json"), pyjson::dumps(&object, None)) {
@@ -1266,7 +1283,7 @@ fn settle(owned: &Owned, mut outcome: Result<()>, started: f64) -> (Result<()>, 
         }
         let _ = ctx.eprintln(&format!("Results: {}", local.display()));
     }
-    (outcome, billed_seconds)
+    outcome
 }
 
 /// Stop a failed job, fetch the rest of its log and download its outputs

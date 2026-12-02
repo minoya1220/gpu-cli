@@ -5,7 +5,9 @@ the gpu process starts, then replaces it with the rented price times its
 lifetime once the job runs. When its instance is destroyed, wherever the
 server sees that, the launch is billed: the rented price times the time the
 instance billed. A launch that gpu reports as never created gives its
-reservation back. A ledger that cannot be read refuses launches.
+reservation back. When gpu retried a launch on another machine, each failed
+attempt's bill moves out of the reservation into an entry of its own. A
+ledger that cannot be read refuses launches.
 
 An entry keeps the reservation that was checked against the cap as its
 `estimate` and counts the smaller of that and any later amount, so no
@@ -87,6 +89,28 @@ class Ledger:
                *, billed: bool = False) -> None:
         """Replace reservation `key` with `usd` (the final bill when `billed`), or drop it when None."""
         self._update(caller, lambda entry: entry.get("id") == key, usd, job_id, billed)
+
+    def charge(self, caller: str, key: str, usd: float) -> None:
+        """Move `usd`, the bill of a failed attempt within launch `key`, out of
+        that launch's reservation into an entry of its own. The two together
+        never count more than the reservation did."""
+        if not (math.isfinite(usd) and usd >= 0):
+            return
+        with self.lock:
+            now = time.time()
+            data = self._read()
+            entries = self._window(data.get(caller, []), now)
+            for n, entry in enumerate(entries):
+                if entry.get("id") == key:
+                    estimate = entry.get("estimate", entry["usd"])
+                    usd = min(usd, estimate)
+                    left = estimate - usd
+                    entries[n] = {**entry, "usd": min(entry["usd"], left), "estimate": left}
+                    break
+            entries.append({"id": secrets.token_hex(8), "at": now, "usd": usd, "estimate": usd,
+                            "billed": usd, "launch": key})
+            data[caller] = entries
+            self._write(data)
 
     def bill(self, caller: str, job_id: str, usd: float) -> None:
         """Settle the launch of `job_id` at what its destroyed instance billed."""

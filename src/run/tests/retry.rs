@@ -169,3 +169,78 @@ fn a_retry_counts_earlier_bills_against_the_session_cap() {
     assert_eq!(outcome.unwrap_err().exit_code(), 15);
     assert_eq!(rented(&fake), [1]);
 }
+
+#[test]
+fn retries_zero_turns_retrying_off() {
+    let fake = Fake::new(&[
+        offer(1, 11, 0.3, Host::NeverBoots),
+        offer(2, 12, 0.4, Host::Good),
+    ]);
+    let ctx = fake.ctx("{}");
+    let (outcome, envelope) = fake.run(&ctx, &flags(&["--expire", "1h", "--retries", "0"]), false);
+    assert_eq!(outcome.unwrap_err().exit_code(), 14);
+    assert_eq!(rented(&fake), [1]);
+    assert_eq!(fake.state().searches, 1);
+    let attempts = result(&envelope)
+        .get("attempts")
+        .and_then(Value::as_list)
+        .unwrap();
+    assert_eq!(attempts.len(), 1);
+}
+
+#[test]
+fn retries_sets_how_many_more_attempts_a_launch_makes() {
+    let fake = Fake::new(&[
+        offer(1, 11, 0.3, Host::NeverBoots),
+        offer(2, 12, 0.31, Host::NeverBoots),
+        offer(3, 13, 0.4, Host::Good),
+    ]);
+    let ctx = fake.ctx("{}");
+    let (outcome, _) = fake.run(&ctx, &flags(&["--expire", "1h", "--retries", "1"]), false);
+    assert_eq!(outcome.unwrap_err().exit_code(), 14);
+    assert_eq!(rented(&fake), [1, 2]);
+}
+
+#[test]
+fn every_attempt_is_reported_in_the_envelope_and_on_stderr() {
+    let fake = Fake::new(&[
+        offer(1, 11, 0.3, Host::NeverBoots),
+        offer(2, 12, 0.4, Host::Good),
+    ]);
+    let ctx = fake.ctx("{}");
+    let (outcome, envelope) = fake.run(&ctx, &flags(&["--expire", "1h"]), false);
+    outcome.unwrap();
+    let attempts = result(&envelope)
+        .get("attempts")
+        .and_then(Value::as_list)
+        .unwrap();
+    assert_eq!(attempts.len(), 2);
+    let failed = attempts[0].as_dict().unwrap();
+    assert_eq!(failed.get("machine_id"), Some(&Value::Int(11)));
+    assert_eq!(failed.get("offer_id"), Some(&Value::Int(1)));
+    assert_eq!(failed.get("id"), Some(&Value::str("1001")));
+    assert_eq!(failed.get("location"), Some(&Value::str("Region 11, ZZ")));
+    assert_eq!(failed.get("phase"), Some(&Value::str("booting")));
+    assert_eq!(failed.get("error"), Some(&Value::str("wait_timeout")));
+    let Some(Value::Int(billed)) = failed.get("billed_seconds") else {
+        panic!("{failed:?}");
+    };
+    assert!(*billed >= 60, "{billed}");
+    let Some(Value::Float(cost)) = failed.get("cost") else {
+        panic!("{failed:?}");
+    };
+    assert!((cost - 0.3 * *billed as f64 / 3600.0).abs() < 1e-9);
+    let good = attempts[1].as_dict().unwrap();
+    assert_eq!(good.get("machine_id"), Some(&Value::Int(12)));
+    assert_eq!(good.get("phase"), Some(&Value::str("started")));
+    assert_eq!(good.get("error"), Some(&Value::Null));
+    assert!(matches!(good.get("billed_seconds"), Some(Value::Int(_))));
+    let stderr = crate::testing::err(&ctx);
+    let line = stderr
+        .lines()
+        .find(|line| line.starts_with("Attempt 1 failed"))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    for part in ["machine 11", "Region 11, ZZ", "booting", "$0.0"] {
+        assert!(line.contains(part), "{line}");
+    }
+}

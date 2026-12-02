@@ -613,6 +613,9 @@ pub struct RunFlags {
     /// Readiness timeout in seconds (SSH, or Modal image build/pull and scheduling), not job runtime [default: 600; Modal: 1200]
     #[arg(long, value_parser = positive_seconds)]
     pub timeout: Option<f64>,
+    /// Times to retry on another machine when the host fails before the command starts (Vast, with --yes and no --offer); 0 disables
+    #[arg(long, value_name = "N", default_value_t = crate::run::retry::DEFAULT_RETRIES)]
+    pub retries: u32,
     /// Override the container image
     #[arg(long)]
     pub image: Option<String>,

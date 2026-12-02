@@ -19,8 +19,11 @@ use crate::run_files;
 use crate::vast::offers::OfferSearch;
 use crate::vast::Vast;
 
+pub(crate) mod stage;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use stage::Stage;
 
 pub const REMOTE_SOURCE: &str = include_str!("../remote/run_remote.sh");
 pub(crate) const DOWNLOAD_RESERVE: i64 = 600;
@@ -369,12 +372,11 @@ fn run_inner(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, cwd: &Path, detached: bool
     // Before create, Ctrl-C cancels at once: nothing has been rented yet.
     ctx.begin_run();
     let mut session = Session {
-        created_id: None,
+        stage: Stage::Searching,
         ledger,
         run_id: String::new(),
         local: results.clone(),
         paths: None,
-        launched: false,
         rate,
         created_at: 0,
     };
@@ -388,7 +390,7 @@ fn run_inner(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, cwd: &Path, detached: bool
         &mut session,
     );
     // A create failure without an ID cannot be cleaned up, just as before.
-    let Some(id) = session.created_id.clone() else {
+    let Some(id) = session.stage.id().map(str::to_owned) else {
         return outcome;
     };
     if detached && outcome.is_ok() {
@@ -453,15 +455,15 @@ struct Prepared {
 
 /// What a run owns once a paid instance may exist.
 pub(crate) struct Session {
-    pub(crate) created_id: Option<String>,
+    /// How far the launch got: the instance it owns, and whether the start
+    /// request went out.
+    pub(crate) stage: Stage,
     /// The launch estimate to reserve right before create.
     pub(crate) ledger: Option<crate::spend::Budget>,
     pub(crate) run_id: String,
     pub(crate) local: PathBuf,
     /// The remote state root and job directory, once known.
     pub(crate) paths: Option<(String, String)>,
-    /// Whether the job start request went out.
-    pub(crate) launched: bool,
     /// The hourly price the plan was approved at.
     pub(crate) rate: f64,
     /// When the instance was created, as the clock read it.
@@ -837,10 +839,11 @@ fn execute(
         });
     let backend_key = backend.provider().key();
     let mut reservation = crate::spend::reserve(ctx, session.ledger)?;
+    session.stage.request()?;
     let launched = backend.launch(ctx, request, job.deadline, timeout, &mut |id, named| {
         // Record ownership before any local I/O can fail. Launch readiness
         // failures must still reach provider-state-verified destruction.
-        session.created_id = Some(id.to_string());
+        session.stage.created(id)?;
         session.created_at = ctx.clock.now().as_second();
         crate::spend::claim_best_effort(
             ctx,
@@ -859,15 +862,16 @@ fn execute(
             "log_path",
             Value::str(session.local.join("log.txt").to_string_lossy()),
         );
-        Ok(())
+        session.stage.booting()
     });
     let id = match launched {
-        Err(error) if error.is_rejection() && session.created_id.is_none() => {
+        Err(error) if error.is_rejection() && session.stage.id().is_none() => {
             crate::spend::release_best_effort(ctx, reservation.take());
             return Err(error);
         }
         launched => launched?,
     };
+    session.stage.uploading()?;
     let run_id = session.run_id.clone();
     let jobdir = format!("/workspace/gpu-run-{run_id}");
     let root = format!("/root/.local/state/gpu-run/{run_id}");
@@ -927,7 +931,16 @@ fn execute(
         shell_quote(&root),
         shell_quote(&run_id)
     );
-    session.launched = true;
+    // A job started after its own deadline is killed at once with exit 17
+    // and an empty log: fail the launch instead, before anything runs.
+    if ctx.clock.now().as_second() >= job.deadline.as_second() - DOWNLOAD_RESERVE {
+        return Err(Error::status(
+            ExitCode::WaitTimeout,
+            "Booting and uploading used all of the job's time (its lifetime minus the 10 minutes kept for results); the command was not started.",
+        )
+        .next("retry with a longer --expire"));
+    }
+    session.stage.start()?;
     checked(
         ctx,
         backend,
@@ -972,7 +985,7 @@ fn settle(owned: &Owned, mut outcome: Result<()>, started: f64) -> Result<()> {
     if modal_lost && ctx.interrupts() == 0 {
         outcome = Err(Error::status(
             ExitCode::InstanceLost,
-            if session.launched {
+            if session.stage.started() {
                 "Modal sandbox ended while the job was running (possibly preempted); recovering the last committed outputs.".into()
             } else {
                 format!("Modal sandbox ended during {}, before the job started; the job never ran. A sandbox stops itself when its upload makes no progress for 5 minutes; check network access to Modal.", phase.get())
@@ -981,7 +994,7 @@ fn settle(owned: &Owned, mut outcome: Result<()>, started: f64) -> Result<()> {
     }
     // Before the start request nothing ran, so there is no log or output to
     // fetch: go straight to cleanup.
-    if let Some(paths) = session.paths.as_ref().filter(|_| session.launched) {
+    if let Some(paths) = session.paths.as_ref().filter(|_| session.stage.started()) {
         if modal_lost {
             if ctx.interrupts() < 2 {
                 phase.set("download");
@@ -1082,7 +1095,7 @@ pub(crate) fn recover(owned: &Owned, paths: &(String, String), outcome: &mut Res
     };
     let status = || response().and_then(|out| parse_status(&out.stdout));
     let mut last = None;
-    if outcome.is_err() && session.launched {
+    if outcome.is_err() && session.stage.started() {
         let _ = checked(
             ctx,
             backend,

@@ -1010,14 +1010,15 @@ fn settle(owned: &Owned, mut outcome: Result<()>, started: f64) -> Result<()> {
         outcome = Err(error);
         failure_phase = Value::str("cleanup");
     } else {
+        // From create to the confirmed destroy: what the instance billed,
+        // reported so a caller with its own ledger can settle the same way.
+        let billed = (ctx.clock.now().as_second() - session.created_at).max(0);
         ctx.result("destroyed", Value::Bool(true));
+        ctx.result("billed_seconds", Value::Int(billed));
         crate::spend::settle_best_effort(
             ctx,
             &crate::spend::key(backend.provider().key(), id),
-            crate::spend::at_rate(
-                session.rate,
-                ctx.clock.now().as_second() - session.created_at,
-            ),
+            crate::spend::at_rate(session.rate, billed),
         );
         ctx.set_interrupt_notice(None);
         if let Err(Error::Status(ExitCode::WaitTimeout, message)) = &mut outcome {

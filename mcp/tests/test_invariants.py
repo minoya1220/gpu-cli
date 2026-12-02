@@ -92,7 +92,7 @@ def test_run_job_passes_a_gpu_ram_minimum(tools, fake_gpu):
 
 
 def test_search_offers_passes_a_gpu_ram_minimum(tools, fake_gpu):
-    fake_gpu.reply("job start", {"request": ["vastai", "create", "instance", "7"]})
+    fake_gpu.reply("offers", {"matched": 0, "offers": []})
     call(tools, "search_offers", gpu_name="RTX 5060 Ti", min_gpu_ram=15.5)
     assert "--min-gpu-ram=15.5" in fake_gpu.calls()[0]["argv"]
 

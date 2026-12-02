@@ -68,6 +68,7 @@ class Config:
     allowed_github_users: frozenset[str]
     caps: Caps
     limits: Limits = field(default_factory=Limits)
+    allowed_github_ids: frozenset[int] = frozenset()
     host: str = "127.0.0.1"
     port: int = 8765
     gpu_binary: str = "gpu"
@@ -102,8 +103,24 @@ class Config:
         return (self.allow_loopback_redirects and parsed.scheme == "http"
                 and parsed.hostname in ("127.0.0.1", "localhost", "::1"))
 
-    def allowed(self, login: str | None) -> bool:
+    def allowed(self, login: str | None, github_id: int | None = None) -> bool:
+        """A listed numeric GitHub user ID, or a listed username.
+
+        IDs never change; a username can be renamed and then taken by
+        another account, so a username entry admits whoever holds it now.
+        """
+        if _github_id(github_id) and github_id in self.allowed_github_ids:
+            return True
         return bool(login) and login.lower() in self.allowed_github_users
+
+    def warnings(self) -> list[str]:
+        if not self.allowed_github_users:
+            return []
+        return [
+            "allowed_github_users lists GitHub usernames, which can be renamed and then taken by "
+            "another account. List numeric user IDs under allowed_github_ids instead "
+            "(gh api users/USERNAME --jq .id prints one)."
+        ]
 
     def owner_label(self, login: str) -> str:
         """The gpu --owner label for a GitHub login (gpu allows 1-32 of [a-z0-9_-])."""
@@ -114,6 +131,11 @@ class Config:
                 "map it under [owner_labels] in the server config."
             )
         return label
+
+
+def _github_id(value) -> bool:
+    """A GitHub numeric user ID: a positive integer, not a bool."""
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 def _number(table: dict, key: str, default=None, kind=float):
@@ -149,9 +171,14 @@ def from_dict(raw: dict, env: dict[str, str]) -> Config:
     loopback = parsed.hostname in ("127.0.0.1", "localhost")
     if not parsed.hostname or (parsed.scheme != "https" and not loopback) or parsed.path:
         raise ConfigError("public_url must be an https origin such as https://mac.tailnet.ts.net.")
-    users = raw.get("allowed_github_users")
-    if not isinstance(users, list) or not users or not all(isinstance(u, str) and u for u in users):
-        raise ConfigError("allowed_github_users must list at least one GitHub username.")
+    users = raw.get("allowed_github_users", [])
+    if not isinstance(users, list) or not all(isinstance(u, str) and u for u in users):
+        raise ConfigError("allowed_github_users must be a list of GitHub usernames.")
+    ids = raw.get("allowed_github_ids", [])
+    if not isinstance(ids, list) or not all(_github_id(i) for i in ids):
+        raise ConfigError("allowed_github_ids must be a list of numeric GitHub user IDs.")
+    if not users and not ids:
+        raise ConfigError("List at least one GitHub user ID under allowed_github_ids.")
     caps_raw = raw.get("caps", {})
     try:
         max_expire = parse_duration(caps_raw.get("max_expire", ""))
@@ -184,6 +211,7 @@ def from_dict(raw: dict, env: dict[str, str]) -> Config:
     return Config(
         public_url=public_url,
         allowed_github_users=frozenset(u.lower() for u in users),
+        allowed_github_ids=frozenset(ids),
         caps=caps,
         limits=limits,
         host=host,

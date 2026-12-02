@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import os
 import time
 
@@ -44,8 +45,8 @@ def test_run_job_maps_arguments_and_keeps_secrets_out(tools, fake_gpu, config):
     [c] = fake_gpu.calls()
     assert c["argv"] == [
         "--json", "job", "start", "--yes", "--gpu=RTX 4090", "--num-gpus=1", "--max-price=0.8",
-        "--expire=2h", "--owner=owner", "--source-repo=acme/widgets", "--ref=my-branch",
-        "--outputs=outputs", "--disk=40", "--setup=pip install -e .", "--include=scripts/job.sh",
+        "--disk=40", "--expire=2h", "--owner=owner", "--source-repo=acme/widgets", "--ref=my-branch",
+        "--outputs=outputs", "--setup=pip install -e .", "--include=scripts/job.sh",
         "--", "python", "train.py",
     ]
     workdir = config.data_dir / "work"
@@ -137,6 +138,84 @@ def test_failed_launch_gives_back_only_uncreated_reservations(tools, fake_gpu):
     fake_gpu.reply("job start", {}, code=2, error="Unknown ref main in acme/widgets.")
     with pytest.raises(ToolError, match="Unknown ref"):
         call(tools, "run_job", **RUN)
+    assert tools.ledger.spent("owner") == pytest.approx(2.0)
+
+
+def test_a_launch_that_fails_after_create_settles_at_the_time_billed(tools, fake_gpu):
+    # Rented at $0.5/hr, then the start failed and gpu destroyed it after 6 minutes.
+    fake_gpu.reply("job start", {"created": True, "price_per_hour": 0.5, "destroyed": True,
+                                 "billed_seconds": 360}, code=1, error="Job start failed")
+    with pytest.raises(ToolError, match="Job start failed"):
+        call(tools, "run_job", **RUN)
+    assert tools.ledger.spent("owner") == pytest.approx(0.05)
+    [entry] = json.loads(tools.ledger.path.read_text())["owner"]
+    assert entry["billed"] == pytest.approx(0.05) and entry["estimate"] == pytest.approx(2.0)
+    # A destroy gpu could not confirm may bill to the deadline: the rented price times the lifetime.
+    fake_gpu.reply("job start", {"created": True, "price_per_hour": 0.5, "destroyed": False},
+                   code=19, error="Cleanup unverified")
+    with pytest.raises(ToolError, match="Cleanup unverified"):
+        call(tools, "run_job", **RUN)
+    assert tools.ledger.spent("owner") == pytest.approx(0.05 + 1.0)
+
+
+def ended(job_id="job-1", elapsed=900, **extra):
+    """A job record whose instance is destroyed after `elapsed` seconds at $0.5/hr."""
+    fields = {"state": "succeeded", "exit_code": 0, "destroyed": True, "elapsed_seconds": elapsed,
+              "price_per_hour": 0.5, **extra}
+    return job(job_id, **fields)
+
+
+def test_job_outputs_settles_an_early_finish_at_the_time_billed(tools, fake_gpu, config):
+    started(fake_gpu)
+    call(tools, "run_job", **RUN)
+    # Held at the rented price times the 2h lifetime while it runs.
+    assert tools.ledger.spent("owner") == pytest.approx(1.0)
+    fake_gpu.reply("job status job-1", job(state="succeeded", exit_code=0, price_per_hour=0.5))
+    fake_gpu.reply("job outputs job-1", collected(config, files={"outputs/a.txt": b"a"})
+                   | {"elapsed_seconds": 900, "price_per_hour": 0.5})
+    call(tools, "job_outputs", job_id="job-1")
+    # Destroyed after 15 minutes: $0.125, not the lifetime's $1.00.
+    assert tools.ledger.spent("owner") == pytest.approx(0.125)
+
+
+def test_cancel_settles_at_the_time_billed(tools, fake_gpu):
+    started(fake_gpu)
+    call(tools, "run_job", **RUN)
+    fake_gpu.reply("job status job-1", job())
+    fake_gpu.reply("job cancel job-1", ended(elapsed=360, state="cancelled", exit_code=None))
+    call(tools, "cancel_job", job_id="job-1")
+    assert tools.ledger.spent("owner") == pytest.approx(0.05)
+
+
+def test_a_status_check_that_finds_the_job_ended_settles_it(tools, fake_gpu):
+    started(fake_gpu)
+    call(tools, "run_job", **RUN)
+    # Still running, or ended with its instance kept: nothing settles yet.
+    fake_gpu.reply("job status job-1", job(state="succeeded", exit_code=0, price_per_hour=0.5))
+    call(tools, "job_status", job_id="job-1")
+    assert tools.ledger.spent("owner") == pytest.approx(1.0)
+    fake_gpu.reply("job status job-1", ended(elapsed=1800))
+    call(tools, "job_status", job_id="job-1")
+    assert tools.ledger.spent("owner") == pytest.approx(0.25)
+    # list_jobs settles what it sees the same way; a repeat changes nothing.
+    fake_gpu.reply("job ls", {"jobs": [ended(elapsed=1800)]})
+    call(tools, "list_jobs")
+    assert tools.ledger.spent("owner") == pytest.approx(0.25)
+
+
+def test_a_bill_never_counts_more_than_the_reservation(tools, fake_gpu):
+    started(fake_gpu)
+    call(tools, "run_job", **RUN)
+    # Destroyed late, past its lifetime: the bill is kept, but the cap counts at
+    # most the $2.00 reserved, so later launches are judged as when this one was.
+    fake_gpu.reply("job status job-1", ended(elapsed=6 * 3600))
+    call(tools, "job_status", job_id="job-1")
+    [entry] = json.loads(tools.ledger.path.read_text())["owner"]
+    assert entry["billed"] == pytest.approx(3.0) and entry["usd"] == pytest.approx(2.0)
+    assert tools.ledger.spent("owner") == pytest.approx(2.0)
+    # Jobs of other callers, and amounts that are not numbers, settle nothing.
+    tools.ledger.bill("owner", "job-1", math.nan)
+    tools.ledger.bill("friend", "job-1", 0.0)
     assert tools.ledger.spent("owner") == pytest.approx(2.0)
 
 
@@ -245,6 +324,51 @@ def test_logs_tail_and_offsets(tools, fake_gpu):
         call(tools, "job_logs", job_id="job-1", max_bytes=10_000)
 
 
+def test_logs_of_a_finished_job_on_a_slow_host_are_retryable(tools, fake_gpu, config):
+    # gpu exits 14 when the host does not answer SSH within its quick timeout.
+    slow = "Could not reach the instance for the log: timed out"
+    fake_gpu.reply("job status job-1", job(state="succeeded", exit_code=0, stale=True))
+    fake_gpu.reply("job logs job-1", {}, code=14, error=slow)
+    later = call(tools, "job_logs", job_id="job-1")
+    assert later["retryable"] is True and later["log"] == "" and later["state"] == "succeeded"
+    assert "job_outputs" in later["next"]
+    assert audit_lines(config)[-1]["status"] == "ok"
+    # From an offset, the caller resumes where it asked.
+    again = call(tools, "job_logs", job_id="job-1", offset=7)
+    assert again["offset"] == 7 and again["next_offset"] == 7
+    # After job_outputs, gpu reads the collected log from the outputs.
+    fake_gpu.reply("job status job-1", job(state="succeeded", exit_code=0, outputs_collected=True,
+                                           destroyed=True))
+    fake_gpu.reply("job logs job-1", {"log": "step 1\nstep 2\n", "next_offset": 14, "log_bytes": 14})
+    log = call(tools, "job_logs", job_id="job-1")
+    assert log["log"] == "step 1\nstep 2\n" and "retryable" not in log
+    # A running job's unreachable host is still an error.
+    fake_gpu.reply("job status job-1", job(state="running", stale=True))
+    fake_gpu.reply("job logs job-1", {}, code=14, error=slow)
+    with pytest.raises(ToolError, match="Could not reach"):
+        call(tools, "job_logs", job_id="job-1")
+    # So is a finished job whose instance is stopped: asking again will not help.
+    fake_gpu.reply("job status job-1", job(state="succeeded", exit_code=0))
+    fake_gpu.reply("job logs job-1", {}, code=1, error="Vast instance 12345 is exited, not running")
+    with pytest.raises(ToolError, match="exited"):
+        call(tools, "job_logs", job_id="job-1")
+
+
+def test_logs_while_outputs_download_say_so(tools, fake_gpu, config):
+    done = collected(config, files={"outputs/a.txt": b"a"})
+    fake_gpu.reply("job status job-1", job(state="succeeded", exit_code=0))
+    fake_gpu.reply("job outputs job-1", done, sleep=3)
+    fake_gpu.reply("job logs job-1", {}, code=14, error="Could not reach the instance for the log")
+
+    async def go():
+        assert (await tools.job_outputs("owner", "job-1"))["state"] == "collecting"
+        later = await tools.job_logs("owner", "job-1")
+        assert later["retryable"] is True and "downloading" in later["next"]
+        await next(op for op in tools.ops.values() if op.kind == "outputs").task
+
+    run(go())
+
+
 def collected(config, job_id="job-1", files=None):
     root = config.data_dir / "work" / "launch-0000000000000000" / "gpu-runs" / job_id
     for rel, content in (files or {}).items():
@@ -335,18 +459,81 @@ def test_list_jobs_is_the_callers_own(tools, fake_gpu):
     assert result["server_caps"]["daily_spend_per_caller"] == 5.0
 
 
-def test_search_offers_is_a_dry_run(tools, fake_gpu, config):
-    fake_gpu.reply("job start dry", {"gpu": "RTX 4090", "price_per_hour": 0.35, "estimated_spend": 0.35,
-                                     "request": ["vastai", "create", "instance", "987", "--image", "x"],
-                                     "dry_run": True})
-    result = call(tools, "search_offers", gpu_name="RTX 4090", max_price=0.5, expire="1h")
+def offer(offer_id, price, gpu_ram=24.0, location="Sweden, SE"):
+    """One row of gpu offers --provider vast --json."""
+    return {"id": offer_id, "machine_id": 5000 + offer_id, "gpu": "RTX 4090", "num_gpus": 1,
+            "gpu_ram_gb": gpu_ram, "price_per_hour": price, "reliability": 0.995,
+            "verification": "verified", "location": location}
+
+
+def test_search_offers_lists_matching_offers_cheapest_first(tools, fake_gpu, config):
+    fake_gpu.reply("offers", {"provider": "vast", "mode": "container", "query": "gpu_name=RTX_4090",
+                              "matched": 7, "offers": [offer(987, 0.35), offer(988, 0.42, location=None)]})
+    result = call(tools, "search_offers", gpu_name="RTX 4090", max_price=0.5, expire="2h",
+                  min_gpu_ram=20, disk=40, limit=2)
     [c] = fake_gpu.calls()
-    assert c["argv"] == ["--json", "job", "start", "--dry-run", "--yes", "--gpu=RTX 4090", "--num-gpus=1",
-                         "--max-price=0.5", "--expire=1h", "--owner=owner", "--", "true"]
-    assert c["cwd"].endswith("work/offers")
-    assert result["offer_id"] == "987" and result["price_per_hour"] == 0.35
-    assert result["daily_remaining"] == 5.0
-    assert "request" not in result
+    assert c["argv"] == ["--json", "offers", "--provider=vast", "--gpu=RTX 4090", "--num-gpus=1",
+                         "--max-price=0.5", "--disk=40", "--min-gpu-ram=20", "--sort=price", "--limit=2"]
+    assert [o["offer_id"] for o in result["offers"]] == [987, 988]
+    assert result["offers"][0] == {"offer_id": 987, "gpu": "RTX 4090", "num_gpus": 1, "gpu_ram_gb": 24.0,
+                                   "price_per_hour": 0.35, "estimated_spend": 0.7, "reliability": 0.995,
+                                   "location": "Sweden, SE"}
+    assert result["offers"][1]["location"] is None
+    assert result["matched"] == 7 and result["daily_remaining"] == 5.0
+    assert "query" not in result and "machine_id" not in result["offers"][0]
+
+
+def test_search_offers_default_and_capped_count(tools, fake_gpu):
+    fake_gpu.reply("offers", {"matched": 0, "offers": []})
+    call(tools, "search_offers", gpu_name="RTX 4090")
+    assert fake_gpu.calls()[-1]["argv"][-1] == "--limit=10"
+    for bad in (0, 26, True, "5"):
+        with pytest.raises(ToolError, match="limit"):
+            call(tools, "search_offers", gpu_name="RTX 4090", limit=bad)
+    with pytest.raises(ToolError, match="over the server cap"):
+        call(tools, "search_offers", gpu_name="RTX 4090", max_price=1.5)
+    assert len(fake_gpu.calls()) == 1
+
+
+def test_search_offers_with_no_match_is_an_empty_list(tools, fake_gpu):
+    fake_gpu.reply("offers", {"provider": "vast"}, code=10, error="No matching Vast offers.")
+    result = call(tools, "search_offers", gpu_name="RTX 4090")
+    assert result["offers"] == [] and result["matched"] == 0
+    assert result["note"] == "No matching Vast offers."
+    fake_gpu.reply("offers", {}, code=1, error="vastai failed")
+    with pytest.raises(ToolError, match="vastai failed"):
+        call(tools, "search_offers", gpu_name="RTX 4090")
+
+
+def test_run_job_passes_an_offer_through_with_every_cap(tools, fake_gpu, config):
+    started(fake_gpu, rate=0.35)
+    call(tools, "run_job", **RUN, offer=987, max_price=0.5, min_gpu_ram=20)
+    argv = fake_gpu.calls()[-1]["argv"]
+    assert argv[:9] == ["--json", "job", "start", "--yes", "--gpu=RTX 4090", "--num-gpus=1",
+                        "--max-price=0.5", "--min-gpu-ram=20", "--expire=2h"]
+    assert "--offer=987" in argv and argv.index("--offer=987") < argv.index("--")
+    # The caps still refuse before gpu runs, offer or not.
+    for change, message in [({"max_price": 1.5}, "over the server cap"),
+                            ({"expire": "5h"}, "over the server cap"),
+                            ({"offer": 0}, "offer must be"), ({"offer": "987"}, "offer must be"),
+                            ({"offer": True}, "offer must be")]:
+        with pytest.raises(ToolError, match=message):
+            call(tools, "run_job", **{**RUN, "offer": 987, **change})
+    assert len(fake_gpu.calls()) == 1
+    # The daily cap counts the price cap times the lifetime, as without an offer:
+    # 0.7 spent plus 2.0 held elsewhere leaves less than 4h at $1/hr.
+    tools.ledger.reserve("owner", 2.0, 5.0)
+    with pytest.raises(ToolError, match="daily spend cap"):
+        call(tools, "run_job", **{**RUN, "expire": "4h", "offer": 987})
+    assert len(fake_gpu.calls()) == 1
+
+
+def test_an_offer_gpu_refuses_gives_the_reservation_back(tools, fake_gpu):
+    fake_gpu.reply("job start", {"created": False, "offer_requested": 987}, code=11,
+                   error="Offer 987 costs $0.90/hr, above --max-price 0.5")
+    with pytest.raises(ToolError, match="above --max-price"):
+        call(tools, "run_job", **RUN, offer=987, max_price=0.5)
+    assert tools.ledger.spent("owner") == 0
 
 
 def test_login_without_valid_owner_label_is_refused(tmp_path, fake_gpu):

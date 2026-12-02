@@ -2,12 +2,13 @@
 
 This server is its own OAuth authorization server (claude.ai registers itself
 through dynamic client registration). Its /authorize step sends the browser to
-GitHub; the GitHub callback admits only the usernames listed in the config and
-then issues this server's own short-lived tokens. GitHub tokens are used once
-to read the login and are never stored.
+GitHub; the GitHub callback admits only the numeric user IDs (or usernames)
+listed in the config and then issues this server's own short-lived tokens.
+GitHub tokens are used once to read the login and ID and are never stored.
 
-Issued tokens are random strings stored only as SHA-256 hashes. Every request
-re-checks the expiry and that the token's GitHub user is still in the config.
+Issued tokens are random strings stored only as SHA-256 hashes, with the
+GitHub login and ID they were issued to. Every request re-checks the expiry
+and that the token's GitHub user is still in the config.
 """
 
 from __future__ import annotations
@@ -50,6 +51,12 @@ PENDING_SECONDS = 600
 MAX_CLIENTS = 100
 CLIENT_GRACE_SECONDS = 3600
 SCOPE = "gpu"
+
+
+class Code(AuthorizationCode):
+    """An authorization code that remembers the GitHub user ID it was issued to."""
+
+    github_id: int | None = None
 
 
 def _hash(token: str) -> str:
@@ -170,15 +177,15 @@ class GitHubOAuthProvider:
         if not code:
             return _deny(params, "access_denied", "GitHub login was cancelled.")
         try:
-            login = await self._github_login(code)
+            login, github_id = await self._github_login(code)
         except Exception:  # noqa: BLE001 - any GitHub failure ends this login
             self.audit.write(caller=None, tool="login", status="error", error="GitHub login failed")
             return _page(502, "GitHub login failed. Try again.")
-        if not self.config.allowed(login):
+        if not self.config.allowed(login, github_id):
             self.audit.write(caller=login, tool="login", status="refused", error="user not allowed")
             return _page(403, "This GitHub account is not allowed to use this server.")
         auth_code = secrets.token_urlsafe(32)
-        self.codes[auth_code] = AuthorizationCode(
+        self.codes[auth_code] = Code(
             code=auth_code,
             scopes=[SCOPE],
             expires_at=time.time() + CODE_SECONDS,
@@ -188,12 +195,13 @@ class GitHubOAuthProvider:
             redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
             resource=params.resource,
             subject=login.lower(),
+            github_id=github_id,
         )
         self.audit.write(caller=login.lower(), tool="login", status="ok")
         target = construct_redirect_uri(str(params.redirect_uri), code=auth_code, state=params.state)
         return RedirectResponse(target, status_code=302)
 
-    async def _github_login(self, code: str) -> str:
+    async def _github_login(self, code: str) -> tuple[str, int]:
         reply = await self.http.post(
             GITHUB_TOKEN,
             data={
@@ -213,10 +221,12 @@ class GitHubOAuthProvider:
             headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
         )
         user.raise_for_status()
-        login = user.json().get("login")
+        login, github_id = user.json().get("login"), user.json().get("id")
         if not isinstance(login, str) or not login:
             raise ValueError("no GitHub login")
-        return login
+        if not isinstance(github_id, int) or isinstance(github_id, bool) or github_id <= 0:
+            raise ValueError("no GitHub user ID")
+        return login, github_id
 
     async def load_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: str
@@ -230,7 +240,8 @@ class GitHubOAuthProvider:
     ) -> OAuthToken:
         if self.codes.pop(authorization_code.code, None) is None:
             raise TokenError("invalid_grant", "Authorization code already used.")
-        return self._issue(client.client_id, authorization_code.subject, authorization_code.resource)
+        github_id = authorization_code.github_id if isinstance(authorization_code, Code) else None
+        return self._issue(client.client_id, authorization_code.subject, authorization_code.resource, github_id)
 
     # Tokens --------------------------------------------------------------
 
@@ -238,7 +249,7 @@ class GitHubOAuthProvider:
         raw = self.store.data["refresh"].get(_hash(refresh_token))
         if not raw or raw["client_id"] != client.client_id or raw["expires_at"] < time.time():
             return None
-        if not self.config.allowed(raw.get("subject")):
+        if not self.config.allowed(raw.get("subject"), raw.get("github_id")):
             return None
         return RefreshToken(token=refresh_token, **raw)
 
@@ -249,13 +260,13 @@ class GitHubOAuthProvider:
         if old is None:
             raise TokenError("invalid_grant", "Refresh token already used.")
         self._revoke_family(old.get("family"))
-        return self._issue(client.client_id, refresh_token.subject, refresh_token.resource)
+        return self._issue(client.client_id, refresh_token.subject, refresh_token.resource, old.get("github_id"))
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         raw = self.store.data["access"].get(_hash(token))
         if not raw or raw["expires_at"] < time.time():
             return None
-        if not self.config.allowed(raw.get("subject")):
+        if not self.config.allowed(raw.get("subject"), raw.get("github_id")):
             return None
         resource = raw.get("resource")
         if resource is not None and resource.rstrip("/") != self.config.resource_url:
@@ -273,11 +284,13 @@ class GitHubOAuthProvider:
     async def exchange_identity_assertion(self, client, params) -> OAuthToken:  # noqa: ANN001
         raise TokenError("unsupported_grant_type", "Not supported.")
 
-    def _issue(self, client_id: str, subject: str | None, resource: str | None) -> OAuthToken:
+    def _issue(self, client_id: str, subject: str | None, resource: str | None,
+               github_id: int | None) -> OAuthToken:
         now = time.time()
         access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         family = secrets.token_hex(8)
-        common = {"client_id": client_id, "scopes": [SCOPE], "resource": resource, "subject": subject}
+        common = {"client_id": client_id, "scopes": [SCOPE], "resource": resource, "subject": subject,
+                  "github_id": github_id}
         self.store.data["access"][_hash(access)] = {
             **common,
             "expires_at": int(now + self.config.access_token_seconds),

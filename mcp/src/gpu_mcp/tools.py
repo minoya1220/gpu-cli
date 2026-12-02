@@ -40,6 +40,12 @@ GPU_NAME = re.compile(r"[A-Za-z0-9 _.+-]{1,64}")
 OUTPUTS = re.compile(r"[A-Za-z0-9_.-][A-Za-z0-9_./-]{0,199}")
 MIN_EXPIRE = 600  # gpu reserves 10 minutes of the lifetime for collecting outputs
 NOT_FOUND = "Job {} not found."
+# gpu exit statuses this server acts on.
+NO_CAPACITY = 10
+OVER_MAX_PRICE = 11
+WAIT_TIMEOUT = 14  # an instance did not answer in time
+OFFERS_DEFAULT = 10
+OFFERS_MAX = 25
 RESERVED_TOP = {"gpu-runs", ".git"}
 
 
@@ -144,38 +150,47 @@ class GpuTools:
             raise ToolError(NOT_FOUND.format(job_id))
         if not res.ok:
             raise ToolError(res.error)
+        self._bill(caller, res.result)
         return res.result
+
+    def _bill(self, caller: str, record: dict[str, Any]) -> None:
+        """Settle a job's launch at its rented price times the time its instance
+        billed, once gpu's record shows the instance destroyed. Best effort: an
+        unreadable ledger already refuses launches."""
+        rate, seconds = record.get("price_per_hour"), record.get("elapsed_seconds")
+        if record.get("destroyed") is not True or not _price(rate) or not _seconds(seconds):
+            return
+        try:
+            self.ledger.bill(caller, record["job_id"], rate * seconds / 3600)
+        except LedgerError:
+            pass
 
     # search_offers ---------------------------------------------------------
 
     async def search_offers(self, caller: str, gpu_name: str, num_gpus: int = 1,
                             max_price: float | None = None, expire: str = "1h",
-                            disk: int | None = None,
-                            min_gpu_ram: float | None = None) -> dict[str, Any]:
-        owner = self._owner(caller)
+                            disk: int | None = None, min_gpu_ram: float | None = None,
+                            limit: int = OFFERS_DEFAULT) -> dict[str, Any]:
+        self._owner(caller)
         price, seconds = self._caps(max_price, expire)
-        args = ["job", "start", "--dry-run", "--yes", f"--gpu={_gpu_name(gpu_name)}",
-                f"--num-gpus={_int(num_gpus, 'num_gpus', 1, 16)}", f"--max-price={price!r}",
-                f"--expire={expire}", f"--owner={owner}"]
-        if disk is not None:
-            args.append(f"--disk={_int(disk, 'disk', 1, 2000)}")
-        if min_gpu_ram is not None:
-            args.append(f"--min-gpu-ram={_gpu_ram(min_gpu_ram)}")
-        probe = self.work / "offers"
-        probe.mkdir(parents=True, exist_ok=True, mode=0o700)
-        res = await self._gpu([*args, "--", "true"], cwd=probe)
-        if not res.ok:
+        filters = _filters(gpu_name, num_gpus, price, disk, min_gpu_ram)
+        count = _int(limit, "limit", 1, OFFERS_MAX)
+        # The same search run_job's gpu job start --yes picks from, so a listed
+        # offer passes its --offer check with these filters.
+        res = await self._gpu(["offers", "--provider=vast", *filters, "--sort=price", f"--limit={count}"])
+        if res.ok:
+            offers = [_offer_view(o, seconds) for o in res.result.get("offers", []) if isinstance(o, dict)]
+            matched, note = res.result.get("matched"), None
+        elif res.code in (NO_CAPACITY, OVER_MAX_PRICE):
+            offers, matched, note = [], 0, res.error
+        else:
             raise ToolError(res.error)
-        r = res.result
-        request = r.get("request")
-        offer_id = request[3] if isinstance(request, list) and len(request) > 3 else None
         spent = self._spent(caller)
         return {
-            "note": "The cheapest matching Vast offer that run_job would rent now; offers change quickly.",
-            "gpu": r.get("gpu"),
-            "offer_id": offer_id,
-            "price_per_hour": r.get("price_per_hour"),
-            "estimated_spend": r.get("estimated_spend"),
+            "offers": offers,
+            "matched": matched,
+            "note": note or ("Cheapest first. Pass an offer_id to run_job as offer, with the same gpu, "
+                             "num_gpus, max_price, disk and min_gpu_ram; offers change quickly."),
             "expire_seconds": seconds,
             "max_price_per_hour": price,
             "server_caps": self._cap_view(),
@@ -226,8 +241,8 @@ class GpuTools:
                       max_price: float | None = None, outputs: str = "outputs",
                       files: dict[str, str] | None = None, setup: str | None = None,
                       no_setup: bool = False, image: str | None = None,
-                      disk: int | None = None,
-                      min_gpu_ram: float | None = None) -> dict[str, Any]:
+                      disk: int | None = None, min_gpu_ram: float | None = None,
+                      offer: int | None = None) -> dict[str, Any]:
         owner = self._owner(caller)
         price, seconds = self._caps(max_price, expire)
         if (not isinstance(source_repo, str) or not REPO.fullmatch(source_repo)
@@ -239,14 +254,12 @@ class GpuTools:
         if not isinstance(outputs, str) or not OUTPUTS.fullmatch(outputs) or ".." in outputs.split("/"):
             raise refuse("outputs must be a relative folder such as outputs.")
         inline = _inline_files(files or {}, self.config.limits)
-        args = ["job", "start", "--yes", f"--gpu={_gpu_name(gpu_name)}",
-                f"--num-gpus={_int(num_gpus, 'num_gpus', 1, 16)}", f"--max-price={price!r}",
+        args = ["job", "start", "--yes", *_filters(gpu_name, num_gpus, price, disk, min_gpu_ram),
                 f"--expire={expire}", f"--owner={owner}", f"--source-repo={source_repo}",
                 f"--ref={ref}", f"--outputs={outputs}"]
-        if disk is not None:
-            args.append(f"--disk={_int(disk, 'disk', 1, 2000)}")
-        if min_gpu_ram is not None:
-            args.append(f"--min-gpu-ram={_gpu_ram(min_gpu_ram)}")
+        if offer is not None:
+            # gpu checks the offer against every filter, the price cap included.
+            args.append(f"--offer={_int(offer, 'offer', 1, 2**62)}")
         if setup is not None and no_setup:
             raise refuse("Pass setup or no_setup, not both.")
         if setup is not None:
@@ -332,13 +345,18 @@ class GpuTools:
             # result. Only a launch whose envelope shows it never reached the
             # create request gives back its reservation; with no envelope at
             # all (the process died) an instance may exist, so it stays.
+            rate = r.get("price_per_hour")
             if res.envelope is not None and r.get("created", False) is False:
                 self.ledger.settle(caller, reservation, None)
-            elif r.get("created") is True and _price(r.get("price_per_hour")):
-                # The instance was rented and gpu destroyed it after the
-                # failure: it could have cost no more than its rented price
-                # for the lifetime, not the worst case reserved.
-                self.ledger.settle(caller, reservation, r["price_per_hour"] * seconds / 3600)
+            elif r.get("created") is True and _price(rate):
+                if r.get("destroyed") is True and _seconds(r.get("billed_seconds")):
+                    # gpu destroyed the instance after the failure and says
+                    # how long it billed.
+                    self.ledger.settle(caller, reservation, rate * r["billed_seconds"] / 3600, billed=True)
+                else:
+                    # The destroy is not confirmed: the instance may bill at
+                    # its rented price until its deadline.
+                    self.ledger.settle(caller, reservation, rate * seconds / 3600)
             return {"ok": False, "launch_id": op.id, "error": res.error}
         job_id = r.get("job_id")
         op.job_id = job_id
@@ -382,6 +400,25 @@ class GpuTools:
             start = max(0, status["log_bytes"] - limit)
         res = await self._gpu(["job", "logs", job, f"--offset={start}"])
         if not res.ok:
+            if res.code == WAIT_TIMEOUT and _finished(status):
+                # The job has ended, but its host did not answer SSH within
+                # gpu's quick connect timeout. gpu reads a collected job's log
+                # from its outputs, so asking again after job_outputs works.
+                collecting = self._running_op(caller, "outputs", job) is not None
+                return {
+                    "job_id": job,
+                    "state": status.get("state"),
+                    "log": "",
+                    "offset": start if not tail else None,
+                    "next_offset": start if not tail else None,
+                    "log_bytes": None,
+                    "truncated": False,
+                    "retryable": True,
+                    "next": ("Outputs are downloading; call job_logs again once job_outputs lists them."
+                             if collecting else
+                             "The instance did not answer in time. Call job_logs again shortly, or "
+                             "job_outputs, which downloads the log with the outputs."),
+                }
             raise ToolError(res.error)
         r = res.result
         data = str(r.get("log", "")).encode()
@@ -416,7 +453,7 @@ class GpuTools:
             running = self._running_op(caller, "outputs", job)
             if running is None:
                 op = Op(f"outputs-{secrets.token_hex(8)}", "outputs", caller, job)
-                result = await self._background(op, self._collect(job))
+                result = await self._background(op, self._collect(caller, job))
             else:
                 done, _ = await asyncio.wait({running.task}, timeout=self.config.limits.tool_wait_seconds)
                 result = running.result if done else None
@@ -428,8 +465,9 @@ class GpuTools:
             status = result["status"]
         return self._listing(status)
 
-    async def _collect(self, job: str) -> dict[str, Any]:
+    async def _collect(self, caller: str, job: str) -> dict[str, Any]:
         res = await self._gpu(["job", "outputs", job], timeout=None)
+        self._bill(caller, res.result)
         if not res.ok:
             return {"ok": False, "error": res.error}
         return {"ok": True, "status": res.result}
@@ -504,7 +542,7 @@ class GpuTools:
         running = self._running_op(caller, "cancel", job)
         if running is None:
             op = Op(f"cancel-{secrets.token_hex(8)}", "cancel", caller, job)
-            result = await self._background(op, self._cancel(job))
+            result = await self._background(op, self._cancel(caller, job))
         else:
             done, _ = await asyncio.wait({running.task}, timeout=self.config.limits.tool_wait_seconds)
             result = running.result if done else None
@@ -515,8 +553,9 @@ class GpuTools:
             raise ToolError(result["error"])
         return result
 
-    async def _cancel(self, job: str) -> dict[str, Any]:
+    async def _cancel(self, caller: str, job: str) -> dict[str, Any]:
         res = await self._gpu(["job", "cancel", job], timeout=None)
+        self._bill(caller, res.result)
         if not res.ok:
             return {"ok": False, "error": res.error}
         return {"ok": True, **_job_view(res.result)}
@@ -526,7 +565,10 @@ class GpuTools:
         res = await self._gpu(["job", "ls", f"--owner={owner}"])
         if not res.ok:
             raise ToolError(res.error)
-        jobs = [_job_view(j) for j in res.result.get("jobs", []) if isinstance(j, dict) and j.get("owner") == owner]
+        records = [j for j in res.result.get("jobs", []) if isinstance(j, dict) and j.get("owner") == owner]
+        for record in records:
+            self._bill(caller, record)
+        jobs = [_job_view(j) for j in records]
         starting = [
             {"launch_id": op.id, "state": "starting", "elapsed_seconds": int(time.time() - op.started)}
             for op in self.ops.values()
@@ -562,6 +604,11 @@ def _unended(job: dict[str, Any] | None) -> bool:
     return not (job.get("state") in ENDED or job.get("outputs_collected") is True)
 
 
+def _finished(job: dict[str, Any]) -> bool:
+    """Whether a job record shows the job itself has ended (its instance may remain)."""
+    return job.get("exit_code") is not None or job.get("state") in ENDED | {"lost"}
+
+
 def _job_view(result: dict[str, Any]) -> dict[str, Any]:
     """The job fields a caller needs, without local paths of the server."""
     view = {k: result[k] for k in JOB_FIELDS if k in result}
@@ -574,6 +621,37 @@ def _price(value: Any) -> bool:
     """A usable hourly price from gpu's envelope."""
     return (not isinstance(value, bool) and isinstance(value, (int, float))
             and math.isfinite(value) and value >= 0)
+
+
+def _filters(gpu_name: Any, num_gpus: Any, price: float, disk: Any, min_gpu_ram: Any) -> list[str]:
+    """The offer filters search_offers and run_job both pass, so they match the same offers."""
+    args = [f"--gpu={_gpu_name(gpu_name)}", f"--num-gpus={_int(num_gpus, 'num_gpus', 1, 16)}",
+            f"--max-price={price!r}"]
+    if disk is not None:
+        args.append(f"--disk={_int(disk, 'disk', 1, 2000)}")
+    if min_gpu_ram is not None:
+        args.append(f"--min-gpu-ram={_gpu_ram(min_gpu_ram)}")
+    return args
+
+
+def _offer_view(offer: dict[str, Any], seconds: int) -> dict[str, Any]:
+    """One row of gpu offers --json, with the estimated cost for the planned lifetime."""
+    price = offer.get("price_per_hour")
+    return {
+        "offer_id": offer.get("id"),
+        "gpu": offer.get("gpu"),
+        "num_gpus": offer.get("num_gpus"),
+        "gpu_ram_gb": offer.get("gpu_ram_gb"),
+        "price_per_hour": price,
+        "estimated_spend": round(price * seconds / 3600, 4) if _price(price) else None,
+        "reliability": offer.get("reliability"),
+        "location": offer.get("location"),
+    }
+
+
+def _seconds(value: Any) -> bool:
+    """A usable whole number of seconds from gpu's envelope."""
+    return not isinstance(value, bool) and isinstance(value, int) and value >= 0
 
 
 def _gpu_ram(value: Any) -> str:

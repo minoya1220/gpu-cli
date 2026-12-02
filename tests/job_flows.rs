@@ -34,7 +34,8 @@ case "$last" in
  true) [ ! -e "$HOME/unreachable" ];;
  *' -s -- arm '*) cat >/dev/null; echo arm >>"$HOME/arms"; printf '{"status":"armed","deadline":2000000000}\n';;
  'mkdir -p '*) cat >/dev/null;;
- *' -s -- start '*) cat >"$HOME/payload"; touch "$HOME/started"; echo started;;
+ *' -s -- start '*) if [ -e "$HOME/fail-start" ]; then cat >/dev/null; exit 1; fi
+                    cat >"$HOME/payload"; touch "$HOME/started"; echo started;;
  *' stop '*) touch "$HOME/stopped"; printf 'job\t143\t0\t6\n' >"$HOME/remote-status";;
  *' status '*) touch "$HOME/asked"; cat "$HOME/remote-status";;
  'dd if='*) skip=${last#*skip=}; skip=${skip%% *}; count=${last#*count=}; count=${count%% *}
@@ -394,11 +395,41 @@ fn an_unreachable_instance_answers_quickly_and_its_log_is_an_error() {
     assert_eq!(status.get("stale"), Some(&Value::Bool(true)));
     assert_eq!(status.get("state"), Some(&Value::str("running")));
     // The empty placeholder log beside the outputs is not the job's log.
+    // Exit 14 (readiness timeout) marks the failure as worth retrying.
     let out = gpu(&s, &["job", "logs", &id]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(14));
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("Could not reach the instance"));
     assert!(!s.home.join("destroyed").exists());
+}
+
+#[test]
+fn a_finished_job_on_a_slow_host_gives_a_retryable_log_error_then_its_collected_log() {
+    let s = sandbox();
+    let id = start(&s, &[]);
+    finish(&s, 0);
+    assert_eq!(state(&s, &id).get("state"), Some(&Value::str("succeeded")));
+    // The host stops answering SSH within the quick timeout.
+    std::fs::write(s.home.join("unreachable"), "").unwrap();
+    let out = gpu(&s, &["job", "logs", &id, "--json"]);
+    assert_eq!(out.status.code(), Some(14));
+    let envelope = json(&out);
+    let error = envelope.get("error").unwrap().as_dict().unwrap();
+    assert_eq!(error.get("code"), Some(&Value::str("wait_timeout")));
+    // Once the outputs are collected, the log is read from them with no SSH.
+    std::fs::remove_file(s.home.join("unreachable")).unwrap();
+    assert!(gpu(&s, &["job", "outputs", &id, "--json"]).status.success());
+    std::fs::write(s.home.join("unreachable"), "").unwrap();
+    let out = gpu(&s, &["job", "logs", &id, "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        result(&out).get("log"),
+        Some(&Value::str("step 1\nstep 2\n"))
+    );
 }
 
 #[test]
@@ -425,6 +456,29 @@ fn outputs_of_a_job_whose_supervisor_is_gone_are_collected_anyway() {
         std::fs::read(local.join("outputs/checkpoint")).unwrap(),
         b"checkpoint"
     );
+}
+
+#[test]
+fn a_start_that_fails_after_create_reports_the_seconds_it_billed() {
+    let s = sandbox();
+    std::fs::write(s.home.join("fail-start"), "").unwrap();
+    let out = gpu(
+        &s,
+        &[
+            "job", "start", "--gpu", "RTX 4090", "--expire", "30m", "--yes", "--json", "--",
+            "python", "train.py",
+        ],
+    );
+    assert!(!out.status.success());
+    let r = result(&out);
+    assert_eq!(r.get("created"), Some(&Value::Bool(true)));
+    assert_eq!(r.get("destroyed"), Some(&Value::Bool(true)));
+    // From create to destroy: seconds here, never the whole lifetime.
+    match r.get("billed_seconds") {
+        Some(Value::Int(seconds)) => assert!((0..60).contains(seconds), "{seconds}"),
+        other => panic!("billed_seconds: {other:?}"),
+    }
+    assert!(s.home.join("destroyed").exists());
 }
 
 #[test]

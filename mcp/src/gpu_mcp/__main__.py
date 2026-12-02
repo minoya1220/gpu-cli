@@ -18,6 +18,8 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         print(f"gpu-mcp: {exc}", file=sys.stderr)
         return 2
+    for warning in config.warnings():
+        print(f"gpu-mcp: warning: {warning}", file=sys.stderr)
     if args.check:
         print(f"gpu-mcp: config ok; serving {config.resource_url} from http://{config.host}:{config.port}")
         return 0

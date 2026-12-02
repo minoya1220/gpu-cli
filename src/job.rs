@@ -586,11 +586,18 @@ pub fn logs(ctx: &Ctx, id: &str, follow: bool, offset: u64) -> Result<()> {
             emit(&bytes[skip..])?;
             (bytes.len() as u64, bytes.len() as u64)
         }
+        // The instance did not answer within the quick connect timeout, as a
+        // busy host can right after its job ends. Exit 14 (readiness
+        // timeout) tells a caller to try again, unlike a stopped or gone
+        // instance.
         Seen::Unreachable(error) => {
-            return Err(Error::msg(format!(
-                "Could not reach the instance for the log: {}",
-                ctx.safe_diagnostic(error.text())
-            ))
+            return Err(Error::status(
+                ExitCode::WaitTimeout,
+                format!(
+                    "Could not reach the instance for the log: {}",
+                    ctx.safe_diagnostic(error.text())
+                ),
+            )
             .next(format!("gpu job status {}", record.job_id)));
         }
         Seen::Down(provider) => {

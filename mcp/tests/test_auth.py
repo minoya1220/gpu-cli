@@ -19,10 +19,11 @@ MCP_HEADERS = {"accept": "application/json, text/event-stream", "content-type": 
 
 
 class GitHub:
-    """A scripted GitHub: which login the next OAuth code belongs to."""
+    """A scripted GitHub: which login and (made-up) user ID the next OAuth code belongs to."""
 
     def __init__(self):
         self.login = "Owner"
+        self.id = 1001
         self.requests: list[httpx.Request] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -31,7 +32,7 @@ class GitHub:
             return httpx.Response(200, json={"access_token": "gh-token", "token_type": "bearer"})
         if request.url == "https://api.github.com/user":
             assert request.headers["authorization"] == "Bearer gh-token"
-            return httpx.Response(200, json={"login": self.login})
+            return httpx.Response(200, json={"login": self.login, "id": self.id})
         return httpx.Response(404)
 
 
@@ -54,7 +55,7 @@ def register(client, redirect=CALLBACK):
     })
 
 
-def login(client, github, user="Owner"):
+def login(client, github, user="Owner", github_id=1001):
     """Run the browser part of the flow; return the final redirect response."""
     reg = register(client)
     assert reg.status_code == 201, reg.text
@@ -72,14 +73,14 @@ def login(client, github, user="Owner"):
     q = parse_qs(to_github.query)
     assert q["client_id"] == ["test-client-id"]
     assert q["redirect_uri"] == [f"{PUBLIC}/github/callback"]
-    github.login = user
+    github.login, github.id = user, github_id
     back = client.get("/github/callback", params={"code": "gh-code", "state": q["state"][0]},
                       follow_redirects=False)
     return back, client_id, verifier
 
 
-def tokens(client, github, user="Owner"):
-    back, client_id, verifier = login(client, github, user)
+def tokens(client, github, user="Owner", github_id=1001):
+    back, client_id, verifier = login(client, github, user, github_id)
     assert back.status_code == 302, back.text
     target = urlparse(back.headers["location"])
     assert f"{target.scheme}://{target.netloc}{target.path}" == CALLBACK
@@ -243,3 +244,78 @@ def test_config_never_binds_beyond_loopback(tmp_path, fake_gpu):
         make_config(tmp_path, fake_gpu, host="0.0.0.0")
     with pytest.raises(ConfigError, match="https"):
         make_config(tmp_path, fake_gpu, public_url="http://gpu.example.ts.net")
+
+
+def id_client(tmp_path, fake_gpu, github, **config):
+    app = build(make_config(tmp_path, fake_gpu, **config),
+                httpx.AsyncClient(transport=httpx.MockTransport(github.handler)))
+    return TestClient(app, base_url=PUBLIC)
+
+
+def test_an_allowed_id_is_admitted_under_a_new_login(tmp_path, fake_gpu, github):
+    fake_gpu.reply("job ls", {"jobs": []})
+    with id_client(tmp_path, fake_gpu, github, allowed_github_users=[], allowed_github_ids=[1001]) as client:
+        tok, _ = tokens(client, github, user="octo-cat", github_id=1001)
+        assert list_jobs(client, tok["access_token"]).status_code == 200
+        # Renamed on GitHub, same account: still admitted; its owner label follows the login.
+        tok, client_id = tokens(client, github, user="octo-renamed", github_id=1001)
+        assert list_jobs(client, tok["access_token"]).status_code == 200
+        assert fake_gpu.calls()[-1]["argv"][-1] == "--owner=octo-renamed"
+        refresh = client.post("/token", data={"grant_type": "refresh_token",
+                                              "refresh_token": tok["refresh_token"], "client_id": client_id})
+        assert refresh.status_code == 200, refresh.text
+        assert list_jobs(client, refresh.json()["access_token"]).status_code == 200
+
+
+def test_a_reused_login_with_another_id_is_refused(tmp_path, fake_gpu, github):
+    with id_client(tmp_path, fake_gpu, github, allowed_github_users=[], allowed_github_ids=[1001]) as client:
+        # Another account has taken the login the allowed account used to have.
+        back, _, _ = login(client, github, user="octo-cat", github_id=2002)
+        assert back.status_code == 403
+        # GitHub answering without a numeric ID ends the login.
+        back, _, _ = login(client, github, user="octo-cat", github_id=None)
+        assert back.status_code == 502
+    assert fake_gpu.calls() == []
+
+
+def test_removing_an_id_cuts_off_its_tokens_at_once(tmp_path, fake_gpu, github):
+    fake_gpu.reply("job ls", {"jobs": []})
+    with id_client(tmp_path, fake_gpu, github, allowed_github_users=[], allowed_github_ids=[1001]) as client:
+        tok, client_id = tokens(client, github, user="octo-cat", github_id=1001)
+        client.app.state.provider.config = make_config(
+            tmp_path, fake_gpu, allowed_github_users=[], allowed_github_ids=[3003])
+        assert list_jobs(client, tok["access_token"]).status_code == 401
+        refresh = client.post("/token", data={"grant_type": "refresh_token",
+                                              "refresh_token": tok["refresh_token"], "client_id": client_id})
+        assert refresh.status_code == 400
+
+
+def test_config_takes_ids_and_warns_about_usernames(tmp_path, fake_gpu):
+    from gpu_mcp.config import ConfigError
+
+    ids_only = make_config(tmp_path, fake_gpu, allowed_github_users=[], allowed_github_ids=[1001])
+    assert ids_only.warnings() == []
+    assert ids_only.allowed("anyone", 1001) and not ids_only.allowed("owner", 2002)
+    names = make_config(tmp_path, fake_gpu)
+    [warning] = names.warnings()
+    assert "allowed_github_ids" in warning
+    # A username entry still admits whoever holds that login, with or without an ID.
+    assert names.allowed("Owner") and names.allowed("owner", 2002)
+    for bad in ([0], [-5], ["1001"], [True], 1001):
+        with pytest.raises(ConfigError, match="allowed_github_ids"):
+            make_config(tmp_path, fake_gpu, allowed_github_ids=bad)
+    with pytest.raises(ConfigError, match="at least one"):
+        make_config(tmp_path, fake_gpu, allowed_github_users=[], allowed_github_ids=[])
+
+
+def test_startup_prints_the_username_warning(tmp_path, fake_gpu, monkeypatch, capsys):
+    from gpu_mcp.__main__ import main
+
+    path = tmp_path / "config.toml"
+    path.write_text('public_url = "https://gpu.example.ts.net"\nallowed_github_users = ["Owner"]\n'
+                    '[caps]\nmax_price_per_hour = 1.0\nmax_expire = "4h"\ndaily_spend_per_caller = 5\n')
+    assert main(["--config", str(path), "--check"]) == 0
+    assert "warning: allowed_github_users" in capsys.readouterr().err
+    path.write_text(path.read_text().replace('allowed_github_users = ["Owner"]', "allowed_github_ids = [1001]"))
+    assert main(["--config", str(path), "--check"]) == 0
+    assert "warning" not in capsys.readouterr().err

@@ -342,6 +342,7 @@ mod expiry_prompt;
 mod fake_vast;
 mod launch_stages;
 mod lifecycle;
+mod retry;
 
 #[test]
 fn include_uploads_untracked_gpu_runs_script_and_lists_it_in_dry_run() {

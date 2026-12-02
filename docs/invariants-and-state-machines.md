@@ -246,6 +246,29 @@ Destroyed implies created is [INV-DC](#inv-dc-destroyed-implies-created).
 Tested in `src/run/stage.rs` (a property test over any sequence of
 transition calls) and `src/run/tests/launch_stages.rs`.
 
+**Retries** (`src/run/retry.rs`, the loop in `run_inner`). A launch is a
+sequence of attempts, each with its own `Stage`. An attempt is retried on
+another machine only when all of these hold:
+
+- gpu picked the offer (`--yes`, Vast, no `--offer`);
+- the attempt ended at `Booting` or `Uploading`, so the start request never
+  went out;
+- the failure came from the host (SSH never answered, the instance stayed
+  loading or vanished, SSH dropped while arming expiry or uploading), not a
+  refusal, a provider rejection, a provider API error or Ctrl-C;
+- the failed instance's destroy was confirmed, which gives its billed
+  seconds.
+
+The next attempt searches again with the same flags, drops every offer on a
+machine that already failed in this launch, and is priced against
+`max_session_spend` with the earlier attempts' bills added, and against
+`max_daily_spend`, whose ledger already holds them. A refused cap ends the
+launch with exit 15. Every attempt keeps the original deadline, so attempts
+never overlap and the launch never runs past the lifetime it was approved
+for. Invariants: every created instance ends destroyed or destroy-owed
+(exit 19 stops the retries), and the user's command starts at most once.
+Tested in `src/run/tests/retry.rs`.
+
 ### Expiry (`src/vast/expiry.rs`, `remote/expiry_remote.sh`, `remote/expiry_guard.sh`)
 
 The deadline lives in three places: the record's `expires_at`, the remote

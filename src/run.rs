@@ -264,7 +264,33 @@ enum Selection {
     Modal(String, Option<crate::modal::Rates>),
 }
 
-fn choose(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, args: &UpArgs) -> Result<Selection> {
+/// `offers` without those on machines that failed before their job started
+/// in the last 24 hours; says how many it skipped.
+fn skip_bad(ctx: &Ctx, offers: Vec<Dict>, bad: &[String]) -> Result<Vec<Dict>> {
+    let found = offers.len();
+    let offers = retry::without(offers, bad);
+    let skipped = found - offers.len();
+    if skipped > 0 && offers.is_empty() {
+        return Err(Error::status(
+            ExitCode::NoCapacity,
+            "Every matching offer is on a machine that failed before its job started in the last 24 hours (see gpu launches). Pass --retry-bad-hosts to use them.",
+        ));
+    }
+    if skipped > 0 {
+        ctx.eprintln(&format!(
+            "Skipped {skipped} offer(s) on machines that failed before their job started in the last 24 hours; --retry-bad-hosts uses them."
+        ))?;
+    }
+    Ok(offers)
+}
+
+fn choose(
+    ctx: &Ctx,
+    flags: &RunFlags,
+    cfg: &Dict,
+    args: &UpArgs,
+    bad: &[String],
+) -> Result<Selection> {
     if ctx.interactive() {
         let modal_only = flags.provider == Some(Provider::Modal);
         let search = if modal_only {
@@ -323,16 +349,12 @@ fn choose(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, args: &UpArgs) -> Result<Sele
             return Ok(Selection::Vast(offer));
         }
         let search = search.ok_or_else(|| Error::usage("Modal requires --gpu MODEL."))?;
-        return crate::launch::select_offer(
-            ctx,
-            search.offers("container", picks.gpu.as_deref())?,
-            args,
-        )
-        .map(Selection::Vast);
+        let offers = skip_bad(ctx, search.offers("container", picks.gpu.as_deref())?, bad)?;
+        return crate::launch::select_offer(ctx, offers, args).map(Selection::Vast);
     }
     let search = OfferSearch::new(Vast::new(ctx), args, cfg)?;
-    crate::launch::select_offer(ctx, search.offers("container", flags.gpu.as_deref())?, args)
-        .map(Selection::Vast)
+    let offers = skip_bad(ctx, search.offers("container", flags.gpu.as_deref())?, bad)?;
+    crate::launch::select_offer(ctx, offers, args).map(Selection::Vast)
 }
 
 /// `cwd` is explicit so all file tests are isolated without process-wide chdir.
@@ -362,7 +384,14 @@ fn run_inner(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, cwd: &Path, detached: bool
     let job = prepare(ctx, flags, cfg, cwd, detached)?;
     let phase = Phase::start(ctx, "launch");
     report_plan(ctx, flags, &job);
-    let (mut backend, selected, mut offer) = select_backend(ctx, flags, &job)?;
+    let log = crate::launches::Log::new(ctx);
+    // A named offer is the user's choice, even on a machine that failed.
+    let bad = if flags.retry_bad_hosts || flags.offer.is_some() {
+        Vec::new()
+    } else {
+        log.bad_machines(ctx)
+    };
+    let (mut backend, selected, mut offer) = select_backend(ctx, flags, &job, &bad)?;
     if detached && backend.provider() != Provider::Vast {
         return Err(crate::job::vast_only());
     }
@@ -382,6 +411,7 @@ fn run_inner(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, cwd: &Path, detached: bool
         job: &job,
         cwd,
         started,
+        bad: &bad,
     };
     loop {
         let (outcome, attempt) = launch.attempt(backend.as_mut(), &quote, offer.take());
@@ -394,6 +424,16 @@ fn run_inner(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, cwd: &Path, detached: bool
         if host_failed {
             let _ = ctx.eprintln(&attempt.summary(attempts.len() + 1));
         }
+        log.record(
+            ctx,
+            &crate::launches::line(
+                ctx,
+                crate::owner::from_cfg(&job.cfg),
+                backend.provider(),
+                &attempt,
+                host_failed,
+            ),
+        );
         let results = attempt.results.clone();
         attempts.push(attempt);
         ctx.result("attempts", retry::report(&attempts));
@@ -456,6 +496,8 @@ struct Launch<'a> {
     job: &'a Prepared,
     cwd: &'a Path,
     started: f64,
+    /// Machines that failed before their job started in the last 24 hours.
+    bad: &'a [String],
 }
 
 impl Launch<'_> {
@@ -576,7 +618,8 @@ impl Launch<'_> {
             )?;
             return Ok(None);
         }
-        let excluded: Vec<String> = attempts.iter().filter_map(Attempt::machine).collect();
+        let mut excluded: Vec<String> = attempts.iter().filter_map(Attempt::machine).collect();
+        excluded.extend(self.bad.iter().cloned());
         let search = OfferSearch::new(Vast::new(ctx), &job.args, &job.cfg)?;
         let offers = retry::without(search.offers("container", flags.gpu.as_deref())?, &excluded);
         let Some(offer) = offers.into_iter().next() else {
@@ -906,6 +949,7 @@ fn select_backend(
     ctx: &Ctx,
     flags: &RunFlags,
     job: &Prepared,
+    bad: &[String],
 ) -> Result<(Box<dyn RunBackend>, RunFlags, Option<Dict>)> {
     let mut selected = flags.clone();
     let mut chosen = None;
@@ -915,7 +959,7 @@ fn select_backend(
     {
         Box::new(crate::modal::ModalBackend::new(None))
     } else {
-        match choose(ctx, flags, &job.cfg, &job.args)? {
+        match choose(ctx, flags, &job.cfg, &job.args, bad)? {
             Selection::Vast(offer) => {
                 ctx.result("gpu_ram_gb", crate::vast::offers::gpu_ram_value(&offer));
                 chosen = Some(offer.clone());

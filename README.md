@@ -69,6 +69,19 @@ gpu run --gpu 'RTX 4090' --expire 30m --yes --env HF_TOKEN -- python train.py
 
 The job's exit code passes through. `run` adds 17 job timeout, 18 instance lost, 19 cleanup unverified (it may still bill: run `gpu down ID --yes`) and 130 cancelled.
 
+### Launch log: `gpu launches`
+
+`gpu run` and `gpu job start` append one JSON line per launch attempt to `~/.local/state/gpu/launches.jsonl` (`$XDG_STATE_HOME/gpu/`, next to `spend.json`): `time`, `owner`, `provider`, `machine_id`, `offer_id`, `id` (the instance), `gpu`, `location`, `price_per_hour`, `phase` (how far it got), `outcome` (`ok` or the exit code name), `host_failed` (it failed before the command started, through no fault of the request), `billed_seconds`, `cost` and `job_id` when there is one. It never holds the command, its arguments, file names, environment or anything secret. Each write replaces the file whole under a lock, so a line is all there or absent, and drops lines older than 30 days. The log never blocks or fails a launch: a log that cannot be read or written, or a damaged line, is reported once and ignored.
+
+A new launch skips offers on machines with a `host_failed` line in the last 24 hours, and says how many it skipped; `--retry-bad-hosts` uses them anyway, and a launch with `--offer` is never filtered. When every match was skipped, the launch exits 10 and names the flag.
+
+```sh
+gpu launches               # the 20 most recent attempts, newest first
+gpu launches --limit 100 --json
+```
+
+With `--json` the result has `launches` (the log lines, newest first) and `damaged_lines`.
+
 ### Async jobs: `gpu job`
 
 `gpu run` waits for the job. When the caller cannot wait (a script, an agent tool call), split it into separate calls:

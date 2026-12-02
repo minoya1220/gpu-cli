@@ -269,6 +269,12 @@ for. Invariants: every created instance ends destroyed or destroy-owed
 (exit 19 stops the retries), and the user's command starts at most once.
 Tested in `src/run/tests/retry.rs`.
 
+Every attempt also appends a line to the launch log (`src/launches.rs`,
+`launches.jsonl`), and a new launch skips machines with a `host_failed` line
+in the last 24 hours. The log is advisory: a failure to read or write it is
+reported once and never changes the launch's outcome. Tested in
+`src/run/tests/launch_log.rs`.
+
 ### Expiry (`src/vast/expiry.rs`, `remote/expiry_remote.sh`, `remote/expiry_guard.sh`)
 
 The deadline lives in three places: the record's `expires_at`, the remote

@@ -1,0 +1,16 @@
+# Configuration
+
+`gpu setup` creates `~/.config/gpu/config.json` (or `$XDG_CONFIG_HOME/gpu/`). Keys override the defaults in `src/config.rs`:
+
+```json
+{
+  "owner": "YOUR_GITHUB_USER",
+  "disk": 20,
+  "reliability": 0.95,
+  "default_expire": "2h",
+  "max_session_spend": 5,
+  "max_daily_spend": 20
+}
+```
+
+`max_session_spend` refuses a launch whose estimated cost up to its deadline exceeds that many USD. `max_daily_spend` bounds the total: a launch is refused (exit 15) when the estimated cost of every launch started in the last 24 hours plus this launch's estimate to its deadline exceeds that many USD, and the message states the three amounts. Each launch reserves its estimate in `~/.local/state/gpu/spend.json` (`$XDG_STATE_HOME/gpu/`) before its create request, under the same lock as the check, only while the cap is set; a launch the provider definitely rejected gives its reservation back, and one whose create is unverified (a timeout) keeps it; when the instance is destroyed (`gpu down`, a `gpu run` that ends, `gpu job outputs`, `gpu job cancel`, or a job found gone) its launch counts what it billed: Vast's billed estimate for `gpu down`, the rented price times the time it ran otherwise, but never more than the estimate it was approved at, so a settled bill cannot refuse later launches. Entries older than 24 hours are pruned. A launch whose cost cannot be estimated (no deadline, unknown price, manual AMD workspaces) is refused when either cap is set. A ledger that cannot be read, parsed or written also refuses launches (exit 15) until it is fixed or removed; it is never treated as empty. `--dry-run` prints the window total and the remaining budget and records nothing. The cap counts estimates, not your bill. Keep secrets out of this file. SSH aliases go in `~/.ssh/vst_config`, `~/.ssh/gpu_gcp_config` and `~/.ssh/gpu_amd/`.

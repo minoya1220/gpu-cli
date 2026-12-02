@@ -41,6 +41,8 @@ pub(crate) struct State {
     /// Instances that received the start request.
     pub(crate) started: Vec<i64>,
     pub(crate) searches: usize,
+    /// The most instances ever live at once.
+    pub(crate) max_live: usize,
 }
 
 impl State {
@@ -125,6 +127,7 @@ impl Fake {
                         let offer: i64 = cmd.argv[3].parse().unwrap();
                         let id = 1000 + state.created.len() as i64 + 1;
                         state.created.insert(id, offer);
+                        state.max_live = state.max_live.max(state.live().len());
                         testing::ok(&format!(r#"{{"success":true,"new_contract":{id}}}"#))
                     }
                     ("show", "instances") => {

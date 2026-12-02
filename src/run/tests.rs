@@ -344,6 +344,7 @@ mod launch_log;
 mod launch_stages;
 mod lifecycle;
 mod retry;
+mod retry_property;
 
 #[test]
 fn include_uploads_untracked_gpu_runs_script_and_lists_it_in_dry_run() {

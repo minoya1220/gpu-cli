@@ -282,7 +282,7 @@ A create timeout does not mean nothing was created: check `gpu ls` before retryi
 
 ## MCP server for Claude
 
-`mcp/` is a small MCP server that lets Claude sessions, including claude.ai and cloud sessions, run `gpu job`s. It runs on your Mac, listens only on localhost, and is reached through Tailscale Funnel. Callers log in with GitHub; only the usernames in its config get in.
+`mcp/` is a small MCP server that lets Claude sessions, including claude.ai and cloud sessions, run `gpu job`s. It runs on your Mac, listens only on localhost, and is reached through Tailscale Funnel. Callers log in with GitHub; only the accounts in its config get in.
 
 Tools: `search_offers` (the matching Vast offers from `gpu offers --provider vast`, cheapest first, at most `limit` of them (default 10, up to 25), each with its estimated cost for `expire`), `run_job` (code from `source_repo` at `ref`, plus optional small inline `files`, and optionally an `offer` ID from `search_offers`, which gpu checks against the same filters and the price cap; both take `min_gpu_ram` in GB per GPU), `job_status`, `job_logs` (tail or from an offset, size-capped; for a finished job whose machine does not answer in time it returns `retryable: true` instead of an error, and after `job_outputs` it reads the collected log), `job_outputs` (downloads results, destroys the instance, returns small text files inline and the rest as a list with sizes, readable in chunks), `cancel_job` and `list_jobs`. There is no `up`, `exec`, `ssh`, `cp`, `--env` or `--allow-secrets`, and results go only back to the caller.
 
@@ -290,7 +290,8 @@ Tools: `search_offers` (the matching Vast offers from `gpu offers --provider vas
 - Slow calls return quickly: `run_job` gives a `launch_id` to poll with `job_status` while the machine boots, and `job_outputs`/`cancel_job` say `collecting`/`cancelling` until done. Claude documents a 300-second tool timeout for custom connectors, but some clients drop calls at 60 seconds, so no call waits longer than `tool_wait_seconds` (default 20). A server restart forgets pending `launch_id`s; the gpu processes carry on and `list_jobs` shows the job once it runs.
 - Server caps: `max_price_per_hour` and `max_expire` per job, and `daily_spend_per_caller` over the last 24 hours. A launch reserves its worst case (price cap times lifetime), which becomes the rented price times the lifetime once it runs. Once its instance is destroyed (seen by `job_outputs`, `cancel_job`, `job_status`, `list_jobs` or another call on the job), it settles at the rented price times the time the instance billed, from gpu's job record; a launch that rented an instance, failed, and was destroyed settles the same way from gpu's `billed_seconds`. A launch whose gpu output shows it never reached the create request gives its reservation back, one whose destroy gpu could not confirm settles at the rented price times the lifetime, and one that died without output keeps it. A settled launch counts at most its reservation, so a late destroy never pushes a caller over the cap. A cap that is not a finite positive number is refused at startup. gpu's own `max_session_spend`/`max_daily_spend` still apply as a total cap for the server's account.
 - `audit.jsonl` in `data_dir` has one JSON line per tool call and login: time, caller, tool, arguments (inline files as names and sizes), job ID and status. Calls the SDK rejects for a wrong argument type never reach the server code and are not logged.
-- Tokens are the server's own (1 hour access, 30-day rotating refresh), stored as SHA-256 hashes in `oauth.json`. Registered clients without a live token are forgotten after an hour (oldest first when 100 are stored), so open registration cannot fill the store. Removing a user from the config cuts them off on their next call.
+- Tokens are the server's own (1 hour access, 30-day rotating refresh), stored as SHA-256 hashes in `oauth.json`. Registered clients without a live token are forgotten after an hour (oldest first when 100 are stored), so open registration cannot fill the store. The allowlist is checked at login and on every call, so removing an account from the config cuts it off on its next call.
+- List callers by numeric GitHub user ID in `allowed_github_ids`. A GitHub login can be renamed and then taken by another account; the ID stays with the account. `gh api users/USERNAME --jq .id` prints it. `allowed_github_users` still works, matched case-insensitively against the login, and the server warns at startup while it is in use. Tokens issued before the server knew IDs carry none, so an ID-only config asks those callers to log in again. Owner labels and spend ledger keys still follow the login, so a renamed caller gets a fresh label and ledger.
 
 Setup:
 
@@ -300,7 +301,8 @@ Setup:
 
    ```toml
    public_url = "https://MACHINE.TAILNET.ts.net"
-   allowed_github_users = ["YOUR_GITHUB_USER"]
+   allowed_github_ids = [12345678]  # yours: gh api users/YOUR_GITHUB_USER --jq .id
+   # allowed_github_users = ["YOUR_GITHUB_USER"]   # still works, with a startup warning
    port = 8765                      # always bound to 127.0.0.1
    gpu_binary = "/Users/gpumcp/.cargo/bin/gpu"
    # data_dir = "~/.local/state/gpu-mcp"   # tokens, audit log, spend ledger, job folders

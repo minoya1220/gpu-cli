@@ -273,7 +273,7 @@ With `--json`, each command prints one object, `{"command":...,"ok":...,"result"
 | 11 | over `--max-price` |
 | 12 | not set up (`gpu setup`) |
 | 13 | sign-in expired |
-| 14 | readiness timeout |
+| 14 | readiness timeout (also `gpu job logs` when the instance does not answer in time) |
 | 15 | over `max_session_spend` or `max_daily_spend` |
 | 16 | ID not found |
 | 20 | `--command-timeout` or Modal helper timeout |
@@ -284,7 +284,7 @@ A create timeout does not mean nothing was created: check `gpu ls` before retryi
 
 `mcp/` is a small MCP server that lets Claude sessions, including claude.ai and cloud sessions, run `gpu job`s. It runs on your Mac, listens only on localhost, and is reached through Tailscale Funnel. Callers log in with GitHub; only the usernames in its config get in.
 
-Tools: `search_offers` (the cheapest matching Vast offer and its estimate, from a dry run), `run_job` (code from `source_repo` at `ref`, plus optional small inline `files`; both take `min_gpu_ram` in GB per GPU), `job_status`, `job_logs` (tail or from an offset, size-capped), `job_outputs` (downloads results, destroys the instance, returns small text files inline and the rest as a list with sizes, readable in chunks), `cancel_job` and `list_jobs`. There is no `up`, `exec`, `ssh`, `cp`, `--env` or `--allow-secrets`, and results go only back to the caller.
+Tools: `search_offers` (the cheapest matching Vast offer and its estimate, from a dry run), `run_job` (code from `source_repo` at `ref`, plus optional small inline `files`; both take `min_gpu_ram` in GB per GPU), `job_status`, `job_logs` (tail or from an offset, size-capped; for a finished job whose machine does not answer in time it returns `retryable: true` instead of an error, and after `job_outputs` it reads the collected log), `job_outputs` (downloads results, destroys the instance, returns small text files inline and the rest as a list with sizes, readable in chunks), `cancel_job` and `list_jobs`. There is no `up`, `exec`, `ssh`, `cp`, `--env` or `--allow-secrets`, and results go only back to the caller.
 
 - Each job's `--owner` is the caller's lowercased GitHub login (or `[owner_labels]`); a job owned by anyone else is "not found".
 - Slow calls return quickly: `run_job` gives a `launch_id` to poll with `job_status` while the machine boots, and `job_outputs`/`cancel_job` say `collecting`/`cancelling` until done. Claude documents a 300-second tool timeout for custom connectors, but some clients drop calls at 60 seconds, so no call waits longer than `tool_wait_seconds` (default 20). A server restart forgets pending `launch_id`s; the gpu processes carry on and `list_jobs` shows the job once it runs.

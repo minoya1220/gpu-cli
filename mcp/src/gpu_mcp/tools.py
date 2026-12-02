@@ -40,6 +40,7 @@ GPU_NAME = re.compile(r"[A-Za-z0-9 _.+-]{1,64}")
 OUTPUTS = re.compile(r"[A-Za-z0-9_.-][A-Za-z0-9_./-]{0,199}")
 MIN_EXPIRE = 600  # gpu reserves 10 minutes of the lifetime for collecting outputs
 NOT_FOUND = "Job {} not found."
+WAIT_TIMEOUT = 14  # gpu's exit status when an instance did not answer in time
 RESERVED_TOP = {"gpu-runs", ".git"}
 
 
@@ -382,6 +383,25 @@ class GpuTools:
             start = max(0, status["log_bytes"] - limit)
         res = await self._gpu(["job", "logs", job, f"--offset={start}"])
         if not res.ok:
+            if res.code == WAIT_TIMEOUT and _finished(status):
+                # The job has ended, but its host did not answer SSH within
+                # gpu's quick connect timeout. gpu reads a collected job's log
+                # from its outputs, so asking again after job_outputs works.
+                collecting = self._running_op(caller, "outputs", job) is not None
+                return {
+                    "job_id": job,
+                    "state": status.get("state"),
+                    "log": "",
+                    "offset": start if not tail else None,
+                    "next_offset": start if not tail else None,
+                    "log_bytes": None,
+                    "truncated": False,
+                    "retryable": True,
+                    "next": ("Outputs are downloading; call job_logs again once job_outputs lists them."
+                             if collecting else
+                             "The instance did not answer in time. Call job_logs again shortly, or "
+                             "job_outputs, which downloads the log with the outputs."),
+                }
             raise ToolError(res.error)
         r = res.result
         data = str(r.get("log", "")).encode()
@@ -560,6 +580,11 @@ def _unended(job: dict[str, Any] | None) -> bool:
     if job.get("destroy_pending") is True:
         return True
     return not (job.get("state") in ENDED or job.get("outputs_collected") is True)
+
+
+def _finished(job: dict[str, Any]) -> bool:
+    """Whether a job record shows the job itself has ended (its instance may remain)."""
+    return job.get("exit_code") is not None or job.get("state") in ENDED | {"lost"}
 
 
 def _job_view(result: dict[str, Any]) -> dict[str, Any]:

@@ -132,7 +132,9 @@ def build(config: Config, http: httpx.AsyncClient | None = None) -> Starlette:
                                             "earlier call); omit for the tail.")] = None,
         max_bytes: Annotated[int | None, Field(description="At most this many bytes (server limit applies).")] = None,
     ) -> dict[str, Any]:
-        """The job's combined output: the tail by default, or from `offset`, size-limited."""
+        """The job's combined output: the tail by default, or from `offset`, size-limited. For a
+        finished job whose machine does not answer in time, returns retryable: true and an empty log;
+        call again, or call job_outputs, after which the log is read from the collected outputs."""
         caller = _caller()
         return await tools.call("job_logs", caller, {"job_id": job_id, "offset": offset, "max_bytes": max_bytes},
                                 lambda: tools.job_logs(caller, job_id, offset, max_bytes))

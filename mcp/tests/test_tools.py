@@ -245,6 +245,51 @@ def test_logs_tail_and_offsets(tools, fake_gpu):
         call(tools, "job_logs", job_id="job-1", max_bytes=10_000)
 
 
+def test_logs_of_a_finished_job_on_a_slow_host_are_retryable(tools, fake_gpu, config):
+    # gpu exits 14 when the host does not answer SSH within its quick timeout.
+    slow = "Could not reach the instance for the log: timed out"
+    fake_gpu.reply("job status job-1", job(state="succeeded", exit_code=0, stale=True))
+    fake_gpu.reply("job logs job-1", {}, code=14, error=slow)
+    later = call(tools, "job_logs", job_id="job-1")
+    assert later["retryable"] is True and later["log"] == "" and later["state"] == "succeeded"
+    assert "job_outputs" in later["next"]
+    assert audit_lines(config)[-1]["status"] == "ok"
+    # From an offset, the caller resumes where it asked.
+    again = call(tools, "job_logs", job_id="job-1", offset=7)
+    assert again["offset"] == 7 and again["next_offset"] == 7
+    # After job_outputs, gpu reads the collected log from the outputs.
+    fake_gpu.reply("job status job-1", job(state="succeeded", exit_code=0, outputs_collected=True,
+                                           destroyed=True))
+    fake_gpu.reply("job logs job-1", {"log": "step 1\nstep 2\n", "next_offset": 14, "log_bytes": 14})
+    log = call(tools, "job_logs", job_id="job-1")
+    assert log["log"] == "step 1\nstep 2\n" and "retryable" not in log
+    # A running job's unreachable host is still an error.
+    fake_gpu.reply("job status job-1", job(state="running", stale=True))
+    fake_gpu.reply("job logs job-1", {}, code=14, error=slow)
+    with pytest.raises(ToolError, match="Could not reach"):
+        call(tools, "job_logs", job_id="job-1")
+    # So is a finished job whose instance is stopped: asking again will not help.
+    fake_gpu.reply("job status job-1", job(state="succeeded", exit_code=0))
+    fake_gpu.reply("job logs job-1", {}, code=1, error="Vast instance 12345 is exited, not running")
+    with pytest.raises(ToolError, match="exited"):
+        call(tools, "job_logs", job_id="job-1")
+
+
+def test_logs_while_outputs_download_say_so(tools, fake_gpu, config):
+    done = collected(config, files={"outputs/a.txt": b"a"})
+    fake_gpu.reply("job status job-1", job(state="succeeded", exit_code=0))
+    fake_gpu.reply("job outputs job-1", done, sleep=3)
+    fake_gpu.reply("job logs job-1", {}, code=14, error="Could not reach the instance for the log")
+
+    async def go():
+        assert (await tools.job_outputs("owner", "job-1"))["state"] == "collecting"
+        later = await tools.job_logs("owner", "job-1")
+        assert later["retryable"] is True and "downloading" in later["next"]
+        await next(op for op in tools.ops.values() if op.kind == "outputs").task
+
+    run(go())
+
+
 def collected(config, job_id="job-1", files=None):
     root = config.data_dir / "work" / "launch-0000000000000000" / "gpu-runs" / job_id
     for rel, content in (files or {}).items():

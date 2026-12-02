@@ -394,11 +394,41 @@ fn an_unreachable_instance_answers_quickly_and_its_log_is_an_error() {
     assert_eq!(status.get("stale"), Some(&Value::Bool(true)));
     assert_eq!(status.get("state"), Some(&Value::str("running")));
     // The empty placeholder log beside the outputs is not the job's log.
+    // Exit 14 (readiness timeout) marks the failure as worth retrying.
     let out = gpu(&s, &["job", "logs", &id]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(14));
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("Could not reach the instance"));
     assert!(!s.home.join("destroyed").exists());
+}
+
+#[test]
+fn a_finished_job_on_a_slow_host_gives_a_retryable_log_error_then_its_collected_log() {
+    let s = sandbox();
+    let id = start(&s, &[]);
+    finish(&s, 0);
+    assert_eq!(state(&s, &id).get("state"), Some(&Value::str("succeeded")));
+    // The host stops answering SSH within the quick timeout.
+    std::fs::write(s.home.join("unreachable"), "").unwrap();
+    let out = gpu(&s, &["job", "logs", &id, "--json"]);
+    assert_eq!(out.status.code(), Some(14));
+    let envelope = json(&out);
+    let error = envelope.get("error").unwrap().as_dict().unwrap();
+    assert_eq!(error.get("code"), Some(&Value::str("wait_timeout")));
+    // Once the outputs are collected, the log is read from them with no SSH.
+    std::fs::remove_file(s.home.join("unreachable")).unwrap();
+    assert!(gpu(&s, &["job", "outputs", &id, "--json"]).status.success());
+    std::fs::write(s.home.join("unreachable"), "").unwrap();
+    let out = gpu(&s, &["job", "logs", &id, "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        result(&out).get("log"),
+        Some(&Value::str("step 1\nstep 2\n"))
+    );
 }
 
 #[test]

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import os
 import time
 
@@ -137,6 +138,84 @@ def test_failed_launch_gives_back_only_uncreated_reservations(tools, fake_gpu):
     fake_gpu.reply("job start", {}, code=2, error="Unknown ref main in acme/widgets.")
     with pytest.raises(ToolError, match="Unknown ref"):
         call(tools, "run_job", **RUN)
+    assert tools.ledger.spent("owner") == pytest.approx(2.0)
+
+
+def test_a_launch_that_fails_after_create_settles_at_the_time_billed(tools, fake_gpu):
+    # Rented at $0.5/hr, then the start failed and gpu destroyed it after 6 minutes.
+    fake_gpu.reply("job start", {"created": True, "price_per_hour": 0.5, "destroyed": True,
+                                 "billed_seconds": 360}, code=1, error="Job start failed")
+    with pytest.raises(ToolError, match="Job start failed"):
+        call(tools, "run_job", **RUN)
+    assert tools.ledger.spent("owner") == pytest.approx(0.05)
+    [entry] = json.loads(tools.ledger.path.read_text())["owner"]
+    assert entry["billed"] == pytest.approx(0.05) and entry["estimate"] == pytest.approx(2.0)
+    # A destroy gpu could not confirm may bill to the deadline: the rented price times the lifetime.
+    fake_gpu.reply("job start", {"created": True, "price_per_hour": 0.5, "destroyed": False},
+                   code=19, error="Cleanup unverified")
+    with pytest.raises(ToolError, match="Cleanup unverified"):
+        call(tools, "run_job", **RUN)
+    assert tools.ledger.spent("owner") == pytest.approx(0.05 + 1.0)
+
+
+def ended(job_id="job-1", elapsed=900, **extra):
+    """A job record whose instance is destroyed after `elapsed` seconds at $0.5/hr."""
+    fields = {"state": "succeeded", "exit_code": 0, "destroyed": True, "elapsed_seconds": elapsed,
+              "price_per_hour": 0.5, **extra}
+    return job(job_id, **fields)
+
+
+def test_job_outputs_settles_an_early_finish_at_the_time_billed(tools, fake_gpu, config):
+    started(fake_gpu)
+    call(tools, "run_job", **RUN)
+    # Held at the rented price times the 2h lifetime while it runs.
+    assert tools.ledger.spent("owner") == pytest.approx(1.0)
+    fake_gpu.reply("job status job-1", job(state="succeeded", exit_code=0, price_per_hour=0.5))
+    fake_gpu.reply("job outputs job-1", collected(config, files={"outputs/a.txt": b"a"})
+                   | {"elapsed_seconds": 900, "price_per_hour": 0.5})
+    call(tools, "job_outputs", job_id="job-1")
+    # Destroyed after 15 minutes: $0.125, not the lifetime's $1.00.
+    assert tools.ledger.spent("owner") == pytest.approx(0.125)
+
+
+def test_cancel_settles_at_the_time_billed(tools, fake_gpu):
+    started(fake_gpu)
+    call(tools, "run_job", **RUN)
+    fake_gpu.reply("job status job-1", job())
+    fake_gpu.reply("job cancel job-1", ended(elapsed=360, state="cancelled", exit_code=None))
+    call(tools, "cancel_job", job_id="job-1")
+    assert tools.ledger.spent("owner") == pytest.approx(0.05)
+
+
+def test_a_status_check_that_finds_the_job_ended_settles_it(tools, fake_gpu):
+    started(fake_gpu)
+    call(tools, "run_job", **RUN)
+    # Still running, or ended with its instance kept: nothing settles yet.
+    fake_gpu.reply("job status job-1", job(state="succeeded", exit_code=0, price_per_hour=0.5))
+    call(tools, "job_status", job_id="job-1")
+    assert tools.ledger.spent("owner") == pytest.approx(1.0)
+    fake_gpu.reply("job status job-1", ended(elapsed=1800))
+    call(tools, "job_status", job_id="job-1")
+    assert tools.ledger.spent("owner") == pytest.approx(0.25)
+    # list_jobs settles what it sees the same way; a repeat changes nothing.
+    fake_gpu.reply("job ls", {"jobs": [ended(elapsed=1800)]})
+    call(tools, "list_jobs")
+    assert tools.ledger.spent("owner") == pytest.approx(0.25)
+
+
+def test_a_bill_never_counts_more_than_the_reservation(tools, fake_gpu):
+    started(fake_gpu)
+    call(tools, "run_job", **RUN)
+    # Destroyed late, past its lifetime: the bill is kept, but the cap counts at
+    # most the $2.00 reserved, so later launches are judged as when this one was.
+    fake_gpu.reply("job status job-1", ended(elapsed=6 * 3600))
+    call(tools, "job_status", job_id="job-1")
+    [entry] = json.loads(tools.ledger.path.read_text())["owner"]
+    assert entry["billed"] == pytest.approx(3.0) and entry["usd"] == pytest.approx(2.0)
+    assert tools.ledger.spent("owner") == pytest.approx(2.0)
+    # Jobs of other callers, and amounts that are not numbers, settle nothing.
+    tools.ledger.bill("owner", "job-1", math.nan)
+    tools.ledger.bill("friend", "job-1", 0.0)
     assert tools.ledger.spent("owner") == pytest.approx(2.0)
 
 

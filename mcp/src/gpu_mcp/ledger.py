@@ -2,8 +2,14 @@
 
 Each launch reserves its worst case (the price cap times its lifetime) before
 the gpu process starts, then replaces it with the rented price times its
-lifetime once the job runs. A launch that gpu reports as never created gives
-its reservation back. A ledger that cannot be read refuses launches.
+lifetime once the job runs. When its instance is destroyed, wherever the
+server sees that, the launch is billed: the rented price times the time the
+instance billed. A launch that gpu reports as never created gives its
+reservation back. A ledger that cannot be read refuses launches.
+
+An entry keeps the reservation that was checked against the cap as its
+`estimate` and counts the smaller of that and any later amount, so no
+settle can take a caller over the cap (as gpu's own spend ledger does).
 """
 
 from __future__ import annotations
@@ -72,21 +78,40 @@ class Ledger:
                     f"up to ${usd:.2f}. Use a cheaper max_price or a shorter expire, or wait."
                 )
             key = secrets.token_hex(8)
-            entries.append({"id": key, "at": now, "usd": usd})
+            entries.append({"id": key, "at": now, "usd": usd, "estimate": usd})
             data[caller] = entries
             self._write(data)
             return key
 
-    def settle(self, caller: str, key: str, usd: float | None, job_id: str | None = None) -> None:
-        """Replace a reservation with `usd`, or drop it when `usd` is None."""
+    def settle(self, caller: str, key: str, usd: float | None, job_id: str | None = None,
+               *, billed: bool = False) -> None:
+        """Replace reservation `key` with `usd` (the final bill when `billed`), or drop it when None."""
+        self._update(caller, lambda entry: entry.get("id") == key, usd, job_id, billed)
+
+    def bill(self, caller: str, job_id: str, usd: float) -> None:
+        """Settle the launch of `job_id` at what its destroyed instance billed."""
+        self._update(caller, lambda entry: entry.get("job_id") == job_id, usd, job_id, True)
+
+    def _update(self, caller, match, usd: float | None, job_id: str | None, billed: bool) -> None:
+        if usd is not None and not (math.isfinite(usd) and usd >= 0):
+            return  # an amount that is not a number leaves the entry as it was
         with self.lock:
             data = self._read()
-            entries = []
+            entries, changed = [], False
             for entry in data.get(caller, []):
-                if entry.get("id") == key:
+                if match(entry):
                     if usd is None:
+                        changed = True
                         continue
-                    entry = {**entry, "usd": usd, "job_id": job_id}
+                    estimate = entry.get("estimate", entry["usd"])
+                    new = {**entry, "usd": min(usd, estimate), "estimate": estimate}
+                    if job_id is not None:
+                        new["job_id"] = job_id
+                    if billed:
+                        new["billed"] = usd
+                    changed = changed or new != entry
+                    entry = new
                 entries.append(entry)
-            data[caller] = self._window(entries, time.time())
-            self._write(data)
+            if changed:
+                data[caller] = self._window(entries, time.time())
+                self._write(data)

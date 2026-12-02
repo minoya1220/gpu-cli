@@ -34,7 +34,8 @@ case "$last" in
  true) [ ! -e "$HOME/unreachable" ];;
  *' -s -- arm '*) cat >/dev/null; echo arm >>"$HOME/arms"; printf '{"status":"armed","deadline":2000000000}\n';;
  'mkdir -p '*) cat >/dev/null;;
- *' -s -- start '*) cat >"$HOME/payload"; touch "$HOME/started"; echo started;;
+ *' -s -- start '*) if [ -e "$HOME/fail-start" ]; then cat >/dev/null; exit 1; fi
+                    cat >"$HOME/payload"; touch "$HOME/started"; echo started;;
  *' stop '*) touch "$HOME/stopped"; printf 'job\t143\t0\t6\n' >"$HOME/remote-status";;
  *' status '*) touch "$HOME/asked"; cat "$HOME/remote-status";;
  'dd if='*) skip=${last#*skip=}; skip=${skip%% *}; count=${last#*count=}; count=${count%% *}
@@ -455,6 +456,29 @@ fn outputs_of_a_job_whose_supervisor_is_gone_are_collected_anyway() {
         std::fs::read(local.join("outputs/checkpoint")).unwrap(),
         b"checkpoint"
     );
+}
+
+#[test]
+fn a_start_that_fails_after_create_reports_the_seconds_it_billed() {
+    let s = sandbox();
+    std::fs::write(s.home.join("fail-start"), "").unwrap();
+    let out = gpu(
+        &s,
+        &[
+            "job", "start", "--gpu", "RTX 4090", "--expire", "30m", "--yes", "--json", "--",
+            "python", "train.py",
+        ],
+    );
+    assert!(!out.status.success());
+    let r = result(&out);
+    assert_eq!(r.get("created"), Some(&Value::Bool(true)));
+    assert_eq!(r.get("destroyed"), Some(&Value::Bool(true)));
+    // From create to destroy: seconds here, never the whole lifetime.
+    match r.get("billed_seconds") {
+        Some(Value::Int(seconds)) => assert!((0..60).contains(seconds), "{seconds}"),
+        other => panic!("billed_seconds: {other:?}"),
+    }
+    assert!(s.home.join("destroyed").exists());
 }
 
 #[test]

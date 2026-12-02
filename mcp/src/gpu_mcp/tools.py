@@ -150,7 +150,20 @@ class GpuTools:
             raise ToolError(NOT_FOUND.format(job_id))
         if not res.ok:
             raise ToolError(res.error)
+        self._bill(caller, res.result)
         return res.result
+
+    def _bill(self, caller: str, record: dict[str, Any]) -> None:
+        """Settle a job's launch at its rented price times the time its instance
+        billed, once gpu's record shows the instance destroyed. Best effort: an
+        unreadable ledger already refuses launches."""
+        rate, seconds = record.get("price_per_hour"), record.get("elapsed_seconds")
+        if record.get("destroyed") is not True or not _price(rate) or not _seconds(seconds):
+            return
+        try:
+            self.ledger.bill(caller, record["job_id"], rate * seconds / 3600)
+        except LedgerError:
+            pass
 
     # search_offers ---------------------------------------------------------
 
@@ -332,13 +345,18 @@ class GpuTools:
             # result. Only a launch whose envelope shows it never reached the
             # create request gives back its reservation; with no envelope at
             # all (the process died) an instance may exist, so it stays.
+            rate = r.get("price_per_hour")
             if res.envelope is not None and r.get("created", False) is False:
                 self.ledger.settle(caller, reservation, None)
-            elif r.get("created") is True and _price(r.get("price_per_hour")):
-                # The instance was rented and gpu destroyed it after the
-                # failure: it could have cost no more than its rented price
-                # for the lifetime, not the worst case reserved.
-                self.ledger.settle(caller, reservation, r["price_per_hour"] * seconds / 3600)
+            elif r.get("created") is True and _price(rate):
+                if r.get("destroyed") is True and _seconds(r.get("billed_seconds")):
+                    # gpu destroyed the instance after the failure and says
+                    # how long it billed.
+                    self.ledger.settle(caller, reservation, rate * r["billed_seconds"] / 3600, billed=True)
+                else:
+                    # The destroy is not confirmed: the instance may bill at
+                    # its rented price until its deadline.
+                    self.ledger.settle(caller, reservation, rate * seconds / 3600)
             return {"ok": False, "launch_id": op.id, "error": res.error}
         job_id = r.get("job_id")
         op.job_id = job_id
@@ -435,7 +453,7 @@ class GpuTools:
             running = self._running_op(caller, "outputs", job)
             if running is None:
                 op = Op(f"outputs-{secrets.token_hex(8)}", "outputs", caller, job)
-                result = await self._background(op, self._collect(job))
+                result = await self._background(op, self._collect(caller, job))
             else:
                 done, _ = await asyncio.wait({running.task}, timeout=self.config.limits.tool_wait_seconds)
                 result = running.result if done else None
@@ -447,8 +465,9 @@ class GpuTools:
             status = result["status"]
         return self._listing(status)
 
-    async def _collect(self, job: str) -> dict[str, Any]:
+    async def _collect(self, caller: str, job: str) -> dict[str, Any]:
         res = await self._gpu(["job", "outputs", job], timeout=None)
+        self._bill(caller, res.result)
         if not res.ok:
             return {"ok": False, "error": res.error}
         return {"ok": True, "status": res.result}
@@ -523,7 +542,7 @@ class GpuTools:
         running = self._running_op(caller, "cancel", job)
         if running is None:
             op = Op(f"cancel-{secrets.token_hex(8)}", "cancel", caller, job)
-            result = await self._background(op, self._cancel(job))
+            result = await self._background(op, self._cancel(caller, job))
         else:
             done, _ = await asyncio.wait({running.task}, timeout=self.config.limits.tool_wait_seconds)
             result = running.result if done else None
@@ -534,8 +553,9 @@ class GpuTools:
             raise ToolError(result["error"])
         return result
 
-    async def _cancel(self, job: str) -> dict[str, Any]:
+    async def _cancel(self, caller: str, job: str) -> dict[str, Any]:
         res = await self._gpu(["job", "cancel", job], timeout=None)
+        self._bill(caller, res.result)
         if not res.ok:
             return {"ok": False, "error": res.error}
         return {"ok": True, **_job_view(res.result)}
@@ -545,7 +565,10 @@ class GpuTools:
         res = await self._gpu(["job", "ls", f"--owner={owner}"])
         if not res.ok:
             raise ToolError(res.error)
-        jobs = [_job_view(j) for j in res.result.get("jobs", []) if isinstance(j, dict) and j.get("owner") == owner]
+        records = [j for j in res.result.get("jobs", []) if isinstance(j, dict) and j.get("owner") == owner]
+        for record in records:
+            self._bill(caller, record)
+        jobs = [_job_view(j) for j in records]
         starting = [
             {"launch_id": op.id, "state": "starting", "elapsed_seconds": int(time.time() - op.started)}
             for op in self.ops.values()
@@ -624,6 +647,11 @@ def _offer_view(offer: dict[str, Any], seconds: int) -> dict[str, Any]:
         "reliability": offer.get("reliability"),
         "location": offer.get("location"),
     }
+
+
+def _seconds(value: Any) -> bool:
+    """A usable whole number of seconds from gpu's envelope."""
+    return not isinstance(value, bool) and isinstance(value, int) and value >= 0
 
 
 def _gpu_ram(value: Any) -> str:

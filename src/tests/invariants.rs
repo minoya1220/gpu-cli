@@ -51,14 +51,12 @@ fn launched(extra: &[&str]) -> String {
 /// reliability and disk) to Vast and checks only the price itself, so an
 /// offer Vast returns is launched whether or not it meets them.
 #[test]
-#[ignore = "INV-O1 is broken: see docs/invariants-and-state-machines.md"]
 fn the_cheapest_pick_meets_min_gpu_ram_even_if_vast_does_not_filter() {
     assert_eq!(launched(&["--yes"]), "16");
 }
 
 /// INV-O1, `--offer`: the named offer is checked for its ID and price only.
 #[test]
-#[ignore = "INV-O1 is broken: see docs/invariants-and-state-machines.md"]
 fn a_named_offer_meets_min_gpu_ram_even_if_vast_does_not_filter() {
     let t = TestEnv::new();
     let runner = unfiltered_vast();
@@ -70,6 +68,40 @@ fn a_named_offer_meets_min_gpu_ram_even_if_vast_does_not_filter() {
         0,
         "launched an 8 GB card for --min-gpu-ram 15"
     );
+}
+
+/// INV-O1: when every offer Vast lists fails a requested filter, the launch
+/// is refused with the filter it fails and what to do, and nothing is
+/// planned.
+#[test]
+fn offers_that_all_fail_a_filter_are_refused_by_name() {
+    let t = TestEnv::new();
+    let runner = FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
+        ["vastai", "search", "offers", ..] => ok(&format!("[{SMALL}]")),
+        _ => panic!("unexpected command: {:?}", cmd.argv),
+    });
+    let ctx = t.ctx().runner(&runner).build();
+    let args = up(&["--yes"]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    assert_ne!(main(&ctx, &args), 0);
+    let message = err(&ctx);
+    assert!(message.contains("none meets these flags"), "{message}");
+    assert!(message.contains("below --min-gpu-ram 15"), "{message}");
+    assert!(message.contains("relax the flag"), "{message}");
+}
+
+/// INV-O1, `--offer`: a listed offer that fails a filter is refused with
+/// that filter, not swapped for another card.
+#[test]
+fn a_named_offer_that_fails_a_filter_is_refused_by_name() {
+    let t = TestEnv::new();
+    let runner = unfiltered_vast();
+    let ctx = t.ctx().runner(&runner).build();
+    let args = up(&["--offer", "8"]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    assert_ne!(main(&ctx, &args), 0);
+    let message = err(&ctx);
+    assert!(message.contains("below --min-gpu-ram 15"), "{message}");
 }
 
 fn key() -> impl Strategy<Value = String> {
@@ -140,10 +172,34 @@ proptest! {
 /// INV-S1 counterexamples: a value after a scheme other than `Bearer`,
 /// and the rest of a quoted value with a space in it.
 #[test]
-#[ignore = "INV-S1 is broken: see docs/invariants-and-state-machines.md"]
 fn a_basic_auth_or_quoted_secret_is_redacted() {
     let basic = crate::redact::redact_text("Authorization: Basic dXNlcjpodW50ZXIy");
     assert!(!basic.contains("dXNlcjpodW50ZXIy"), "{basic}");
     let quoted = crate::redact::redact_text(r#"password="correct horse battery""#);
     assert!(!quoted.contains("horse battery"), "{quoted}");
+    // The scheme word stays, so the text still says what kind of credential it was.
+    for (text, shown) in [
+        (
+            "Authorization: Basic dXNlcjpodW50ZXIy",
+            "Authorization: Basic REDACTED",
+        ),
+        (
+            "authorization: Negotiate YIIGhgYJKoZ tail",
+            "authorization: Negotiate REDACTED tail",
+        ),
+        (
+            r#"password="correct horse battery"; next=1"#,
+            r#"password="REDACTED"; next=1"#,
+        ),
+        ("secret='two words' x", "secret='REDACTED' x"),
+        (
+            r#""authorization": "Bearer abc def""#,
+            r#""authorization": "Bearer REDACTED""#,
+        ),
+        ("token=abc secret=def", "token=REDACTED secret=REDACTED"),
+        (r#"password="""#, r#"password="""#),
+    ] {
+        assert_eq!(crate::redact::redact_text(text), shown, "{text}");
+        assert_eq!(crate::redact::redact_text(shown), shown, "{shown}");
+    }
 }

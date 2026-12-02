@@ -71,14 +71,16 @@ def build(config: Config, http: httpx.AsyncClient | None = None) -> Starlette:
         max_price: Annotated[float | None, Field(description="Max total USD/hour; default the server cap.")] = None,
         expire: Annotated[str, Field(description="Planned lifetime such as 30m or 2h, for the estimate.")] = "1h",
         disk: Annotated[int | None, Field(description="Disk GB; default the gpu config.")] = None,
+        min_gpu_ram: Annotated[float | None, Field(description="Minimum GPU RAM in GB per GPU.")] = None,
     ) -> dict[str, Any]:
         """Price check: the cheapest matching Vast offer run_job would rent now, its hourly price,
         the estimated cost for `expire`, the server caps and the caller's remaining daily budget.
         Rents nothing."""
         caller = _caller()
-        args = {"gpu": gpu, "num_gpus": num_gpus, "max_price": max_price, "expire": expire, "disk": disk}
+        args = {"gpu": gpu, "num_gpus": num_gpus, "max_price": max_price, "expire": expire, "disk": disk,
+                "min_gpu_ram": min_gpu_ram}
         return await tools.call("search_offers", caller, args, lambda: tools.search_offers(
-            caller, gpu, num_gpus, max_price, expire, disk))
+            caller, gpu, num_gpus, max_price, expire, disk, min_gpu_ram))
 
     @server.tool()
     async def run_job(
@@ -99,6 +101,7 @@ def build(config: Config, http: httpx.AsyncClient | None = None) -> Starlette:
         no_setup: Annotated[bool, Field(description="Skip dependency setup.")] = False,
         image: Annotated[str | None, Field(description="Container image override.")] = None,
         disk: Annotated[int | None, Field(description="Disk GB; default the gpu config.")] = None,
+        min_gpu_ram: Annotated[float | None, Field(description="Minimum GPU RAM in GB per GPU.")] = None,
     ) -> dict[str, Any]:
         """Start a GPU job on Vast from a git commit. Returns a job_id once the job runs, or a
         launch_id to poll with job_status while the machine boots. The job writes results to
@@ -106,10 +109,11 @@ def build(config: Config, http: httpx.AsyncClient | None = None) -> Starlette:
         caller = _caller()
         args = {"source_repo": source_repo, "ref": ref, "command": command, "gpu": gpu,
                 "expire": expire, "num_gpus": num_gpus, "max_price": max_price, "outputs": outputs,
-                "files": files, "setup": setup, "no_setup": no_setup, "image": image, "disk": disk}
+                "files": files, "setup": setup, "no_setup": no_setup, "image": image, "disk": disk,
+                "min_gpu_ram": min_gpu_ram}
         return await tools.call("run_job", caller, args, lambda: tools.run_job(
             caller, source_repo, ref, command, gpu, expire, num_gpus, max_price, outputs, files,
-            setup, no_setup, image, disk))
+            setup, no_setup, image, disk, min_gpu_ram))
 
     @server.tool()
     async def job_status(

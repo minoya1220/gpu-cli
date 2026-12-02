@@ -79,7 +79,6 @@ proptest! {
 /// side, but the stated rule "the total never exceeds the cap" does not
 /// hold.
 #[test]
-#[ignore = "INV-L2 is broken: see docs/invariants-and-state-machines.md"]
 fn the_total_never_exceeds_the_cap_after_settling() {
     let t = TestEnv::new();
     let ctx = t.ctx().build();

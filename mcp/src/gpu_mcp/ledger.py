@@ -9,6 +9,7 @@ its reservation back. A ledger that cannot be read refuses launches.
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import threading
@@ -56,6 +57,9 @@ class Ledger:
 
     def reserve(self, caller: str, usd: float, cap: float) -> str:
         """Reserve `usd`, or raise LedgerError naming the amounts when over `cap`."""
+        if not (math.isfinite(usd) and usd >= 0 and math.isfinite(cap)):
+            # A nan compares false with everything, so it would pass any cap.
+            raise LedgerError(f"Refused: the spend estimate ${usd} or the daily cap ${cap} is not a number.")
         with self.lock:
             now = time.time()
             data = self._read()

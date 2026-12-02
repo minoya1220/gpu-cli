@@ -1,7 +1,14 @@
 //! `spend.json`: the estimated cost of every launch in the last 24 hours, for
 //! the opt-in `max_daily_spend` cap. Each launch reserves its estimate to its
-//! deadline before its create request; a destroy that knows the billed amount
-//! replaces it.
+//! deadline before its create request (`reserved`), files it under its
+//! instance once created (`launched`), and settles it when the instance is
+//! destroyed (`billed`), at Vast's bill for `gpu down` and at the rented rate
+//! times the billed time everywhere else.
+//!
+//! A settled launch counts the smaller of its bill and its estimate. The
+//! estimate is what `reserve` checked against the cap, so no settle can
+//! take the 24-hour total over `max_daily_spend` (INV-L2); the bill is kept
+//! in the entry beside it.
 
 use std::path::PathBuf;
 
@@ -21,7 +28,20 @@ pub(crate) fn ledger_path(env: &Env) -> PathBuf {
 struct Entry {
     key: String,
     at: i64,
+    /// What counts toward the cap.
     usd: f64,
+    kind: Kind,
+}
+
+/// Where a launch is in its life.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    /// Its estimate, held before the create request (`pending:` key).
+    Reserved,
+    /// Created: its estimate, filed under its instance.
+    Launched,
+    /// Destroyed: what it was billed, beside the estimate it was approved at.
+    Billed { estimate: f64, billed: f64 },
 }
 
 fn unreadable(env: &Env, reason: &str) -> Error {
@@ -48,7 +68,25 @@ fn entry(item: &Value) -> Option<Entry> {
         _ => return None,
     };
     let key = item.get("key")?.as_str()?.to_string();
-    (usd.is_finite() && usd >= 0.0).then_some(Entry { key, at, usd })
+    let amount = |name: &str| match item.get(name)? {
+        Value::Float(v) if v.is_finite() && *v >= 0.0 => Some(*v),
+        Value::Int(v) if *v >= 0 => Some(*v as f64),
+        _ => None,
+    };
+    // Entries written before kinds existed: a `pending:` key is a
+    // reservation, anything else a launch.
+    let kind = match item.get("kind").map(|k| k.as_str()) {
+        None if key.starts_with("pending:") => Kind::Reserved,
+        None => Kind::Launched,
+        Some(Some("reserved")) => Kind::Reserved,
+        Some(Some("launched")) => Kind::Launched,
+        Some(Some("billed")) => Kind::Billed {
+            estimate: amount("estimate")?,
+            billed: amount("billed")?,
+        },
+        _ => return None,
+    };
+    (usd.is_finite() && usd >= 0.0).then_some(Entry { key, at, usd, kind })
 }
 
 /// Empty bytes are a missing ledger; anything else must parse completely, so
@@ -79,6 +117,18 @@ fn dump(entries: &[Entry]) -> Vec<u8> {
             item.insert("key", Value::str(&e.key));
             item.insert("at", Value::Int(e.at));
             item.insert("usd", Value::Float(e.usd));
+            item.insert(
+                "kind",
+                Value::str(match e.kind {
+                    Kind::Reserved => "reserved",
+                    Kind::Launched => "launched",
+                    Kind::Billed { .. } => "billed",
+                }),
+            );
+            if let Kind::Billed { estimate, billed } = e.kind {
+                item.insert("estimate", Value::Float(estimate));
+                item.insert("billed", Value::Float(billed));
+            }
             Value::Dict(item)
         })
         .collect();
@@ -153,6 +203,7 @@ pub(crate) fn reserve(ctx: &Ctx, budget: Option<Budget>) -> Result<Option<Reserv
             key: reserved.clone(),
             at: now,
             usd: estimate,
+            kind: Kind::Reserved,
         });
         Ok(dump(&entries))
     })
@@ -198,6 +249,7 @@ pub(crate) fn claim_best_effort(ctx: &Ctx, reservation: Option<Reservation>, key
             entries.retain(|e| e.key != key);
             for entry in entries.iter_mut().filter(|e| e.key == reserved) {
                 entry.key = key.to_string();
+                entry.kind = Kind::Launched;
             }
         }),
     );
@@ -214,10 +266,12 @@ pub(crate) fn release_best_effort(ctx: &Ctx, reservation: Option<Reservation>) {
     );
 }
 
-/// Replace a launch's estimate with the amount it was billed. An unknown or
-/// already pruned launch is left alone.
+/// Record what a destroyed launch was billed. It then counts the smaller of
+/// the bill and the estimate `reserve` approved, so settling never raises
+/// the total, and never above the cap. An unknown or already pruned launch,
+/// or a bill that is not a finite amount, is left alone.
 pub(crate) fn settle(ctx: &Ctx, key: &str, billed: f64) -> Result<()> {
-    if !ledger_path(&ctx.env).exists() {
+    if !ledger_path(&ctx.env).exists() || !billed.is_finite() || billed < 0.0 {
         return Ok(());
     }
     let now = ctx.clock.now().as_second();
@@ -225,7 +279,12 @@ pub(crate) fn settle(ctx: &Ctx, key: &str, billed: f64) -> Result<()> {
         let mut entries = parse(&ctx.env, original)?;
         entries.retain(|e| in_window(e, now));
         for entry in entries.iter_mut().filter(|e| e.key == key) {
-            entry.usd = billed;
+            let estimate = match entry.kind {
+                Kind::Billed { estimate, .. } => estimate,
+                Kind::Reserved | Kind::Launched => entry.usd,
+            };
+            entry.kind = Kind::Billed { estimate, billed };
+            entry.usd = billed.min(estimate);
         }
         Ok(dump(&entries))
     })
@@ -233,6 +292,12 @@ pub(crate) fn settle(ctx: &Ctx, key: &str, billed: f64) -> Result<()> {
 
 pub(crate) fn settle_best_effort(ctx: &Ctx, key: &str, billed: f64) {
     warn(ctx, settle(ctx, key, billed));
+}
+
+/// What `rate` dollars an hour comes to over `seconds`, for a destroy that
+/// has no bill from the provider.
+pub(crate) fn at_rate(rate: f64, seconds: i64) -> f64 {
+    rate * seconds.max(0) as f64 / 3600.0
 }
 
 #[cfg(test)]

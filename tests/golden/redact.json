@@ -74,7 +74,7 @@
   },
   {
    "text": "TOKEN = 'x y'",
-   "redacted": "TOKEN = 'REDACTED y'"
+   "redacted": "TOKEN = 'REDACTED'"
   },
   {
    "text": "authorization=Bearer   spaced",

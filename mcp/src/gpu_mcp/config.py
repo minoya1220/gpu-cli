@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -121,6 +122,9 @@ def _number(table: dict, key: str, default=None, kind=float):
         raise ConfigError(f"Missing config key {key}.")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f"Config key {key} must be a number.")
+    if isinstance(value, float) and not math.isfinite(value):
+        # TOML reads `nan` and `inf` as floats; either would disable a cap.
+        raise ConfigError(f"Config key {key} must be a finite number.")
     value = kind(value)
     if value <= 0:
         raise ConfigError(f"Config key {key} must be positive.")

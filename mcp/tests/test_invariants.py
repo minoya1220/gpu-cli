@@ -1,7 +1,7 @@
 """Invariants of the MCP server. See docs/invariants-and-state-machines.md.
 
-Tests marked xfail(strict=True) show a broken invariant: they fail today, and
-strict makes CI fail once a fix makes them pass, so the mark gets removed.
+Each test shows an invariant holding. The ones that were xfail(strict=True)
+before the fixes for INV-M2 to INV-M5 now pass as normal tests.
 """
 
 import math
@@ -56,24 +56,24 @@ def test_ledger_never_passes_the_cap(cap, ops):
             assert ledger.spent("owner") <= cap + 1e-9
 
 
-@pytest.mark.xfail(strict=True, reason="INV-M2: a nan daily cap is accepted and disables the cap")
-def test_a_daily_cap_that_is_not_a_number_is_refused(tmp_path, fake_gpu):
-    # TOML spells it `daily_spend_per_caller = nan`; tomllib reads float("nan").
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf, -1.0])
+def test_a_daily_cap_that_is_not_a_positive_number_is_refused(tmp_path, fake_gpu, value):
+    # TOML spells them `nan` and `inf`; tomllib reads float("nan") and float("inf").
     with pytest.raises(ConfigError):
-        make_config(tmp_path, fake_gpu, caps={"daily_spend_per_caller": math.nan})
+        make_config(tmp_path, fake_gpu, caps={"daily_spend_per_caller": value})
 
 
-def test_a_nan_cap_lets_any_reservation_through(tmp_path):
-    """The consequence of INV-M2, shown directly: nothing is ever refused."""
+@pytest.mark.parametrize("cap, usd", [(math.nan, 1.0), (math.inf, 1.0), (10.0, math.nan)])
+def test_a_cap_or_estimate_that_is_not_a_number_refuses_the_reservation(tmp_path, cap, usd):
+    """INV-M2 in depth: the ledger never takes nan as a pass."""
     ledger = Ledger(tmp_path / "ledger.json")
-    for _ in range(3):
-        ledger.reserve("owner", 1e6, math.nan)
-    assert ledger.spent("owner") == 3e6
+    with pytest.raises(LedgerError):
+        ledger.reserve("owner", usd, cap)
+    assert ledger.spent("owner") == 0
 
 
 # --- INV-M3: a launch that ended holds no more than it could have cost -------
 
-@pytest.mark.xfail(strict=True, reason="INV-M3: a created-then-failed launch keeps its worst-case reservation")
 def test_a_failed_launch_that_created_an_instance_holds_its_rented_price(tools, fake_gpu):
     # gpu rented at $0.50/hr, then failed (setup error) and destroyed the
     # instance. The reservation was the cap, $1.00/hr for 2 hours.
@@ -85,16 +85,27 @@ def test_a_failed_launch_that_created_an_instance_holds_its_rented_price(tools, 
 
 # --- INV-M4: a GPU RAM minimum can be asked for ------------------------------
 
-@pytest.mark.xfail(strict=True, reason="INV-M4: run_job has no way to pass --min-gpu-ram")
 def test_run_job_passes_a_gpu_ram_minimum(tools, fake_gpu):
     fake_gpu.reply("job start", {"created": True, "price_per_hour": 0.5, "job_id": "job-1"})
     call(tools, "run_job", **RUN, min_gpu_ram=16)
     assert "--min-gpu-ram=16" in fake_gpu.calls()[0]["argv"]
 
 
+def test_search_offers_passes_a_gpu_ram_minimum(tools, fake_gpu):
+    fake_gpu.reply("job start", {"request": ["vastai", "create", "instance", "7"]})
+    call(tools, "search_offers", gpu_name="RTX 5060 Ti", min_gpu_ram=15.5)
+    assert "--min-gpu-ram=15.5" in fake_gpu.calls()[0]["argv"]
+
+
+@pytest.mark.parametrize("value", [0, -4, math.nan, math.inf, True, "16"])
+def test_a_gpu_ram_minimum_that_is_not_a_positive_number_is_refused(tools, fake_gpu, value):
+    with pytest.raises(ToolError, match="min_gpu_ram"):
+        call(tools, "run_job", **RUN, min_gpu_ram=value)
+    assert fake_gpu.calls() == []
+
+
 # --- INV-M5: a client in the middle of a login is never pruned ---------------
 
-@pytest.mark.xfail(strict=True, reason="INV-M5: a full client store evicts a client mid-login")
 def test_a_client_mid_login_survives_other_registrations(client, github):  # noqa: F811
     back, client_id, verifier = login(client, github)
     code = back.headers["location"].split("code=")[1].split("&")[0]

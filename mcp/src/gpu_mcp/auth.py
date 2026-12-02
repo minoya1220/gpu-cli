@@ -119,16 +119,21 @@ class GitHubOAuthProvider:
     def _prune_clients(self) -> None:
         """Forget clients that never got tokens, so open registration cannot fill the store.
 
-        A client with a live token is kept. One without is dropped after
-        CLIENT_GRACE_SECONDS, or oldest first when the store is full.
+        A client with a live token, or in the middle of a login (sent to
+        GitHub, or holding a code not yet exchanged), is kept. One without is
+        dropped after CLIENT_GRACE_SECONDS, or oldest first when the store is
+        full.
         """
         now = time.time()
+        self._expire()
         live = {
             v.get("client_id")
             for kind in ("access", "refresh")
             for v in self.store.data[kind].values()
             if v.get("expires_at", 0) > now
         }
+        live |= {client_id for _, client_id, _ in self.pending.values()}
+        live |= {code.client_id for code in self.codes.values()}
         clients = self.store.data["clients"]
         idle = sorted((c.get("registered_at", 0), cid) for cid, c in clients.items() if cid not in live)
         for registered_at, cid in idle:

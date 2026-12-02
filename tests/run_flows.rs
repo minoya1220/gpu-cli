@@ -191,6 +191,46 @@ fn first_interrupt_downloads_and_destroys_before_returning_one_json_object() {
     }
 }
 
+/// INV-L1: a run that destroys its instance settles its launch in the spend
+/// ledger at the rented rate times the time it ran, not its whole estimate.
+#[test]
+fn a_destroyed_run_settles_its_spend_below_the_estimate() {
+    let s = sandbox();
+    let config = s.root.join("config/gpu");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("config.json"), r#"{"max_daily_spend":50}"#).unwrap();
+    let mut child = s
+        .command(&[
+            "run", "--gpu", "RTX 4090", "--expire", "30m", "--yes", "--json", "--", "python",
+            "train.py",
+        ])
+        .current_dir(s.root.join("project"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_file(&s, "following", &mut child);
+    signal(&child, rustix::process::Signal::INT);
+    let output = child.wait_with_output().unwrap();
+    assert!(s.home.join("destroyed").exists());
+    let ledger = std::fs::read_to_string(s.root.join("state/gpu/spend.json")).unwrap();
+    let launch = pyjson::loads(&ledger).unwrap();
+    let entry = &launch.get("launches").unwrap().as_list().unwrap()[0];
+    assert_eq!(entry.get("key"), Some(&Value::str("vast:123")), "{ledger}");
+    assert_eq!(entry.get("kind"), Some(&Value::str("billed")), "{ledger}");
+    let usd = |name: &str| match entry.get(name) {
+        Some(Value::Float(v)) => *v,
+        other => panic!("{name}: {other:?} in {ledger}"),
+    };
+    // Seconds at $0.30 an hour, far below the 30-minute estimate of $0.15.
+    assert!(
+        usd("usd") < 0.01,
+        "{ledger}; {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(usd("estimate") > 0.1, "{ledger}");
+}
+
 #[test]
 fn second_interrupt_aborts_download_but_still_verifies_destroy() {
     let s = sandbox();

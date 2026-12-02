@@ -1,5 +1,6 @@
 //! Kani harnesses for the job record. Run with `cargo kani --harness NAME`;
 //! normal builds and CI never compile this module.
+use super::record::{BOOTING, RUNNING};
 use super::*;
 
 /// A job ID that passes `valid_id` is one plain file name: it cannot add a
@@ -19,17 +20,33 @@ fn valid_ids_stay_one_file_name() {
     }
 }
 
-const STATES: [&str; 7] = [
-    BOOTING, RUNNING, SUCCEEDED, FAILED, CANCELLED, EXPIRED, LOST,
-];
-
-fn any_state() -> String {
-    let i: usize = kani::any();
-    kani::assume(i < STATES.len());
-    STATES[i].to_string()
+fn any_exit() -> Exit {
+    Exit {
+        code: kani::any(),
+        timed_out: kani::any(),
+    }
 }
 
-/// A record with symbolic times, flags and state; text fields stay empty.
+fn any_job() -> Job {
+    match kani::any::<u8>() % 5 {
+        0 => Job::Booting,
+        1 => Job::Running,
+        2 => Job::SupervisorLost,
+        3 => Job::Exited(any_exit()),
+        _ => Job::Cancelled(if kani::any() { Some(any_exit()) } else { None }),
+    }
+}
+
+fn any_instance() -> Instance {
+    match kani::any::<u8>() % 4 {
+        0 => Instance::Up,
+        1 => Instance::Stopped,
+        2 => Instance::Destroying,
+        _ => Instance::Gone { at: kani::any() },
+    }
+}
+
+/// A record with symbolic times and state; text fields stay empty.
 fn any_record() -> Record {
     Record {
         job_id: String::new(),
@@ -47,56 +64,96 @@ fn any_record() -> Record {
         local: PathBuf::new(),
         root: String::new(),
         jobdir: String::new(),
-        state: any_state(),
-        exit_code: kani::any(),
-        timed_out: kani::any(),
-        ended_at: kani::any(),
-        collected: kani::any(),
-        destroyed: kani::any(),
+        job: any_job(),
+        instance_state: any_instance(),
+        collection: if kani::any() {
+            Outputs::Collected
+        } else {
+            Outputs::Pending
+        },
     }
 }
 
-/// No instance is left behind a state that says it still runs.
+/// An instance that is gone or going is never labelled as running a job.
 fn settled(record: &Record) -> bool {
-    !record.destroyed || (record.state != BOOTING && record.state != RUNNING)
+    matches!(record.instance_state, Instance::Up | Instance::Stopped)
+        || (record.state() != BOOTING && record.state() != RUNNING)
 }
 
-/// Observing a vanished instance always marks the record destroyed and, unless
-/// the outputs were collected, moves it to a final state.
+/// Observing a vanished instance always marks the record destroyed and
+/// moves it to a state other than booting or running.
 #[kani::proof]
 #[kani::unwind(12)]
 fn a_gone_instance_always_settles_the_record() {
     let mut record = any_record();
-    kani::assume(!record.collected);
     let now: i64 = kani::any();
-    kani::assume(now > i64::MIN + 60 && record.expires_at > i64::MIN + 60);
     apply(&mut record, &Seen::Gone, now);
-    assert!(record.destroyed);
+    assert!(record.done());
     assert!(settled(&record));
 }
 
-/// Finding INV-1 (docs/invariants-and-state-machines.md): `merge` keeps the
-/// stored `destroyed` flag but not the stored state, so a save from a stale
-/// copy that last saw the job running leaves `destroyed` with `running`.
-/// `should_panic`: the harness passes because Kani reaches the failed assert.
+/// INV-1 for every record, whatever its history: the label is computed
+/// from the instance, so a gone or going instance never reads running.
+/// This held only as an assumption before the record was typed.
 #[kani::proof]
-#[kani::should_panic]
 #[kani::unwind(12)]
-fn merging_a_stale_copy_keeps_destroyed_records_settled() {
+fn every_record_is_settled() {
+    assert!(settled(&any_record()));
+}
+
+/// INV-1 and INV-J2: `merge` is monotonic. Each field of the merged
+/// record is at or after the same field of both copies, so no save from
+/// a stale copy undoes an exit, a cancel, a destroy or a collection, and
+/// the merged record is settled.
+#[kani::proof]
+#[kani::unwind(12)]
+fn merge_is_monotonic() {
     let stored = any_record();
     let mut mine = any_record();
-    kani::assume(settled(&stored) && settled(&mine));
+    let before = mine.clone();
     mine.merge(&stored);
+    for copy in [&before, &stored] {
+        assert!(job_at_or_after(mine.job, copy.job));
+        assert!(instance_at_or_after(
+            mine.instance_state,
+            copy.instance_state
+        ));
+        assert!(mine.collection >= copy.collection);
+    }
+    // Billing stopped at the earlier of two known times.
+    if let (Some(a), Some(b)) = (before.ended_at(), stored.ended_at()) {
+        assert!(mine.ended_at() == Some(a.min(b)));
+    }
     assert!(settled(&mine));
 }
 
-/// Finding INV-9: `elapsed` subtracts two record times without a bound, so
-/// a record file with extreme times overflows (a panic in debug builds).
-/// `should_panic`: Kani reaches the overflow.
+fn job_at_or_after(merged: Job, copy: Job) -> bool {
+    let rank = |job: Job| match job {
+        Job::Booting => 0,
+        Job::Running => 1,
+        Job::SupervisorLost => 2,
+        Job::Exited(_) => 3,
+        Job::Cancelled(_) => 4,
+    };
+    rank(merged) >= rank(copy) && (copy.exit().is_none() || merged.exit().is_some())
+}
+
+fn instance_at_or_after(merged: Instance, copy: Instance) -> bool {
+    let rank = |instance: Instance| match instance {
+        Instance::Up => 0,
+        Instance::Stopped => 1,
+        Instance::Destroying => 2,
+        Instance::Gone { .. } => 3,
+    };
+    rank(merged) >= rank(copy)
+}
+
+/// INV-9: `elapsed` and the expiry test in `state` saturate, so a record
+/// file with extreme times cannot overflow.
 #[kani::proof]
-#[kani::should_panic]
 fn elapsed_never_overflows() {
     let record = any_record();
     let now: i64 = kani::any();
     let _ = record.elapsed(now);
+    let _ = record.state();
 }

@@ -874,3 +874,16 @@ def test_vm_jobs_count_against_the_daily_cap(tools, fake_gpu):
     # Only the VM pricing search ran; nothing was started.
     [priced] = fake_gpu.calls()
     assert priced["argv"][1] == "offers" and "--mode=vm" in priced["argv"]
+
+
+def test_a_vm_job_reserves_and_caps_at_exactly_the_price_gpu_offers_reports(tools, fake_gpu):
+    # gpu offers reports a VM's price at its rented 130 GB disk; gpu job start
+    # checks --max-price itself against that same price, so this exact cap is
+    # the price it rents at, and the reservation is that price over the lifetime.
+    rate = 0.1935185185185185
+    started(fake_gpu, rate=rate)
+    call(tools, "run_job", **RUN, mode="vm")
+    priced, start = fake_gpu.calls()
+    assert priced["argv"][1] == "offers" and "--mode=vm" in priced["argv"]
+    assert f"--max-price={rate!r}" in start["argv"] and "--mode=vm" in start["argv"]
+    assert tools.ledger.spent("owner") == pytest.approx(rate * 2)

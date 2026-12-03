@@ -363,6 +363,11 @@ fn choose(
         return crate::launch::select_offer(ctx, offers, args).map(Selection::Vast);
     }
     let search = OfferSearch::new(Vast::new(ctx), args, cfg)?;
+    // The Vast query, as `gpu offers` reports it for the same flags.
+    ctx.result(
+        "query",
+        Value::str(search.query(mode.as_str(), flags.gpu.as_deref())),
+    );
     let offers = skip_bad(
         ctx,
         search.offers(mode.as_str(), flags.gpu.as_deref())?,

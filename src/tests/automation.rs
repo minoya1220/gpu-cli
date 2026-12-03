@@ -380,22 +380,20 @@ fn stable_failure_codes_and_json_errors_do_not_expose_provider_secrets() {
 }
 
 #[test]
-fn empty_priced_search_distinguishes_price_from_actual_stockout() {
+fn an_on_demand_cap_is_checked_by_gpu_not_by_vasts_price_filter() {
     let t = TestEnv::new();
     let runner = FakeRunner::new(|cmd| {
         assert_eq!(cmd.argv[1..3], ["search", "offers"]);
-        if cmd.argv[3].contains("dph<=") {
-            ok("[]")
-        } else {
-            ok(OFFER)
-        }
+        assert!(!cmd.argv[3].contains("dph<="), "{:?}", cmd.argv);
+        ok(OFFER)
     });
     let ctx = t.ctx().runner(&runner).build();
     let mut flags = UP.to_vec();
     flags.extend(["--max-price", "0.01", "--json"]);
     assert_eq!(main(&ctx, &flags), 11);
     assert!(out(&ctx).contains("over_max_price"));
-    assert_eq!(runner.calls().len(), 2);
+    // One search: every listed offer is above the cap, so it is the price.
+    assert_eq!(runner.calls().len(), 1);
 }
 
 #[test]

@@ -118,9 +118,12 @@ impl OfferSearch {
         if let Some(gb) = self.min_gpu_ram {
             query.push_str(&format!(" gpu_ram>={}", float_repr(gb)));
         }
-        if let Some(max_price) = self.max_price {
-            let field = if self.bid { "min_bid" } else { "dph" };
-            query.push_str(&format!(" {field}<={}", float_repr(max_price)));
+        // An on-demand cap is gpu's own check on the price it reports and
+        // bills (`dph_total` at the rented disk). Vast's `dph<=` filter
+        // prices differently and can drop an offer gpu would show at or
+        // under the cap, so it is never sent. A bid is capped by Vast.
+        if let (Some(max_price), true) = (self.max_price, self.bid) {
+            query.push_str(&format!(" min_bid<={}", float_repr(max_price)));
         }
         query
     }
@@ -132,9 +135,12 @@ impl OfferSearch {
             return self.named_offer(mode, gpu, wanted).map(|offer| vec![offer]);
         }
         let mut items = self.search(mode, &self.query(mode, gpu))?;
-        // An empty price-filtered response does not distinguish capacity from
-        // price. One read-only unpriced query supplies that distinction.
-        if items.is_empty() && self.max_price.is_some() && !self.vast.ctx.interactive() {
+        // An empty bid-priced response does not distinguish capacity from
+        // price. One read-only unpriced query supplies that distinction. An
+        // on-demand search is never priced by Vast, so the price check below
+        // makes it.
+        if items.is_empty() && self.bid && self.max_price.is_some() && !self.vast.ctx.interactive()
+        {
             let mut unpriced = self.clone();
             unpriced.max_price = None;
             unpriced.offer = None;

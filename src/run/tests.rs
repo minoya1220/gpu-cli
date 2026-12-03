@@ -394,3 +394,64 @@ fn included_secret_looking_files_need_allow_secrets() {
     assert_eq!(error.exit_code(), 2);
     assert!(error.text().contains(".env"));
 }
+
+#[test]
+fn vm_mode_refuses_other_providers_and_container_images_before_any_search() {
+    for (extra, text) in [
+        (&["--provider", "modal"][..], "--mode vm rents a Vast VM"),
+        (
+            &["--provider", "runpod", "--gpu", "MI300X", "--dry-run"][..],
+            "--mode vm rents a Vast VM",
+        ),
+        (
+            &["--image", "nvidia/cuda:12.8.0-devel-ubuntu22.04"][..],
+            "--image sets a container image",
+        ),
+    ] {
+        let env = TestEnv::new();
+        let cwd = env.root.join("project");
+        fs::create_dir(&cwd).unwrap();
+        fs::write(cwd.join("train.py"), b"pass").unwrap();
+        let runner = FakeRunner::new(|cmd| match cmd.program() {
+            "git" => testing::status(128),
+            _ => panic!("no provider call before the mode check: {:?}", cmd.argv),
+        });
+        let ctx = env.ctx().runner(&runner).build();
+        let mut options = vec!["--gpu", "H100 SXM", "--mode", "vm"];
+        options.extend_from_slice(extra);
+        for detached in [false, true] {
+            let f = flags(&options);
+            let error = if detached {
+                start_job(&ctx, &f, &crate::config::defaults(), &cwd)
+            } else {
+                run(&ctx, &f, &crate::config::defaults(), &cwd)
+            }
+            .unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{}", error.text());
+            // gpu job start refuses every other provider before reading the mode.
+            let other = detached && options.contains(&"--provider");
+            assert!(other || error.text().contains(text), "{}", error.text());
+        }
+    }
+}
+
+#[test]
+fn a_vm_job_needs_a_vm_image_in_config() {
+    let env = TestEnv::new();
+    let cwd = env.root.join("project");
+    fs::create_dir(&cwd).unwrap();
+    fs::write(cwd.join("train.py"), b"pass").unwrap();
+    let runner = FakeRunner::new(|cmd| match cmd.program() {
+        "git" => testing::status(128),
+        _ => panic!("no provider call without an image: {:?}", cmd.argv),
+    });
+    let ctx = env.ctx().runner(&runner).build();
+    let mut cfg = crate::config::defaults();
+    cfg.insert("vm_image", Value::str(""));
+    let error = run(&ctx, &flags(&["--mode", "vm"]), &cfg, &cwd).unwrap_err();
+    assert!(
+        error.text().contains("vm_image must be a non-empty string"),
+        "{}",
+        error.text()
+    );
+}

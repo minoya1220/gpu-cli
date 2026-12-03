@@ -18,7 +18,7 @@ fn up_help() -> String {
 fn run_help() -> String {
     let codes = crate::error::help_codes(true);
     format!("Example: gpu run --gpu 'RTX 4090' --expire 2h --yes --json -- python train.py\nNon-terminal launches \
-        require --gpu, --expire and --yes (or --dry-run).\nCompare Vast offers first with gpu offers --provider vast and the same filter flags, then pass --offer ID.\nExit codes: remote job status, or 1 error; 2 usage; \
+        require --gpu, --expire and --yes (or --dry-run).\nProfile with Nsight Compute on a Vast VM: gpu run --mode vm --gpu 'RTX 4090' --expire 1h --yes -- ncu -o outputs/report python bench.py\nCompare Vast offers first with gpu offers --provider vast and the same filter flags, then pass --offer ID.\nExit codes: remote job status, or 1 error; 2 usage; \
         {codes}; 130 cancelled. IDs: numeric Vast or modal:sb-<id>.")
 }
 
@@ -601,6 +601,9 @@ pub struct RunFlags {
     /// Label the job with who launched it (default: $GPU_OWNER); shown by gpu ls
     #[arg(long)]
     pub owner: Option<String>,
+    /// Vast: rent a VM instead of a container. Slower to boot; exposes GPU performance counters (Nsight Compute ncu) [default: container]
+    #[arg(long, value_parser = crate::vast::Mode::parser())]
+    pub mode: Option<crate::vast::Mode>,
     /// Approve renting and choose the cheapest matching offer
     #[arg(long)]
     pub yes: bool,
@@ -610,10 +613,10 @@ pub struct RunFlags {
     /// Lifetime ceiling including boot, upload and download (prompted in a terminal when unset)
     #[arg(long, value_name = "DURATION")]
     pub expire: Option<String>,
-    /// Readiness timeout in seconds (SSH, or Modal image build/pull and scheduling), not job runtime [default: 600; Modal: 1200]
+    /// Readiness timeout in seconds (SSH, or Modal image build/pull and scheduling), not job runtime [default: 600; --mode vm and Modal: 1200]
     #[arg(long, value_parser = positive_seconds)]
     pub timeout: Option<f64>,
-    /// Override the container image
+    /// Override the container image (container mode only; a VM boots vm_image from config)
     #[arg(long)]
     pub image: Option<String>,
     /// Shell command to prepare dependencies before the job

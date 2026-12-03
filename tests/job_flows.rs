@@ -15,6 +15,7 @@ fn sandbox() -> Sandbox {
     s.stub(
         "vastai",
         r#"#!/bin/sh
+printf '%s\n' "$*" >>"$HOME/vast-calls"
 case "$1 $2" in
  'search offers') printf '[{"id":100,"gpu_name":"RTX 4090","dph_total":0.3,"num_gpus":1,"reliability":0.99}]\n';;
  'create instance') touch "$HOME/created"; printf '{"success":true,"new_contract":123}\n';;
@@ -760,5 +761,132 @@ esac
     let queries: Vec<&str> = queries.lines().collect();
     assert_eq!(queries.len(), 3, "{queries:?}");
     assert!(queries.iter().all(|q| *q == queries[0]), "{queries:?}");
+    assert!(!s.home.join("created").exists());
+}
+
+#[test]
+fn a_vm_job_rents_a_vm_and_keeps_the_whole_job_flow() {
+    let s = sandbox();
+    let id = start(&s, &["--mode", "vm"]);
+    let calls = std::fs::read_to_string(s.home.join("vast-calls")).unwrap();
+    let search = calls
+        .lines()
+        .find(|line| line.starts_with("search offers "))
+        .unwrap();
+    assert!(search.contains(" vms_enabled=true"), "{search}");
+    assert!(
+        calls.contains(" --image docker.io/vastai/kvm --disk 130 "),
+        "{calls}"
+    );
+    // The record keeps the mode for every later command.
+    let record = s.root.join(format!("state/gpu/jobs/{id}.json"));
+    let saved = pyjson::loads(&std::fs::read_to_string(&record).unwrap()).unwrap();
+    assert_eq!(
+        saved.as_dict().unwrap().get("mode"),
+        Some(&Value::str("vm"))
+    );
+    assert_eq!(state(&s, &id).get("mode"), Some(&Value::str("vm")));
+
+    std::fs::write(s.home.join("remote-status"), "job\t-\t0\t14\n").unwrap();
+    let logs = gpu(&s, &["job", "logs", &id]);
+    assert_eq!(String::from_utf8_lossy(&logs.stdout), "step 1\nstep 2\n");
+    finish(&s, 0);
+    let out = gpu(&s, &["job", "outputs", &id, "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r = result(&out);
+    assert_eq!(r.get("destroyed"), Some(&Value::Bool(true)));
+    let local = s.root.join("project/gpu-runs").join(&id);
+    assert_eq!(
+        std::fs::read(local.join("outputs/checkpoint")).unwrap(),
+        b"checkpoint"
+    );
+    let listed = gpu(&s, &["job", "ls", "--json"]);
+    let jobs = result(&listed);
+    let jobs = jobs.get("jobs").unwrap().as_list().unwrap();
+    assert_eq!(
+        jobs[0].as_dict().unwrap().get("mode"),
+        Some(&Value::str("vm"))
+    );
+}
+
+#[test]
+fn a_vm_job_that_never_boots_is_destroyed_and_reports_what_it_billed() {
+    let s = sandbox();
+    std::fs::write(s.home.join("loading"), "").unwrap();
+    let out = gpu(
+        &s,
+        &[
+            "job",
+            "start",
+            "--gpu",
+            "RTX 4090",
+            "--mode",
+            "vm",
+            "--expire",
+            "30m",
+            "--timeout",
+            "1",
+            "--yes",
+            "--json",
+            "--",
+            "true",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(14),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r = result(&out);
+    assert_eq!(r.get("created"), Some(&Value::Bool(true)));
+    assert_eq!(r.get("destroyed"), Some(&Value::Bool(true)));
+    assert_eq!(r.get("mode"), Some(&Value::str("vm")));
+    assert!(matches!(r.get("billed_seconds"), Some(Value::Int(_))));
+    assert!(s.home.join("destroyed").exists());
+    assert!(!s.home.join("started").exists());
+    // Nothing is left to resume: no job record was saved.
+    let jobs = s.root.join("state/gpu/jobs");
+    assert!(std::fs::read_dir(&jobs).map_or(true, |mut d| d.next().is_none()));
+}
+
+#[test]
+fn run_and_job_start_dry_runs_show_the_vm_request() {
+    let s = sandbox();
+    for command in [&["job", "start"][..], &["run"]] {
+        let mut args = command.to_vec();
+        args.extend_from_slice(&[
+            "--gpu",
+            "RTX 4090",
+            "--mode",
+            "vm",
+            "--expire",
+            "30m",
+            "--dry-run",
+            "--json",
+            "--",
+            "true",
+        ]);
+        let out = gpu(&s, &args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let r = result(&out);
+        assert_eq!(r.get("mode"), Some(&Value::str("vm")));
+        let request = r.get("request").unwrap().as_list().unwrap();
+        let after = |flag: &str| {
+            let at = request.iter().position(|w| w == &Value::str(flag)).unwrap();
+            request[at + 1].clone()
+        };
+        assert_eq!(after("--image"), Value::str("docker.io/vastai/kvm"));
+        assert_eq!(after("--disk"), Value::str("130"));
+        assert!(!request.contains(&Value::str("--env")));
+    }
     assert!(!s.home.join("created").exists());
 }

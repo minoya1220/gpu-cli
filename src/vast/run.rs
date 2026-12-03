@@ -7,9 +7,14 @@ use crate::error::{Error, ExitCode, Result};
 use crate::process::Cmd;
 use crate::provider::Provider;
 use crate::pyjson::{Dict, Value};
-use crate::run::{RunBackend, RunPlan, DOWNLOAD_RESERVE};
+use crate::run::{RunBackend, RunPlan, DOWNLOAD_RESERVE, READINESS_TIMEOUT};
 use crate::vast::offers::offer_price;
-use crate::vast::{self, Vast};
+use crate::vast::startup::VM_TOOL_PATH;
+use crate::vast::{self, Mode, Vast};
+
+/// The default `--timeout` for a VM: it boots a whole OS, so it answers SSH
+/// much later than a container does.
+pub(crate) const VM_READINESS_TIMEOUT: f64 = 1200.0;
 
 fn ssh(alias: &str, command: &str, timeout: f64) -> Cmd {
     crate::ssh::command(&["ssh", "-T"], true, alias, command)
@@ -18,36 +23,38 @@ fn ssh(alias: &str, command: &str, timeout: f64) -> Cmd {
 }
 
 /// `gpu run` on a Vast offer: create, wait for SSH, arm the instance's
-/// own expiry, then supervise over the managed SSH alias.
+/// own expiry, then supervise over the managed SSH alias. A container and
+/// a VM differ only in the create request, the boot wait and the job's PATH.
 #[derive(Clone)]
 pub(crate) struct VastBackend {
     alias: String,
     offer: Option<Dict>,
+    mode: Mode,
 }
 
 impl VastBackend {
-    pub(crate) fn new(offer: Dict) -> Self {
+    pub(crate) fn new(offer: Dict, mode: Mode) -> Self {
         Self {
             alias: String::new(),
             offer: Some(offer),
+            mode,
         }
     }
 
-    /// A backend for an instance a previous process launched, answering on `alias`.
-    pub(crate) fn resumed(alias: &str) -> Self {
+    /// A backend for an instance a previous process launched in `mode`,
+    /// answering on `alias`.
+    pub(crate) fn resumed(alias: &str, mode: Mode) -> Self {
         Self {
             alias: alias.into(),
             offer: None,
+            mode,
         }
     }
 
-    /// A backend whose instance already answers on `alias`.
+    /// A backend whose container already answers on `alias`.
     #[cfg(test)]
     pub(crate) fn connected(alias: &str) -> Self {
-        Self {
-            alias: alias.into(),
-            offer: None,
-        }
+        Self::resumed(alias, Mode::Container)
     }
 }
 
@@ -74,7 +81,7 @@ impl RunBackend for VastBackend {
                 "Offer has no finite nonnegative hourly price; no instance created.",
             ));
         }
-        let request = vast::run_request(&offer, flags.disk, cfg, deadline, label)
+        let request = vast::run_request(&offer, self.mode, flags.disk, cfg, deadline, label)
             .and_then(|request| vast::argv(&request).map(|_| Value::List(request)));
         Ok(RunPlan {
             gpu: offer.get("gpu_name").cloned().unwrap_or(Value::Null),
@@ -168,8 +175,24 @@ impl RunBackend for VastBackend {
             \"$root/runner.sh\")\nexport GPU_EXPIRE_SOURCE\nexec bash \"$root/runner.sh\" arm {id} \"$1\"\n")
     }
 
+    /// A VM job's command finds the profiler and CUDA compiler its startup
+    /// installs; the variable reaches the job through the supervisor.
+    fn start_prelude(&self, _jobdir: &str, _outputs: &str) -> String {
+        match self.mode {
+            Mode::Container => String::new(),
+            Mode::Vm => format!("export PATH=\"$PATH:{VM_TOOL_PATH}\"\n"),
+        }
+    }
+
     fn wait_for_startup(&self) -> bool {
         true
+    }
+
+    fn readiness_timeout(&self) -> f64 {
+        match self.mode {
+            Mode::Container => READINESS_TIMEOUT,
+            Mode::Vm => VM_READINESS_TIMEOUT,
+        }
     }
 
     fn destroy(&self, ctx: &Ctx, id: &str) -> Result<()> {

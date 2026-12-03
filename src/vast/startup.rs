@@ -9,6 +9,7 @@ use crate::pyfmt::{py_str, shell_quote, shell_quote_value};
 use crate::pyjson::Dict;
 use crate::repos::{resolve_repo, Repo};
 use crate::vast::expiry::GUARD_SOURCE;
+use crate::vast::Mode;
 
 /// Vast's limit on the onstart field. The API reference gives 4048
 /// characters ("Key Quirks": "`onstart` field is limited to 4048 characters
@@ -73,47 +74,69 @@ pub fn expiry_guard(deadline: Timestamp) -> Vec<String> {
     ]
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
-    Container,
-    Vm,
-}
-impl TryFrom<&str> for Mode {
-    type Error = Error;
-    fn try_from(mode: &str) -> Result<Self> {
-        match mode {
-            "container" => Ok(Self::Container),
-            "vm" => Ok(Self::Vm),
-            _ => Err(Error::msg(format!("Unsupported mode: {mode}"))),
-        }
-    }
-}
 fn preamble(deadline: Option<Timestamp>) -> Vec<String> {
     let mut lines = vec!["#!/bin/bash".into()];
     lines.extend(deadline.map(expiry_guard).unwrap_or_default());
     lines
 }
 
-/// Minimal job image startup: no GitHub auth, cloning, or apt work.
-pub fn run_script(deadline: Timestamp) -> Result<String> {
-    let mut lines = preamble(Some(deadline));
-    // Keep the image's entrypoint/SSH services available even if setup fails.
-    lines.push("(".into());
-    lines.push(SETUP_START.into());
-    lines.extend(
-        [
-            "touch /root/.no_auto_tmux",
-            "mkdir -p /workspace",
-            "export PATH=\"/root/.local/bin:$PATH\"",
-            UV_INSTALL,
-            SETUP_DONE,
-            "touch /root/.works",
-            ")",
-            "entrypoint.sh",
-        ]
-        .map(String::from),
-    );
-    bounded_script(lines)
+/// Where the VM installs Nsight Compute (`ncu`) and the CUDA 12.8 compiler;
+/// added to PATH for workspace shells and for every VM job.
+pub const VM_TOOL_PATH: &str = "/opt/nvidia/nsight-compute/2025.4.0:/usr/local/cuda-12.8/bin";
+
+/// VM tooling that `gpu up --mode vm` and VM jobs share: Nsight Compute and
+/// the CUDA compiler unless the image already has `ncu`, their PATH, and uv.
+/// Jobs run as root, so the driver's default of allowing GPU performance
+/// counters to admin users only needs no change.
+fn vm_tools() -> Vec<String> {
+    vec![
+        "if ! command -v ncu >/dev/null 2>&1; then cd /tmp; wget -q --timeout=120 \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb; \
+            echo 'd93190d50b98ad4699ff40f4f7af50f16a76dac3bb8da1eaaf366d47898ff8df  cuda-keyring_1.1-1_all.deb' | \
+            sha256sum -c -; dpkg -i cuda-keyring_1.1-1_all.deb; apt update || true; apt install -y gh git curl \
+            build-essential nsight-compute-2025.4.0 cuda-nvcc-12-8; fi".to_string(),
+        format!("grep -q nsight-compute /root/.bashrc || cat >> /root/.bashrc <<'EOF'\nexport \
+            PATH=$PATH:{VM_TOOL_PATH}\nexport \
+            LD_LIBRARY_PATH=${{LD_LIBRARY_PATH:-}}:/usr/local/cuda-12.8/lib64\nexport PATH=\"/root/.local/bin:$PATH\"\nEOF"),
+        format!("export PATH=$PATH:{VM_TOOL_PATH}"),
+        UV_INSTALL.to_string(),
+    ]
+}
+
+/// Job image startup: no GitHub auth or cloning. A container keeps its
+/// image's entrypoint (and SSH) running even if setup fails; a VM installs
+/// the same profiling tools as `gpu up --mode vm`.
+pub fn run_script(deadline: Timestamp, mode: Mode) -> Result<String> {
+    bounded_script(run_lines(Some(deadline), mode))
+}
+
+fn run_lines(deadline: Option<Timestamp>, mode: Mode) -> Vec<String> {
+    let mut lines = preamble(deadline);
+    match mode {
+        Mode::Container => {
+            lines.push("(".into());
+            lines.push(SETUP_START.into());
+            lines.extend(
+                [
+                    "touch /root/.no_auto_tmux",
+                    "mkdir -p /workspace",
+                    "export PATH=\"/root/.local/bin:$PATH\"",
+                    UV_INSTALL,
+                    SETUP_DONE,
+                    "touch /root/.works",
+                    ")",
+                    "entrypoint.sh",
+                ]
+                .map(String::from),
+            );
+        }
+        Mode::Vm => {
+            lines.push(SETUP_START.into());
+            lines.extend(vm_tools());
+            lines.extend([SETUP_DONE.into(), "touch /root/.works".into()]);
+        }
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -158,18 +181,7 @@ pub fn startup_script(
             .map(String::from),
         );
     } else {
-        lines.extend([
-            "if ! command -v ncu >/dev/null 2>&1; then cd /tmp; wget -q --timeout=120 \
-                https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb; \
-                echo 'd93190d50b98ad4699ff40f4f7af50f16a76dac3bb8da1eaaf366d47898ff8df  cuda-keyring_1.1-1_all.deb' | \
-                sha256sum -c -; dpkg -i cuda-keyring_1.1-1_all.deb; apt update || true; apt install -y gh git curl \
-                build-essential nsight-compute-2025.4.0 cuda-nvcc-12-8; fi".to_string(),
-            "grep -q nsight-compute /root/.bashrc || cat >> /root/.bashrc <<'EOF'\nexport \
-                PATH=$PATH:/opt/nvidia/nsight-compute/2025.4.0:/usr/local/cuda-12.8/bin\nexport \
-                LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}:/usr/local/cuda-12.8/lib64\nexport PATH=\"/root/.local/bin:$PATH\"\nEOF".to_string(),
-            "export PATH=$PATH:/opt/nvidia/nsight-compute/2025.4.0:/usr/local/cuda-12.8/bin".to_string(),
-            UV_INSTALL.to_string(),
-        ]);
+        lines.extend(vm_tools());
     }
     lines.push("mkdir -p /workspace".into());
     for (key, field) in [("git_name", "name"), ("git_email", "email")] {

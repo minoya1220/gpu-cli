@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use jiff::Timestamp;
 
 use crate::pyjson::{Dict, Value};
+use crate::vast::Mode;
 
 use super::valid_id;
 
@@ -27,8 +28,9 @@ pub(crate) const LOST: &str = "lost";
 pub(crate) const DESTROYING: &str = "destroying";
 
 /// The record format this version writes. Version 1 (or no version) is the
-/// earlier shape with a state string and flags; it is still read.
-const VERSION: i64 = 2;
+/// earlier shape with a state string and flags, and version 2 has no
+/// `mode`; both are still read, as container jobs. Version 3 adds `mode`.
+const VERSION: i64 = 3;
 
 /// How the job's command ended, as its supervisor reported it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +159,8 @@ pub(crate) struct Record {
     pub(crate) local: PathBuf,
     pub(crate) root: String,
     pub(crate) jobdir: String,
+    /// Whether the instance is a container or a VM.
+    pub(crate) mode: Mode,
     pub(crate) job: Job,
     pub(crate) instance_state: Instance,
     pub(crate) collection: Outputs,
@@ -260,6 +264,7 @@ impl Record {
         d.insert("local_dir", Value::str(self.local.to_string_lossy()));
         d.insert("remote_root", Value::str(&self.root));
         d.insert("remote_jobdir", Value::str(&self.jobdir));
+        d.insert("mode", Value::str(self.mode.as_str()));
         let (job, exit) = match self.job {
             Job::Booting => ("booting", None),
             Job::Running => ("running", None),
@@ -325,7 +330,15 @@ impl Record {
         };
         let linger = int("linger_seconds")?;
         let expires_at = int("expires_at")?;
-        let (job, instance_state) = match version(value)? {
+        let version = version(value)?;
+        // Before version 3 every job ran in a container; from 3 the mode is
+        // required, so a damaged one is never read as a container.
+        let mode = if version < 3 {
+            Mode::Container
+        } else {
+            Mode::try_from(text("mode")?.as_str()).ok()?
+        };
+        let (job, instance_state) = match version {
             1 => from_flags(
                 &text("state")?,
                 exit,
@@ -384,6 +397,7 @@ impl Record {
             local: PathBuf::from(text("local_dir")?),
             root: text("remote_root")?,
             jobdir: text("remote_jobdir")?,
+            mode,
             job,
             instance_state,
             collection,
@@ -405,6 +419,7 @@ impl Record {
         d.insert("cost_usd", Value::Float(self.cost(now)));
         d.insert("price_per_hour", Value::Float(self.rate));
         d.insert("provider", Value::str(&self.provider));
+        d.insert("mode", Value::str(self.mode.as_str()));
         d.insert("id", Value::str(&self.instance));
         d.insert(
             "owner",

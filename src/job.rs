@@ -65,6 +65,7 @@ pub(crate) struct Start<'a> {
     pub(crate) outputs: &'a str,
     pub(crate) local: &'a Path,
     pub(crate) paths: &'a (String, String),
+    pub(crate) mode: crate::vast::Mode,
 }
 
 pub(crate) fn jobs_dir(env: &Env) -> PathBuf {
@@ -192,6 +193,7 @@ pub(crate) fn save_started(ctx: &Ctx, start: Start) -> Result<()> {
         local: start.local.into(),
         root: start.paths.0.clone(),
         jobdir: start.paths.1.clone(),
+        mode: start.mode,
         job: Job::Booting,
         instance_state: Instance::Up,
         collection: Outputs::Pending,
@@ -250,7 +252,7 @@ enum Seen {
 
 fn connect(ctx: &Ctx, record: &Record, timeout: f64) -> Result<VastBackend> {
     let (alias, _) = crate::vast::instance::wait_for_ssh(ctx, &record.instance, timeout)?;
-    Ok(VastBackend::resumed(&alias))
+    Ok(VastBackend::resumed(&alias, record.mode))
 }
 
 /// The provider's instance list, asked once per command.
@@ -632,7 +634,7 @@ pub fn logs(ctx: &Ctx, id: &str, follow: bool, offset: u64) -> Result<()> {
 /// destroy is confirmed, a destroy still owed when it is not. The record is
 /// saved either way, so a failed destroy is never forgotten.
 fn destroy(ctx: &Ctx, record: &mut Record) -> Result<()> {
-    let destroyed = VastBackend::resumed("").destroy(ctx, &record.instance);
+    let destroyed = VastBackend::resumed("", record.mode).destroy(ctx, &record.instance);
     let now = ctx.clock.now().as_second();
     record.instance_state = record.instance_state.later(match destroyed {
         Ok(()) => Instance::Gone { at: now },

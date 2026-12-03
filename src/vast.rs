@@ -69,6 +69,52 @@ pub(crate) fn run<S: AsRef<str>>(ctx: &Ctx, argv: &[S], timeout: Option<f64>) ->
     run_output(ctx, argv, timeout).map(|output| output.stdout.trim().to_string())
 }
 
+/// What a Vast instance runs as. A VM boots slower than a container but
+/// exposes the whole GPU, including the performance counters profilers
+/// such as Nsight Compute read, which rented containers usually block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    Container,
+    Vm,
+}
+
+impl Mode {
+    /// The `--mode` word, also the prefix of its `{mode}_image` config key.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Container => "container",
+            Mode::Vm => "vm",
+        }
+    }
+
+    /// A `--mode` parser that yields the typed mode.
+    pub(crate) fn parser() -> impl clap::builder::TypedValueParser<Value = Mode> {
+        use clap::builder::TypedValueParser;
+        clap::builder::PossibleValuesParser::new(["container", "vm"])
+            .map(|word| Mode::try_from(word.as_str()).expect("clap accepted a mode"))
+    }
+
+    /// The config key naming the image this mode boots.
+    pub fn image_key(self) -> &'static str {
+        match self {
+            Mode::Container => "container_image",
+            Mode::Vm => "vm_image",
+        }
+    }
+}
+
+impl TryFrom<&str> for Mode {
+    type Error = Error;
+    fn try_from(mode: &str) -> Result<Self> {
+        match mode {
+            "container" => Ok(Self::Container),
+            "vm" => Ok(Self::Vm),
+            _ => Err(Error::msg(format!("Unsupported mode: {mode}"))),
+        }
+    }
+}
+
 /// The choices a create request depends on.
 pub struct RequestArgs<'a> {
     pub repo: &'a Repo,
@@ -159,9 +205,11 @@ pub fn request(offer: &Dict, args: &RequestArgs, cfg: &Dict) -> Result<Vec<Value
     request_script(offer, args, cfg, script, label)
 }
 
-/// Job startup shares the exact create flags, but never clones a repository.
+/// Job startup shares the exact create flags of a `gpu up` in the same
+/// mode, but never clones a repository.
 pub fn run_request(
     offer: &Dict,
+    mode: Mode,
     disk: Option<i64>,
     cfg: &Dict,
     deadline: Timestamp,
@@ -169,7 +217,7 @@ pub fn run_request(
 ) -> Result<Vec<Value>> {
     let args = RequestArgs {
         repo: &Repo::NoRepo,
-        mode: "container",
+        mode: mode.as_str(),
         interruptible: false,
         disk,
         deadline: Some(deadline),
@@ -178,7 +226,7 @@ pub fn run_request(
         offer,
         &args,
         cfg,
-        crate::vast::startup::run_script(deadline)?,
+        crate::vast::startup::run_script(deadline, mode)?,
         label,
     )
 }

@@ -165,15 +165,14 @@ fn next_launch(flags: &OffersFlags, row: &Row) -> String {
         args.push("--unverified".into());
     }
     let filters = args.join(" ");
-    if flags.interruptible || mode(flags) == "vm" {
-        let bid = if flags.interruptible {
-            " --interruptible"
-        } else {
-            ""
-        };
+    if flags.interruptible {
         format!(
-            "gpu up {filters}{bid} --mode {} --no-repo --expire 2h --yes",
+            "gpu up {filters} --interruptible --mode {} --no-repo --expire 2h --yes",
             mode(flags)
+        )
+    } else if mode(flags) == "vm" {
+        format!(
+            "gpu run {filters} --mode vm --expire 30m --yes -- COMMAND (gpu job start takes the same flags; gpu up adds --no-repo)"
         )
     } else {
         format!(

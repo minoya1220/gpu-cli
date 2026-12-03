@@ -17,7 +17,7 @@ use crate::pyfmt::{shell_join, shell_quote};
 use crate::pyjson::{self, Dict, Value};
 use crate::run_files;
 use crate::vast::offers::OfferSearch;
-use crate::vast::Vast;
+use crate::vast::{Mode, Vast};
 
 #[cfg(test)]
 mod tests;
@@ -26,7 +26,7 @@ pub const REMOTE_SOURCE: &str = include_str!("../remote/run_remote.sh");
 pub(crate) const DOWNLOAD_RESERVE: i64 = 600;
 pub(crate) const CHUNK: u64 = 131072;
 /// Default `--timeout`: how long launch waits for SSH readiness.
-const READINESS_TIMEOUT: f64 = 600.0;
+pub(crate) const READINESS_TIMEOUT: f64 = 600.0;
 /// Where results land, under the directory `gpu run` was started in.
 const RESULTS_DIR: &str = "gpu-runs";
 
@@ -169,6 +169,10 @@ pub(crate) trait RunBackend {
         None
     }
     fn wait_for_startup(&self) -> bool;
+    /// The default `--timeout`: how long a new instance may take to answer.
+    fn readiness_timeout(&self) -> f64 {
+        READINESS_TIMEOUT
+    }
     fn destroy(&self, ctx: &Ctx, id: &str) -> Result<()>;
 }
 
@@ -231,12 +235,12 @@ fn expiry_screen(now: Timestamp) -> crate::picker::Screen<String, String> {
     .back_clears_input(false)
 }
 
-/// A run is a container launch without a repository.
+/// A run is a launch without a repository, in a container unless `--mode vm`.
 impl From<&RunFlags> for UpArgs {
     fn from(flags: &RunFlags) -> UpArgs {
         UpArgs {
             repo: Some(crate::repos::Repo::NoRepo),
-            mode: Some("container".into()),
+            mode: Some(flags.mode.unwrap_or_default().as_str().into()),
             gpu: flags.gpu.clone(),
             num_gpus: flags.num_gpus,
             min_gpu_ram: flags.min_gpu_ram,
@@ -259,7 +263,7 @@ enum Selection {
     Modal(String, Option<crate::modal::Rates>),
 }
 
-fn choose(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, args: &UpArgs) -> Result<Selection> {
+fn choose(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, args: &UpArgs, mode: Mode) -> Result<Selection> {
     if ctx.interactive() {
         let modal_only = flags.provider == Some(Provider::Modal);
         let search = if modal_only {
@@ -267,7 +271,8 @@ fn choose(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, args: &UpArgs) -> Result<Sele
         } else {
             Some(OfferSearch::new(Vast::new(ctx), args, cfg)?)
         };
-        let modal = if flags.provider != Some(Provider::Vast) {
+        // Only Vast rents VMs, so a VM run offers no Modal GPUs.
+        let modal = if flags.provider != Some(Provider::Vast) && mode == Mode::Container {
             let worker = ctx.clone();
             let (cpu, memory) = crate::modal::resources(flags)?;
             let rates =
@@ -301,7 +306,7 @@ fn choose(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, args: &UpArgs) -> Result<Sele
             ctx,
             crate::wizard::Picks::new(
                 Some(crate::repos::Repo::NoRepo),
-                Some("container"),
+                Some(mode.as_str()),
                 flags.gpu.as_deref(),
             ),
         )?;
@@ -320,14 +325,18 @@ fn choose(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, args: &UpArgs) -> Result<Sele
         let search = search.ok_or_else(|| Error::usage("Modal requires --gpu MODEL."))?;
         return crate::launch::select_offer(
             ctx,
-            search.offers("container", picks.gpu.as_deref())?,
+            search.offers(mode.as_str(), picks.gpu.as_deref())?,
             args,
         )
         .map(Selection::Vast);
     }
     let search = OfferSearch::new(Vast::new(ctx), args, cfg)?;
-    crate::launch::select_offer(ctx, search.offers("container", flags.gpu.as_deref())?, args)
-        .map(Selection::Vast)
+    crate::launch::select_offer(
+        ctx,
+        search.offers(mode.as_str(), flags.gpu.as_deref())?,
+        args,
+    )
+    .map(Selection::Vast)
 }
 
 /// `cwd` is explicit so all file tests are isolated without process-wide chdir.
@@ -411,6 +420,7 @@ fn run_inner(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, cwd: &Path, detached: bool
                     outputs: &flags.outputs,
                     local: &session.local,
                     paths,
+                    mode: job.mode,
                 },
             ),
             None => Err(Error::msg("Job start left no remote paths.")),
@@ -447,6 +457,8 @@ struct Prepared {
     source: Option<crate::source::SourceInfo>,
     setup: String,
     cfg: Dict,
+    /// What a Vast instance runs as; always `Container` for other providers.
+    mode: Mode,
     /// `gpu job start`: leave the job running for a later `gpu job` command.
     detached: bool,
 }
@@ -488,6 +500,7 @@ fn prepare(
     detached: bool,
 ) -> Result<Prepared> {
     let gpu = if detached { "gpu job start" } else { "gpu run" };
+    let mode = vm_checked(flags)?;
     let now = ctx.clock.now();
     let expire = flags
         .expire
@@ -592,10 +605,11 @@ fn prepare(
     // Vast startup/config do not apply to Modal's default Debian image.
     let vast = flags.provider.is_none_or(|p| p == Provider::Vast);
     if vast {
-        crate::vast::startup::run_script(deadline)?;
+        crate::vast::startup::run_script(deadline, mode)?;
     }
-    if vast && !matches!(cfg.get("container_image"), Some(Value::Str(image)) if !image.is_empty()) {
-        return Err(Error::usage("container_image must be a non-empty string."));
+    let image = mode.image_key();
+    if vast && !matches!(cfg.get(image), Some(Value::Str(name)) if !name.is_empty()) {
+        return Err(Error::usage(format!("{image} must be a non-empty string.")));
     }
     Ok(Prepared {
         now,
@@ -609,8 +623,29 @@ fn prepare(
         source,
         setup,
         cfg,
+        mode,
         detached,
     })
+}
+
+/// The `--mode` a run asked for, refused where it cannot apply: only Vast
+/// rents VMs, and a VM boots `vm_image`, never a container image.
+fn vm_checked(flags: &RunFlags) -> Result<Mode> {
+    let mode = flags.mode.unwrap_or_default();
+    if mode == Mode::Vm {
+        if let Some(provider) = flags.provider.filter(|p| *p != Provider::Vast) {
+            return Err(Error::usage(format!(
+                "--mode vm rents a Vast VM; --provider {} has no VM jobs.",
+                provider.key()
+            )));
+        }
+        if flags.image.is_some() {
+            return Err(Error::usage(
+                "--image sets a container image; a VM boots vm_image from config.json.",
+            ));
+        }
+    }
+    Ok(mode)
 }
 
 /// `export` lines for each `--env NAME`, read from the local environment and
@@ -714,10 +749,11 @@ fn select_backend(
     {
         Box::new(crate::modal::ModalBackend::new(None))
     } else {
-        match choose(ctx, flags, &job.cfg, &job.args)? {
+        match choose(ctx, flags, &job.cfg, &job.args, job.mode)? {
             Selection::Vast(offer) => {
                 ctx.result("gpu_ram_gb", crate::vast::offers::gpu_ram_value(&offer));
-                Box::new(crate::vast::run::VastBackend::new(offer))
+                ctx.result("mode", Value::str(job.mode.as_str()));
+                Box::new(crate::vast::run::VastBackend::new(offer, job.mode))
             }
             Selection::Modal(name, rates) => {
                 selected.provider = Some(Provider::Modal);
@@ -828,13 +864,7 @@ fn execute(
     session: &mut Session,
 ) -> Result<()> {
     let ctx = phase.ctx;
-    let timeout = flags
-        .timeout
-        .unwrap_or(if backend.provider() == Provider::Modal {
-            crate::modal::READINESS_TIMEOUT
-        } else {
-            READINESS_TIMEOUT
-        });
+    let timeout = flags.timeout.unwrap_or(backend.readiness_timeout());
     let backend_key = backend.provider().key();
     let mut reservation = crate::spend::reserve(ctx, session.ledger)?;
     let launched = backend.launch(ctx, request, job.deadline, timeout, &mut |id, named| {

@@ -163,3 +163,84 @@ fn packed_script_body_is_not_readable_from_stdin() {
     assert!(output.status.success());
     assert!(marker.exists(), "lines after a stdin reader must still run");
 }
+
+/// `gpu job start --mode vm` startup without its expiry guard, run with stubs.
+fn vm_job_startup(env: &TestEnv) -> String {
+    run_lines(None, Mode::Vm)
+        .join("\n")
+        .replace("/workspace", &env.root.join("workspace").to_string_lossy())
+        .replace("/root", &env.home.to_string_lossy())
+        .replace("cd /tmp", &format!("cd {}", env.root.display()))
+}
+
+#[test]
+fn vm_job_startup_reuses_the_vm_tooling_and_never_starts_a_container_entrypoint() {
+    let vm = run_lines(None, Mode::Vm).join("\n");
+    let workspace = startup_script(&Repo::NoRepo, "vm", &config::defaults(), None).unwrap();
+    // The profiler install and its PATH are the lines gpu up --mode vm runs.
+    for line in vm_tools() {
+        assert!(vm.contains(&line), "{line}");
+        assert!(workspace.contains(&line), "{line}");
+    }
+    assert!(vm.contains("nsight-compute-2025.4.0"));
+    assert!(!vm.contains("entrypoint.sh"), "{vm}");
+    assert!(
+        !vm.lines().any(|line| line == "("),
+        "a VM has no container entrypoint to keep alive: {vm}"
+    );
+    // The container job startup is unchanged.
+    let container = run_lines(None, Mode::Container).join("\n");
+    assert!(container.ends_with(")\nentrypoint.sh"), "{container}");
+    assert!(!container.contains("nsight"));
+}
+
+#[test]
+fn vm_job_startup_fits_the_onstart_limit_with_its_guard() {
+    let deadline = Timestamp::from_second(4_102_444_800).unwrap();
+    for mode in [Mode::Container, Mode::Vm] {
+        let script = run_script(deadline, mode).unwrap();
+        assert!(script.len() <= ONSTART_LIMIT, "{}", script.len());
+    }
+}
+
+#[test]
+fn vm_job_startup_publishes_done_when_the_profiler_is_already_installed() {
+    let env = TestEnv::new();
+    for tool in ["ncu", "uv"] {
+        env.executable(tool, "#!/bin/sh\nexit 0\n");
+    }
+    for tool in ["wget", "dpkg", "apt", "entrypoint.sh"] {
+        env.executable(tool, "#!/bin/sh\ntouch \"$MARKER\"\nexit 0\n");
+    }
+    let output = execute(&env, &vm_job_startup(&env));
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        !env.root.join("installed").exists(),
+        "nothing installed or started"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.root.join("workspace/.gpu-setup")).unwrap(),
+        "done\n"
+    );
+    assert!(env.home.join(".works").exists());
+}
+
+#[test]
+fn vm_job_startup_records_a_failed_profiler_install_and_never_claims_ready() {
+    let env = TestEnv::new();
+    checksum_tool(&env);
+    env.executable("uv", "#!/bin/sh\nexit 0\n");
+    env.executable(
+        "wget",
+        "#!/bin/sh\nprintf corrupt >cuda-keyring_1.1-1_all.deb\n",
+    );
+    env.executable("dpkg", "#!/bin/sh\ntouch \"$MARKER\"\nexit 0\n");
+    let output = execute(&env, &vm_job_startup(&env));
+    assert!(!output.status.success());
+    assert!(!env.root.join("installed").exists());
+    assert_eq!(
+        std::fs::read_to_string(env.root.join("workspace/.gpu-setup")).unwrap(),
+        "failed\n"
+    );
+    assert!(!env.home.join(".works").exists());
+}

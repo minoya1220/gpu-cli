@@ -119,7 +119,8 @@ fn flow_with_statuses(
                         testing::ok("")
                     };
                 }
-                if matches!(&cmd.stdin, Input::Text(t) if t.starts_with("GPU_RUN_SOURCE=")) {
+                if matches!(&cmd.stdin, Input::Text(t) if t.contains("\nGPU_RUN_SOURCE=") || t.starts_with("GPU_RUN_SOURCE="))
+                {
                     let Input::Text(payload) = &cmd.stdin else {
                         unreachable!()
                     };
@@ -465,4 +466,122 @@ fn pre_start_failures_do_not_wait_for_a_supervisor() {
             _ => assert_eq!((status, stops), (3, 1)),
         }
     }
+}
+
+/// The word after `flag` in the create request.
+fn create_arg<'a>(calls: &'a [Cmd], flag: &str) -> &'a str {
+    let create = calls
+        .iter()
+        .find(|c| c.argv.starts_with(&["vastai".into(), "create".into()]))
+        .expect("a create request");
+    let at = create.argv.iter().position(|w| w == flag).expect(flag);
+    &create.argv[at + 1]
+}
+
+fn vm_flags(extra: &[&str]) -> RunFlags {
+    let mut options = vec!["--env", "TOKEN", "--mode", "vm", "--expire", "2h"];
+    options.extend_from_slice(extra);
+    flags(&options)
+}
+
+#[test]
+fn a_vm_run_rents_a_vm_offer_with_the_vm_image_and_disk_and_runs_the_same_job() {
+    let (code, result, _, calls) = flow_with_flags(End::Success, vm_flags(&[]));
+    assert_eq!(code, 0);
+    let search = calls
+        .iter()
+        .find(|c| c.argv.starts_with(&["vastai".into(), "search".into()]))
+        .unwrap();
+    assert!(search.argv[3].contains(" vms_enabled=true"), "{search:?}");
+    assert!(search.argv[3].contains(" disk_space>=130 "), "{search:?}");
+    assert_eq!(create_arg(&calls, "--image"), "docker.io/vastai/kvm");
+    assert_eq!(create_arg(&calls, "--disk"), "130");
+    let deadline: jiff::Timestamp = "2026-11-07T14:00:00Z".parse().unwrap();
+    assert_eq!(
+        create_arg(&calls, "--onstart-cmd"),
+        crate::vast::startup::run_script(deadline, crate::vast::Mode::Vm).unwrap()
+    );
+    let create = calls.iter().find(|c| c.argv[1] == "create").unwrap();
+    assert!(!create.argv.iter().any(|w| w == "--env"), "{create:?}");
+    // The job's command finds the VM's profiler and CUDA compiler.
+    let payload = calls
+        .iter()
+        .find_map(|c| match &c.stdin {
+            Input::Text(t) if t.contains("GPU_RUN_SOURCE=") => Some(t.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        payload.starts_with(&format!(
+            "export PATH=\"$PATH:{}\"\n",
+            crate::vast::startup::VM_TOOL_PATH
+        )),
+        "{payload}"
+    );
+    let r = result.get("result").unwrap();
+    assert_eq!(r.get("mode"), Some(&Value::str("vm")));
+    assert_eq!(r.get("destroyed"), Some(&Value::Bool(true)));
+}
+
+#[test]
+fn a_container_run_reports_its_mode_and_keeps_its_request() {
+    let (code, result, _, calls) = flow_with_flags(End::Success, flags(&["--env", "TOKEN"]));
+    assert_eq!(code, 0);
+    assert_eq!(
+        result.get("result").unwrap().get("mode"),
+        Some(&Value::str("container"))
+    );
+    assert_eq!(
+        create_arg(&calls, "--image"),
+        "vastai/base-image:@vastai-automatic-tag"
+    );
+    assert_eq!(create_arg(&calls, "--disk"), "20");
+    assert_eq!(create_arg(&calls, "--env"), crate::config::CONTAINER_ENV);
+    let payload = calls
+        .iter()
+        .find_map(|c| match &c.stdin {
+            Input::Text(t) if t.contains("GPU_RUN_SOURCE=") => Some(t.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(payload.starts_with("GPU_RUN_SOURCE="), "{payload}");
+}
+
+#[test]
+fn a_vm_that_never_answers_gets_the_vm_boot_wait_then_is_destroyed() {
+    for (flags, waited) in [
+        (vm_flags(&[]), "1200s"),
+        (flags(&["--env", "TOKEN", "--expire", "2h"]), "600s"),
+    ] {
+        let (code, result, _, calls) = flow_with_flags(End::WaitTimeout, flags);
+        assert_eq!(code, 14);
+        let message = result
+            .get("error")
+            .unwrap()
+            .get("message")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(message.contains(&format!("after {waited}")), "{message}");
+        assert!(message.contains("Instance 123 was destroyed."), "{message}");
+        let r = result.get("result").unwrap();
+        assert_eq!(r.get("destroyed"), Some(&Value::Bool(true)));
+        assert!(matches!(r.get("billed_seconds"), Some(Value::Int(_))));
+        assert!(calls.iter().any(|c| c.argv.starts_with(&[
+            "vastai".into(),
+            "destroy".into(),
+            "instance".into()
+        ])));
+    }
+}
+
+#[test]
+fn an_explicit_timeout_overrides_the_vm_boot_wait() {
+    let (code, result, _, _) = flow_with_flags(End::WaitTimeout, vm_flags(&["--timeout", "2"]));
+    assert_eq!(code, 14);
+    let message = result.get("error").unwrap().get("message").unwrap();
+    assert!(
+        message.as_str().unwrap().contains("after 2s"),
+        "{message:?}"
+    );
 }

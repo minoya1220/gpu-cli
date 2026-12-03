@@ -270,6 +270,35 @@ fn the_table_fits_a_terminal_and_names_the_launch() {
 }
 
 #[test]
+fn a_vm_offer_names_the_vm_job_launch() {
+    let t = TestEnv::new();
+    let runner = fake_vast();
+    let ctx = t.ctx().runner(&runner).build();
+    assert_eq!(
+        search(
+            &ctx,
+            &[
+                "--gpu",
+                "RTX 5060 Ti",
+                "--min-gpu-ram",
+                "15",
+                "--mode",
+                "vm"
+            ]
+        ),
+        0,
+        "{}",
+        err(&ctx)
+    );
+    let output = out(&ctx);
+    let next = output.lines().find(|l| l.starts_with("Next:")).unwrap();
+    assert_eq!(
+        next,
+        "Next: gpu run --gpu 'RTX 5060 Ti' --offer 16 --min-gpu-ram 15.0 --mode vm --expire 30m --yes -- COMMAND (gpu job start takes the same flags; gpu up adds --no-repo)"
+    );
+}
+
+#[test]
 fn a_listed_offer_passes_the_launch_offer_check_with_the_same_flags() {
     let t = TestEnv::new();
     let runner = fake_vast();

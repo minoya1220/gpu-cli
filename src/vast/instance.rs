@@ -77,6 +77,19 @@ const LAUNCH_ERRORS: [&str; 8] = [
     "creation failed",
 ];
 
+/// How long a VM may stay created or loading after Vast reported its image
+/// loaded. A live VM started 4 minutes after its image loaded; one host loaded
+/// the image and never started the VM, which only the boot timeout ended.
+const VM_START_LIMIT: f64 = 480.0;
+
+/// Fragments of Vast's `status_msg` saying the image is on the host.
+const IMAGE_LOADED: [&str; 4] = [
+    "successfully loaded",
+    "success, running",
+    "image is up to date",
+    "downloaded newer image",
+];
+
 /// Vast's message for a definite launch error, redacted and bounded, or
 /// `None` while the instance may still start.
 pub(crate) fn launch_error(instance: &Dict) -> Option<String> {
@@ -133,6 +146,13 @@ pub(crate) fn wait_for_ssh_with_hint(
         }
         let live = match poll_instances(ctx, remaining) {
             Ok(live) => live,
+            Err(err) if err.is_throttled() => {
+                // Slow down instead of adding to the load: 5s doubling to 40s.
+                seen.rate_limited += 1;
+                let backoff = (5.0 * 2f64.powi(seen.rate_limited.min(4) as i32 - 1)).min(60.0);
+                poll.pause_for(backoff);
+                continue;
+            }
             Err(err) if err.retryable() => {
                 seen.read_failures += 1;
                 seen.read_error = Some(err.text().into());
@@ -150,6 +170,19 @@ pub(crate) fn wait_for_ssh_with_hint(
             ));
         }
         seen.status(ctx, instance_id, instance)?;
+        if let Some(since) = seen.loaded_vm(ctx, instance) {
+            if ctx.clock.monotonic() - since >= VM_START_LIMIT {
+                return Err(Error::status(
+                    ExitCode::LaunchFailed,
+                    format!(
+                        "Vast loaded the image but did not start instance {instance_id} within {}s \
+                         (last provider status: {}); its host is treated as failed.",
+                        general(VM_START_LIMIT),
+                        seen.provider()
+                    ),
+                ));
+            }
+        }
         if let Some(Value::Str(state)) = instance.get("actual_status") {
             let stopping = matches!(
                 instance.get("intended_status"),
@@ -232,6 +265,10 @@ struct Seen {
     ssh_attempts: i64,
     read_failures: i64,
     read_error: Option<String>,
+    /// Provider reads refused with HTTP 429, retried after a back-off.
+    rate_limited: i64,
+    /// When a VM was first seen created or loading with its image loaded.
+    loaded_since: Option<f64>,
 }
 
 impl Seen {
@@ -250,6 +287,28 @@ impl Seen {
             ctx.progress(&format!("Instance {instance_id}: {}", self.provider()))?;
         }
         Ok(())
+    }
+
+    /// For a VM still created or loading after Vast reported its image
+    /// loaded, when that was first seen; `None` otherwise.
+    fn loaded_vm(&mut self, ctx: &Ctx, instance: &Dict) -> Option<f64> {
+        let waiting = matches!(
+            instance.get("actual_status").and_then(Value::as_str),
+            Some("created" | "loading")
+        );
+        if !waiting || !crate::vast::ssh_config::is_vm(instance) {
+            self.loaded_since = None;
+            return None;
+        }
+        let message = instance
+            .get("status_msg")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if self.loaded_since.is_none() && IMAGE_LOADED.iter().any(|m| message.contains(m)) {
+            self.loaded_since = Some(ctx.clock.monotonic());
+        }
+        self.loaded_since
     }
 
     fn provider(&self) -> String {
@@ -277,6 +336,12 @@ impl Seen {
             (None, Some(error)) => parts.push(error.clone()),
             _ => {}
         }
+        if self.rate_limited > 0 {
+            parts.push(format!(
+                "{} provider reads were rate-limited (HTTP 429) and retried more slowly",
+                self.rate_limited
+            ));
+        }
         if self.read_failures > 0 {
             parts.push(format!(
                 "{} provider reads failed, last: {}",
@@ -302,6 +367,7 @@ impl Seen {
         d.insert("ssh_attempts", Value::Int(self.ssh_attempts));
         d.insert("provider_read_failures", Value::Int(self.read_failures));
         d.insert("provider_read_error", text(&self.read_error));
+        d.insert("provider_rate_limited", Value::Int(self.rate_limited));
         Value::Dict(d)
     }
 }

@@ -197,3 +197,132 @@ fn a_wait_that_never_reads_the_provider_says_so() {
     assert!(text.contains("no provider status seen"), "{text}");
     assert!(text.contains("provider reads failed"), "{text}");
 }
+
+fn listed_vm(status: &str, message: &str, image: &str) -> String {
+    format!(
+        r#"[{{"id":123,"actual_status":"{status}","status_msg":"{message}","image_uuid":"{image}",
+        "ssh_host":"ssh2.vast.ai","ssh_port":18736}}]"#
+    )
+}
+
+#[test]
+fn a_vm_host_that_loaded_the_image_but_never_starts_it_fails_after_eight_minutes() {
+    let env = TestEnv::new();
+    let clock = crate::testing::FakeClock::now_real();
+    let runner = FakeRunner::new(|cmd| match cmd.program() {
+        "vastai" => testing::ok(&listed_vm(
+            "created",
+            "Successfully loaded docker.io/vastai/kvm:cuda-12.8.1-auto",
+            "docker.io/vastai/kvm:cuda-12.8.1-auto",
+        )),
+        _ => panic!("{:?}", cmd.argv),
+    });
+    let ctx = env.ctx().runner(&runner).clock(&clock).build();
+    let error = instance::wait_for_ssh(&ctx, "123", 1800.0).unwrap_err();
+    assert_eq!(error.exit_code(), 21, "{}", error.text());
+    let text = error.text();
+    assert!(
+        text.contains("Vast loaded the image but did not start instance 123"),
+        "{text}"
+    );
+    assert!(text.contains("created (Successfully loaded"), "{text}");
+    let elapsed = clock.elapsed();
+    assert!(
+        (480.0..500.0).contains(&elapsed),
+        "gave up after {elapsed}s"
+    );
+}
+
+#[test]
+fn a_vm_still_pulling_or_a_container_after_load_keeps_waiting() {
+    for (status, message, image) in [
+        // Still pulling: not loaded yet.
+        (
+            "loading",
+            "491bb8f50d39: Downloading 2.1GB/9.8GB",
+            "docker.io/vastai/kvm:cuda-12.8.1-auto",
+        ),
+        // A container keeps its whole boot wait.
+        (
+            "created",
+            "Successfully loaded vastai/base-image:tag",
+            "vastai/base-image:@vastai-automatic-tag",
+        ),
+    ] {
+        let env = TestEnv::new();
+        let clock = crate::testing::FakeClock::now_real();
+        let reply = listed_vm(status, message, image);
+        let runner = FakeRunner::new(move |cmd| match cmd.program() {
+            "vastai" => testing::ok(&reply),
+            _ => panic!("{:?}", cmd.argv),
+        });
+        let ctx = env.ctx().runner(&runner).clock(&clock).build();
+        let error = instance::wait_for_ssh(&ctx, "123", 900.0).unwrap_err();
+        assert_eq!(error.exit_code(), 14, "{status}: {}", error.text());
+        assert!(clock.elapsed() >= 900.0);
+    }
+}
+
+#[test]
+fn rate_limited_provider_reads_back_off_and_are_not_counted_as_failures() {
+    let env = TestEnv::new();
+    let clock = crate::testing::FakeClock::now_real();
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = reads.clone();
+    let runner = FakeRunner::new(move |cmd| match cmd.program() {
+        "vastai" => match counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) % 2 {
+            // vastai prints Vast's refusal as JSON, or fails with the HTTP error.
+            0 => testing::ok(
+                r#"{"success": false, "error": "rate_limited", "msg": "API requests too frequent endpoint threshold=4.0"}"#,
+            ),
+            _ => Ok(crate::process::Output {
+                code: 1,
+                stdout: String::new(),
+                stderr:
+                    "requests.exceptions.HTTPError: 429 Client Error: Too Many Requests for url\n"
+                        .into(),
+            }),
+        },
+        _ => panic!("{:?}", cmd.argv),
+    });
+    let ctx = env
+        .ctx()
+        .runner(&runner)
+        .clock(&clock)
+        .build()
+        .for_command(true);
+    let error = instance::wait_for_ssh(&ctx, "123", 300.0).unwrap_err();
+    assert_eq!(error.exit_code(), 14);
+    assert!(
+        error.text().contains("rate-limited (HTTP 429)"),
+        "{}",
+        error.text()
+    );
+    assert!(
+        !error.text().contains("provider reads failed"),
+        "{}",
+        error.text()
+    );
+    let snapshot = ctx.result_snapshot();
+    let readiness = snapshot.get("readiness").and_then(Value::as_dict).unwrap();
+    assert_eq!(
+        readiness.get("provider_read_failures"),
+        Some(&Value::Int(0))
+    );
+    assert!(matches!(readiness.get("provider_rate_limited"), Some(Value::Int(n)) if *n >= 3));
+    // Backing off: far fewer reads than one every 3 seconds.
+    let n = reads.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(n <= 12, "{n} reads in 300s");
+}
+
+#[test]
+fn vast_rate_limit_replies_are_throttled_unavailable_errors() {
+    for detail in [
+        "API requests too frequent endpoint threshold=4.0",
+        "requests.exceptions.HTTPError: 429 Client Error: Too Many Requests for url",
+    ] {
+        let error = crate::provider_errors::vast(detail).expect(detail);
+        assert!(error.retryable() && error.is_throttled(), "{detail}");
+    }
+    assert!(crate::provider_errors::vast("instance 64290429 is loading").is_none());
+}

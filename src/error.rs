@@ -96,6 +96,8 @@ pub struct Message {
     next: Option<String>,
     /// The provider refused the request outright, so nothing was created.
     rejected: bool,
+    /// The provider is limiting request rate (HTTP 429): retry more slowly.
+    throttled: bool,
 }
 
 impl Message {
@@ -111,6 +113,7 @@ impl From<String> for Message {
             text,
             next: None,
             rejected: false,
+            throttled: false,
         }
     }
 }
@@ -250,6 +253,18 @@ impl Error {
     /// The command this error recommends running next.
     pub fn next_step(&self) -> Option<&str> {
         self.message().and_then(|message| message.next.as_deref())
+    }
+
+    /// Mark a provider rate limit (HTTP 429): retryable, after a back-off.
+    pub fn throttled(mut self) -> Error {
+        if let Some(message) = self.message_mut() {
+            message.throttled = true;
+        }
+        self
+    }
+
+    pub fn is_throttled(&self) -> bool {
+        self.message().is_some_and(|message| message.throttled)
     }
 
     pub fn is_rejection(&self) -> bool {

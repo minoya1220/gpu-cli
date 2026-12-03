@@ -89,6 +89,17 @@ fn http_status(text: &str, code: &str) -> bool {
 
 pub(crate) fn vast(detail: &str) -> Option<Error> {
     let lower = detail.to_ascii_lowercase();
+    // Vast answers too many API calls with HTTP 429; vastai prints either
+    // the reply's "API requests too frequent" or the HTTP error.
+    if ["too frequent", "too many requests", "429 client error"]
+        .iter()
+        .any(|s| lower.contains(s))
+    {
+        return Some(
+            Error::unavailable("Vast rate-limited the request (HTTP 429: too many API requests)")
+                .throttled(),
+        );
+    }
     let detail = crate::redact::redact_text(detail.trim());
     let with_detail = |code, summary: &str, next: &str| {
         Some(if detail.is_empty() {

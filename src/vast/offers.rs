@@ -131,7 +131,7 @@ impl OfferSearch {
         if let Some(wanted) = self.offer {
             return self.named_offer(mode, gpu, wanted).map(|offer| vec![offer]);
         }
-        let mut items = self.search(&self.query(mode, gpu))?;
+        let mut items = self.search(mode, &self.query(mode, gpu))?;
         // An empty price-filtered response does not distinguish capacity from
         // price. One read-only unpriced query supplies that distinction.
         if items.is_empty() && self.max_price.is_some() && !self.vast.ctx.interactive() {
@@ -207,8 +207,14 @@ impl OfferSearch {
     }
 
     /// Offer dicts for one query; records each offer's machine and model.
-    fn search(&self, query: &str) -> Result<Vec<Dict>> {
-        let items = offer_dicts(self.vast.offers(query, self.bid)?)?;
+    /// The offers for `query`, priced at the disk a `mode` launch rents.
+    fn search(&self, mode: &str, query: &str) -> Result<Vec<Dict>> {
+        let storage = if mode == "vm" {
+            &self.vm_disk
+        } else {
+            &self.container_disk
+        };
+        let items = offer_dicts(self.vast.offers(query, self.bid, storage)?)?;
         record_machines(&self.vast.ctx, &items);
         Ok(items)
     }
@@ -225,7 +231,7 @@ impl OfferSearch {
         let ctx = &self.vast.ctx;
         ctx.result("offer_requested", Value::Int(wanted));
         let query = self.query(mode, gpu);
-        let items = self.search(&query)?;
+        let items = self.search(mode, &query)?;
         update_gpu_cache(&ctx.env, &items, None);
         if let Some(offer) = items.into_iter().find(|o| is_offer(o, wanted)) {
             // Listed, so the search saw it: check it here rather than trust
@@ -240,7 +246,7 @@ impl OfferSearch {
             return Err(self.refuse_unknown(mode, gpu, wanted)?);
         };
         let mut on_machine = Vec::new();
-        for o in self.search(&format!("{query} machine_id={machine}"))? {
+        for o in self.search(mode, &format!("{query} machine_id={machine}"))? {
             let elsewhere = o.get("machine_id").is_some_and(|m| py_str(m) != machine);
             if !elsewhere && self.failed_filters(&o, mode, gpu)?.is_empty() {
                 on_machine.push((offer_price(&o).unwrap_or(f64::INFINITY), o));
@@ -275,7 +281,7 @@ impl OfferSearch {
         let mut relaxed = self.clone();
         relaxed.min_gpu_ram = None;
         relaxed.max_price = None;
-        let all = self.search(&relaxed.query(mode, gpu))?;
+        let all = self.search(mode, &relaxed.query(mode, gpu))?;
         match all.iter().find(|o| is_offer(o, wanted)) {
             Some(offer) => self.refuse_failing(offer, mode, gpu, wanted),
             None => Ok(Error::msg(format!(
@@ -294,7 +300,7 @@ impl OfferSearch {
         wanted: i64,
         machine: &str,
     ) -> Result<Error> {
-        let all = self.search(&format!("machine_id={machine}"))?;
+        let all = self.search(mode, &format!("machine_id={machine}"))?;
         if let Some(offer) = all.iter().find(|o| is_offer(o, wanted)) {
             return self.refuse_failing(offer, mode, gpu, wanted);
         }

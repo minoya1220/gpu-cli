@@ -142,7 +142,12 @@ impl Vast {
         parse_reply(&run(&self.ctx, &argv, None)?)
     }
 
-    pub fn offers(&self, query: &str, bid: bool) -> Result<Value> {
+    /// Offers matching `query`, priced with `storage` GB of disk. Vast
+    /// prices an offer's `dph_total` at the storage the search names (5 GB
+    /// when none is given) and filters and orders by that price, so the
+    /// search must name the disk the launch will rent: a 130 GB VM costs
+    /// a third more per hour than its 5 GB price on a typical host.
+    pub fn offers(&self, query: &str, bid: bool, storage: &str) -> Result<Value> {
         let order = if bid { "min_bid" } else { "dph" };
         let mut args = vec![
             "search",
@@ -153,6 +158,8 @@ impl Vast {
             "1000",
             "--order",
             order,
+            "--storage",
+            storage,
         ];
         if bid {
             args.push("--interruptible");

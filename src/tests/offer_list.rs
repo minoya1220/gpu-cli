@@ -561,3 +561,93 @@ fn a_listed_offer_is_found_on_its_machine_when_a_fresh_search_shows_another_id()
     ));
     assert!(runner.argvs().iter().all(|argv| argv[1] == "search"));
 }
+
+/// Vast prices an offer at the storage the search names (`--storage`, 5 GB
+/// when omitted): `dph_total = dph_base + storage_cost * GB / 720`. Live
+/// numbers from a VM offer: 0.1356/h at 5 GB, 0.1935/h at 130 GB.
+fn storage_priced_vast() -> Arc<FakeRunner> {
+    FakeRunner::new(|cmd| {
+        let argv = &cmd.argv;
+        if cmd.program() == "git" {
+            return status(128);
+        }
+        assert_eq!(&argv[..3], ["vastai", "search", "offers"], "{argv:?}");
+        let storage: f64 = argv
+            .iter()
+            .position(|a| a == "--storage")
+            .map_or(5.0, |i| argv[i + 1].parse().unwrap());
+        let total = 0.13333333333333333 + 0.3333333333333333 * storage / 720.0;
+        ok(&format!(
+            r#"[{{"id": 27722801, "machine_id": 47025, "gpu_name": "RTX 4070 Ti", "num_gpus": 1, "gpu_ram": 12282,
+            "dph_total": {total}, "dph_base": 0.13333333333333333, "storage_cost": 0.3333333333333333,
+            "reliability": 0.986, "disk_space": 286.8, "vms_enabled": true, "verification": "verified",
+            "geolocation": "New York, US"}}]"#
+        ))
+    })
+}
+
+#[test]
+fn offers_are_priced_at_the_disk_the_launch_rents() {
+    for (extra, gb) in [
+        (&["--mode", "vm"][..], 130.0),
+        (&[][..], 20.0),
+        (&["--mode", "vm", "--disk", "200"][..], 200.0),
+    ] {
+        let t = TestEnv::new();
+        let runner = storage_priced_vast();
+        let ctx = t.ctx().runner(&runner).build();
+        let mut args = vec!["--gpu", "RTX 4070 Ti", "--json"];
+        args.extend_from_slice(extra);
+        assert_eq!(search(&ctx, &args), 0, "{}", err(&ctx));
+        let (_, offers) = listed(&ctx);
+        let price = number(&offers[0], "price_per_hour");
+        let expected = 0.13333333333333333 + 0.3333333333333333 * gb / 720.0;
+        assert!(
+            (price - expected).abs() < 1e-9,
+            "{extra:?}: {price} != {expected}"
+        );
+        let argv = runner.argvs().pop().unwrap();
+        let at = argv
+            .iter()
+            .position(|a| a == "--storage")
+            .expect("--storage");
+        assert_eq!(argv[at + 1].parse::<f64>().unwrap(), gb, "{argv:?}");
+    }
+}
+
+#[test]
+fn a_vm_run_estimates_and_caps_at_the_real_hourly_price() {
+    let t = TestEnv::new();
+    let runner = storage_priced_vast();
+    let ctx = t.ctx().runner(&runner).build();
+    let project = t.root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("t.py"), "print(1)").unwrap();
+    let flags = crate::testing::run_flags(
+        &["--gpu", "RTX 4070 Ti", "--mode", "vm", "--dry-run"],
+        &["python", "t.py"],
+    );
+    crate::run::run(&ctx, &flags, &crate::config::defaults(), &project).unwrap();
+    let price = ctx.result_snapshot();
+    let price = match price.get("price_per_hour") {
+        Some(Value::Float(p)) => *p,
+        other => panic!("{other:?}"),
+    };
+    assert!((price - 0.19351851851851853).abs() < 1e-9, "{price}");
+    // A cap between the 5 GB and the 130 GB price refuses the VM: it would
+    // really bill above the cap.
+    let flags = crate::testing::run_flags(
+        &[
+            "--gpu",
+            "RTX 4070 Ti",
+            "--mode",
+            "vm",
+            "--dry-run",
+            "--max-price",
+            "0.15",
+        ],
+        &["python", "t.py"],
+    );
+    let error = crate::run::run(&ctx, &flags, &crate::config::defaults(), &project).unwrap_err();
+    assert_eq!(error.exit_code(), 11, "{}", error.text());
+}

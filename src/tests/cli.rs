@@ -193,7 +193,7 @@ fn test_adapter_search_generates_exact_read_only_cli_call() {
     let runner = FakeRunner::new(|_| ok("[]"));
     let ctx = t.ctx().runner(&runner).build();
     assert_eq!(
-        Vast::new(&ctx).offers("rentable=true", true).unwrap(),
+        Vast::new(&ctx).offers("rentable=true", true, "20").unwrap(),
         Value::List(vec![])
     );
     assert_eq!(
@@ -208,6 +208,8 @@ fn test_adapter_search_generates_exact_read_only_cli_call() {
             "1000",
             "--order",
             "min_bid",
+            "--storage",
+            "20",
             "--interruptible",
             "--raw"
         ]]

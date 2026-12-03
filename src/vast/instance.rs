@@ -96,6 +96,12 @@ pub(crate) enum Fault {
 /// the image and never started the VM, which only the boot timeout ended.
 const VM_START_LIMIT: f64 = 480.0;
 
+/// How long a VM may stay created or loading, from the start of the wait
+/// (its create), before Vast reports its image loaded. Live VM images
+/// loaded in 4 to 9 minutes; one host was still verifying the download
+/// after the whole 30-minute boot wait.
+const VM_PULL_LIMIT: f64 = 900.0;
+
 /// Fragments of Vast's `status_msg` saying the image is on the host.
 const IMAGE_LOADED: [&str; 4] = [
     "successfully loaded",
@@ -161,6 +167,7 @@ pub(crate) fn wait_for_ssh_with_hint(
     keys: HostKeys,
 ) -> Result<(String, String)> {
     let poll = ctx.polling(timeout, 3.0);
+    let waiting_since = ctx.clock.monotonic();
     let mut seen = Seen::default();
     let timed_out = |seen: &Seen| {
         ctx.result("readiness", seen.value());
@@ -213,7 +220,20 @@ pub(crate) fn wait_for_ssh_with_hint(
             });
         }
         seen.status(ctx, instance_id, instance)?;
-        if let Some(since) = seen.loaded_vm(ctx, instance) {
+        let loaded = seen.loaded_vm(ctx, instance);
+        if seen.pulling && ctx.clock.monotonic() - waiting_since >= VM_PULL_LIMIT {
+            return Err(Error::status(
+                ExitCode::LaunchFailed,
+                format!(
+                    "Vast did not finish loading the image for instance {instance_id} within {}s \
+                     (last provider status: {}); its host is treated as failed.",
+                    general(VM_PULL_LIMIT),
+                    seen.provider()
+                ),
+            )
+            .host_failure());
+        }
+        if let Some(since) = loaded {
             if ctx.clock.monotonic() - since >= VM_START_LIMIT {
                 return Err(Error::status(
                     ExitCode::LaunchFailed,
@@ -342,6 +362,8 @@ struct Seen {
     rate_limited: i64,
     /// When a VM was first seen created or loading with its image loaded.
     loaded_since: Option<f64>,
+    /// A VM is created or loading and Vast has not reported its image loaded.
+    pulling: bool,
 }
 
 impl Seen {
@@ -371,6 +393,7 @@ impl Seen {
         );
         if !waiting || !crate::vast::ssh_config::is_vm(instance) {
             self.loaded_since = None;
+            self.pulling = false;
             return None;
         }
         let message = instance
@@ -381,6 +404,7 @@ impl Seen {
         if self.loaded_since.is_none() && IMAGE_LOADED.iter().any(|m| message.contains(m)) {
             self.loaded_since = Some(ctx.clock.monotonic());
         }
+        self.pulling = self.loaded_since.is_none();
         self.loaded_since
     }
 

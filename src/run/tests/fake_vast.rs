@@ -35,6 +35,10 @@ pub(crate) enum Host {
     StuckAfterLoad,
     /// Cannot pull the image: Vast reports the manifest is not found.
     BadImage,
+    /// A VM host whose image download never finishes.
+    StuckPull,
+    /// Listed as loading twice, then gone from the account.
+    Vanishes,
 }
 
 #[derive(Default)]
@@ -50,6 +54,8 @@ pub(crate) struct State {
     /// Seconds on the fake clock when each instance was created and destroyed.
     pub(crate) created_at: BTreeMap<i64, f64>,
     pub(crate) destroyed_at: BTreeMap<i64, f64>,
+    /// How often each instance was listed.
+    pub(crate) listed: BTreeMap<i64, usize>,
 }
 
 impl State {
@@ -139,9 +145,13 @@ impl Fake {
                         testing::ok(&format!(r#"{{"success":true,"new_contract":{id}}}"#))
                     }
                     ("show", "instances") => {
-                        let rows: Vec<String> = state
-                            .live()
+                        let live = state.live();
+                        for id in &live {
+                            *state.listed.entry(*id).or_default() += 1;
+                        }
+                        let rows: Vec<String> = live
                             .into_iter()
+                            .filter(|id| host(&state, *id) != Host::Vanishes || state.listed[id] <= 2)
                             .map(|id| match host(&state, id) {
                                 Host::NeverBoots => {
                                     format!(r#"{{"id":{id},"actual_status":"loading"}}"#)
@@ -149,6 +159,12 @@ impl Fake {
                                 Host::StuckAfterLoad => format!(
                                     r#"{{"id":{id},"actual_status":"created","status_msg":"Successfully loaded docker.io/vastai/kvm:cuda-12.8.1-auto","image_uuid":"docker.io/vastai/kvm:cuda-12.8.1-auto"}}"#
                                 ),
+                                Host::StuckPull => format!(
+                                    r#"{{"id":{id},"actual_status":"loading","status_msg":"491bb8f50d39: Verifying Checksum","image_uuid":"docker.io/vastai/kvm:cuda-12.8.1-auto"}}"#
+                                ),
+                                Host::Vanishes => {
+                                    format!(r#"{{"id":{id},"actual_status":"loading"}}"#)
+                                }
                                 Host::BadImage => format!(
                                     r#"{{"id":{id},"actual_status":"loading","status_msg":"Error response from daemon: manifest for acme/missing:1 not found: manifest unknown"}}"#
                                 ),

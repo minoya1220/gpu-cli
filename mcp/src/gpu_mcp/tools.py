@@ -47,6 +47,13 @@ WAIT_TIMEOUT = 14  # an instance did not answer in time
 MODES = ("container", "vm")
 OFFERS_DEFAULT = 10
 OFFERS_MAX = 25
+# How far down the price-sorted search run_job looks for a named offer.
+NAMED_OFFER_SEARCH = 200
+# The times gpu retries a launch on another machine when the host fails before
+# the job starts (gpu's own default). run_job passes it explicitly and reserves
+# at the price of the (RETRIES + 1)-th cheapest match, so each retry still has
+# a machine under the price it may rent at.
+RETRIES = 2
 RESERVED_TOP = {"gpu-runs", ".git"}
 
 
@@ -60,6 +67,26 @@ class ToolError(SdkToolError):
 
 def refuse(message: str) -> ToolError:
     return ToolError(message, "refused")
+
+
+@dataclass(frozen=True)
+class Reservation:
+    """What one launch holds in the daily ledger: the most it rents at per hour
+    times its lifetime.
+
+    gpu launches with `rate` as its --max-price and keeps one deadline across
+    its retries, which run one after another. So every attempt rents at most
+    `rate`, their billed times add up to at most `seconds`, and together they
+    bill at most `usd`. `_launch` checks what gpu reports against this.
+    """
+
+    key: str
+    rate: float
+    seconds: int
+
+    @property
+    def usd(self) -> float:
+        return self.rate * self.seconds / 3600
 
 
 @dataclass
@@ -255,35 +282,44 @@ class GpuTools:
         if not isinstance(outputs, str) or not OUTPUTS.fullmatch(outputs) or ".." in outputs.split("/"):
             raise refuse("outputs must be a relative folder such as outputs.")
         inline = _inline_files(files or {}, self.config.limits)
-        args = ["job", "start", "--yes", *_filters(gpu_name, num_gpus, price, disk, min_gpu_ram, mode),
-                f"--expire={expire}", f"--owner={owner}", f"--source-repo={source_repo}",
+        offer_id = None if offer is None else _int(offer, "offer", 1, 2**62)
+        rest = [f"--expire={expire}", f"--owner={owner}", f"--source-repo={source_repo}",
                 f"--ref={ref}", f"--outputs={outputs}"]
-        if offer is not None:
-            # gpu checks the offer against every filter, the price cap included.
-            args.append(f"--offer={_int(offer, 'offer', 1, 2**62)}")
+        if offer_id is not None:
+            # gpu checks the offer against every filter, the price cap included,
+            # and never retries a named offer on another machine.
+            rest.append(f"--offer={offer_id}")
+        else:
+            rest.append(f"--retries={RETRIES}")
         if setup is not None and no_setup:
             raise refuse("Pass setup or no_setup, not both.")
         if setup is not None:
             if not isinstance(setup, str) or not setup or len(setup.encode()) > self.config.limits.command_max_bytes:
                 raise refuse("setup must be a non-empty shell command within the size limit.")
-            args.append(f"--setup={setup}")
+            rest.append(f"--setup={setup}")
         if no_setup:
-            args.append("--no-setup")
+            rest.append("--no-setup")
         if image is not None:
             if mode == "vm":
                 raise refuse("image applies to container jobs; a VM job boots the server's configured vm_image.")
             if not isinstance(image, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:@-]{0,255}", image):
                 raise refuse("image must be a container image reference.")
-            args.append(f"--image={image}")
+            rest.append(f"--image={image}")
         for path in inline:
-            args.append(f"--include={path}")
+            rest.append(f"--include={path}")
 
+        rate = await self._rental_price(_filters(gpu_name, num_gpus, price, disk, min_gpu_ram, mode), price, offer_id)
+        # gpu rents at most the reserved price on every attempt, retries included,
+        # and that price is never above the caller's or the server's cap.
+        if not 0 < rate <= price <= self.config.caps.max_price_per_hour:
+            raise ToolError(f"Internal error: the rental price {rate!r}/hr is not under the caps.")
+        args = ["job", "start", "--yes", *_filters(gpu_name, num_gpus, rate, disk, min_gpu_ram, mode), *rest]
         await self.sweep_work()
-        worst = price * seconds / 3600
         try:
-            reservation = self.ledger.reserve(caller, worst, self.config.caps.daily_spend_per_caller)
+            key = self.ledger.reserve(caller, rate * seconds / 3600, self.config.caps.daily_spend_per_caller)
         except LedgerError as exc:
             raise refuse(str(exc)) from None
+        reservation = Reservation(key, rate, seconds)
 
         launch_id = f"launch-{secrets.token_hex(8)}"
         workdir = self.work / launch_id
@@ -294,11 +330,11 @@ class GpuTools:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content)
         except OSError:
-            self.ledger.settle(caller, reservation, None)
+            self.ledger.settle(caller, reservation.key, None)
             raise
         op = Op(launch_id, "start", caller, None)
         result = await self._background(
-            op, self._launch(caller, reservation, seconds, [*args, "--", *argv], workdir, op)
+            op, self._launch(caller, reservation, [*args, "--", *argv], workdir, op)
         )
         if result is None:
             return {
@@ -309,6 +345,35 @@ class GpuTools:
         if not result.get("ok"):
             raise ToolError(result["error"])
         return result
+
+    async def _rental_price(self, filters: list[str], cap: float, offer: int | None) -> float:
+        """The most run_job will rent at per hour, from the search search_offers
+        runs with `filters` (whose price cap is `cap`): the named offer's price,
+        or else the price of the (RETRIES + 1)-th cheapest match, or of the
+        dearest when fewer match. gpu takes the cheapest offer under this price
+        first, and a retry that skips a failed machine finds another under it.
+        Refused when nothing matches or a price is not one gpu may rent at."""
+        limit = RETRIES + 1 if offer is None else NAMED_OFFER_SEARCH
+        res = await self._gpu(["offers", "--provider=vast", *filters, "--sort=price", f"--limit={limit}"])
+        if res.code in (NO_CAPACITY, OVER_MAX_PRICE):
+            raise refuse(res.error)
+        if not res.ok:
+            raise ToolError(res.error)
+        listed = [o for o in res.result.get("offers", []) if isinstance(o, dict)]
+        if offer is not None:
+            listed = [o for o in listed if o.get("id") == offer]
+            if not listed:
+                raise refuse(f"Offer {offer} is not among the offers matching these filters; it may be gone. "
+                             "Call search_offers for current ones.")
+        if not listed:
+            raise refuse("No matching Vast offers.")
+        listed = listed[:1] if offer is not None else listed[:RETRIES + 1]
+        for o in listed:
+            rate = o.get("price_per_hour")
+            if not _price(rate) or not 0 < rate <= cap:
+                raise refuse(f"Refused: gpu listed offer {o.get('id')} at a price of {rate!r} per hour, "
+                             f"which is not a positive number at or under ${cap}/hr.")
+        return float(max(o["price_per_hour"] for o in listed))
 
     async def sweep_work(self) -> None:
         """Remove launch folders older than the retention whose jobs have all ended."""
@@ -338,10 +403,20 @@ class GpuTools:
             if not any(_unended(records.get(job_id)) for job_id in job_ids):
                 shutil.rmtree(folder, ignore_errors=True)
 
-    async def _launch(self, caller: str, reservation: str, seconds: int, args: list[str],
+    async def _launch(self, caller: str, reservation: Reservation, args: list[str],
                       workdir: Path, op: Op) -> dict[str, Any]:
         res = await self._gpu(args, cwd=workdir, timeout=None)
         r = res.result
+        attempts = _attempts(r)
+        key, seconds = reservation.key, reservation.seconds
+        # Every attempt but the last failed before its job started, and gpu
+        # retried only after destroying it: bill each one now. The last
+        # attempt is the one the envelope's own fields describe.
+        for attempt in attempts[:-1]:
+            price, billed = attempt.get("price_per_hour"), attempt.get("billed_seconds")
+            if _price(price) and _seconds(billed):
+                self.ledger.charge(caller, key, price * billed / 3600)
+        warning = self._check_reservation(caller, reservation, attempts, r)
         if not res.ok:
             # gpu sets created to false while planning and to null once it sends
             # the create request; a failure before planning reports an empty
@@ -350,23 +425,46 @@ class GpuTools:
             # all (the process died) an instance may exist, so it stays.
             rate = r.get("price_per_hour")
             if res.envelope is not None and r.get("created", False) is False:
-                self.ledger.settle(caller, reservation, None)
+                self.ledger.settle(caller, key, None)
             elif r.get("created") is True and _price(rate):
                 if r.get("destroyed") is True and _seconds(r.get("billed_seconds")):
                     # gpu destroyed the instance after the failure and says
                     # how long it billed.
-                    self.ledger.settle(caller, reservation, rate * r["billed_seconds"] / 3600, billed=True)
+                    self.ledger.settle(caller, key, rate * r["billed_seconds"] / 3600, billed=True)
                 else:
                     # The destroy is not confirmed: the instance may bill at
                     # its rented price until its deadline.
-                    self.ledger.settle(caller, reservation, rate * seconds / 3600)
-            return {"ok": False, "launch_id": op.id, "error": res.error}
+                    self.ledger.settle(caller, key, rate * seconds / 3600)
+            error = res.error
+            if len(attempts) > 1:
+                error += f" ({len(attempts)} attempts: " + "; ".join(map(_attempt_text, attempts)) + ")"
+            if warning:
+                error += f" {warning}"
+            return {"ok": False, "launch_id": op.id, "error": error, "attempts": attempts}
         job_id = r.get("job_id")
         op.job_id = job_id
         rate = r.get("price_per_hour")
         if _price(rate):
-            self.ledger.settle(caller, reservation, rate * seconds / 3600, job_id)
-        return {"ok": True, "launch_id": op.id, **_job_view(r)}
+            self.ledger.settle(caller, key, rate * seconds / 3600, job_id)
+        result = {"ok": True, "launch_id": op.id, **_job_view(r), "attempts": attempts}
+        if warning:
+            result["warning"] = warning
+        return result
+
+    def _check_reservation(self, caller: str, reservation: Reservation, attempts: list[dict[str, Any]],
+                           result: dict[str, Any]) -> str | None:
+        """Hold the launch's invariant: together its attempts bill at most the
+        reservation. That holds when gpu rents every attempt at or under the
+        reserved price, as --max-price makes it. If gpu reports a dearer one,
+        count the most the launch can bill, so the daily cap never counts less
+        than was spent, and say so."""
+        most = _most_billed(attempts, result, reservation.seconds)
+        over = most - reservation.usd
+        if over <= 1e-9:
+            return None
+        self.ledger.add(caller, reservation.key, over)
+        return (f"gpu reported renting above the reserved ${reservation.rate}/hr; the daily cap counts "
+                f"${most:.4f}, the most this launch can bill, instead of the ${reservation.usd:.4f} reserved.")
 
     # job_status ------------------------------------------------------------
 
@@ -379,7 +477,10 @@ class GpuTools:
                 return {"launch_id": job_id, "state": "starting",
                         "elapsed_seconds": int(time.time() - op.started)}
             if not op.result.get("ok"):
-                return {"launch_id": job_id, "state": "start_failed", "error": op.result["error"]}
+                failed = {"launch_id": job_id, "state": "start_failed", "error": op.result["error"]}
+                if op.result.get("attempts"):
+                    failed["attempts"] = op.result["attempts"]
+                return failed
             job_id = op.result["job_id"]
         status = await self._owned(caller, job_id)
         view = _job_view(status)
@@ -618,6 +719,50 @@ def _job_view(result: dict[str, Any]) -> dict[str, Any]:
     if "id" in view:
         view["instance_id"] = view.pop("id")
     return view
+
+
+ATTEMPT_FIELDS = ("machine_id", "offer_id", "id", "gpu", "location", "price_per_hour", "phase", "error",
+                  "billed_seconds", "cost", "job_id")
+
+
+def _attempts(result: dict[str, Any]) -> list[dict[str, Any]]:
+    """gpu's launch attempts, oldest first, with only the fields a caller needs."""
+    attempts = result.get("attempts")
+    if not isinstance(attempts, list):
+        return []
+    views = []
+    for attempt in attempts:
+        if isinstance(attempt, dict):
+            view = {k: attempt[k] for k in ATTEMPT_FIELDS if k in attempt}
+            if "id" in view:
+                view["instance_id"] = view.pop("id")
+            views.append(view)
+    return views
+
+
+def _attempt_text(attempt: dict[str, Any]) -> str:
+    """One attempt in a few words, for an error message."""
+    cost = attempt.get("cost")
+    paid = f", ${cost:.4f}" if _price(cost) else ""
+    return (f"machine {attempt.get('machine_id')} {attempt.get('phase')} "
+            f"{attempt.get('error') or 'ok'}{paid}")
+
+
+def _most_billed(attempts: list[dict[str, Any]], result: dict[str, Any], seconds: int) -> float:
+    """The most one launch can bill, from gpu's result. Its attempts ran one
+    after another under one deadline `seconds` after the launch began, so the
+    last attempt bills at most its rate for the lifetime the failed ones left,
+    and nothing when gpu never created it. A price or time gpu did not report
+    adds nothing: this looks for reported prices above the reservation's."""
+    failed = attempts[:-1]
+    spent = sum(a["price_per_hour"] * a["billed_seconds"] / 3600 for a in failed
+                if _price(a.get("price_per_hour")) and _seconds(a.get("billed_seconds")))
+    if result.get("created") is False:
+        return spent
+    used = sum(a["billed_seconds"] for a in failed if _seconds(a.get("billed_seconds")))
+    rates = [a.get("price_per_hour") for a in attempts[-1:]] + [result.get("price_per_hour")]
+    rate = max((p for p in rates if _price(p)), default=0.0)
+    return spent + rate * max(0, seconds - used) / 3600
 
 
 def _price(value: Any) -> bool:

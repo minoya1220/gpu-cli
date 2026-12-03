@@ -49,16 +49,18 @@ fn only_definite_provider_launch_errors_end_the_boot_wait() {
         d.insert("status_msg", Value::str(message));
         d
     };
-    for message in [
-        "Error response from daemon: manifest for vastai/kvm:latest not found: manifest unknown: manifest unknown",
-        "Error response from daemon: pull access denied for acme/private, repository does not exist or may require 'docker login'",
-        "docker: Error response from daemon: OCI runtime create failed: unable to start container process",
-        "Error response from daemon: invalid reference format",
-        "VM creation failed: could not allocate the GPU",
+    use instance::Fault::{Host, Image};
+    for (message, fault) in [
+        ("Error response from daemon: manifest for vastai/kvm:latest not found: manifest unknown: manifest unknown", Image),
+        ("Error response from daemon: pull access denied for acme/private, repository does not exist or may require 'docker login'", Image),
+        ("docker: Error response from daemon: OCI runtime create failed: unable to start container process", Host),
+        ("Error response from daemon: invalid reference format", Image),
+        ("VM creation failed: could not allocate the GPU", Host),
     ] {
         let found = instance::launch_error(&status("loading", message));
-        assert!(found.is_some(), "{message}");
-        assert!(found.unwrap().contains(message.split(':').next().unwrap()));
+        let (text, found_fault) = found.unwrap_or_else(|| panic!("{message}"));
+        assert!(text.contains(message.split(':').next().unwrap()));
+        assert_eq!(found_fault, fault, "{message}");
     }
     for (actual, message) in [
         (
@@ -100,6 +102,10 @@ fn the_ssh_wait_ends_with_the_provider_message_on_a_launch_error() {
     let ctx = env.ctx().runner(&runner).clock(&clock).build();
     let error = instance::wait_for_ssh(&ctx, "123", 1200.0).unwrap_err();
     assert_eq!(error.exit_code(), 21, "{}", error.text());
+    assert!(
+        !error.is_host_failure(),
+        "an image error fails on every host"
+    );
     assert!(
         error.text().contains("Vast could not start instance 123"),
         "{}",
@@ -220,6 +226,7 @@ fn a_vm_host_that_loaded_the_image_but_never_starts_it_fails_after_eight_minutes
     let ctx = env.ctx().runner(&runner).clock(&clock).build();
     let error = instance::wait_for_ssh(&ctx, "123", 1800.0).unwrap_err();
     assert_eq!(error.exit_code(), 21, "{}", error.text());
+    assert!(error.is_host_failure(), "another machine may start it");
     let text = error.text();
     assert!(
         text.contains("Vast loaded the image but did not start instance 123"),

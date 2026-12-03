@@ -1119,7 +1119,9 @@ impl Twin {
             "kill" => {
                 syncers.killed.lock().unwrap().push(cmd.argv.join(" "));
                 syncers.held.lock().unwrap().clear();
-                links.iter().for_each(|l| release_settles(&env, l));
+                links.iter().for_each(|l| {
+                    release_settles(&env, l);
+                });
                 ok("")
             }
             _ if cmd.argv.get(1).map(String::as_str) == Some("autosync-run") => {
@@ -1143,11 +1145,19 @@ impl Twin {
 /// A lock is released when the last copy of its file descriptor closes, and
 /// another test's `fork` may briefly hold a copy before it execs. The fake
 /// clock passes no real time, so wait (really) until `link`'s lock is free.
-fn release_settles(env: &crate::ctx::Env, link: &Link) {
+/// Wait until no syncer holds the link's lock, and say whether that happened
+/// within 5 s. One probe is not enough: `autosync_pid` takes the lock for an
+/// instant, and a process another test spawns in that instant keeps a copy of
+/// the lock until it execs, so a probe right after can still see it held.
+fn release_settles(env: &crate::ctx::Env, link: &Link) -> bool {
     let started = std::time::Instant::now();
-    while store::autosync_pid(env, link).is_some() && started.elapsed().as_secs() < 5 {
+    while store::autosync_pid(env, link).is_some() {
+        if started.elapsed().as_secs() >= 5 {
+            return false;
+        }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    true
 }
 
 fn syncers() -> Arc<Syncers> {
@@ -1407,8 +1417,7 @@ fn the_detached_syncer_claims_its_link_stops_on_unlink_and_never_doubles_up() {
         log.contains("Autosync stopped: the link was removed."),
         "{log}"
     );
-    release_settles(&w.t.env(), &link);
-    assert!(store::autosync_pid(&w.t.env(), &link).is_none());
+    assert!(release_settles(&w.t.env(), &link));
 }
 
 #[test]
@@ -1636,7 +1645,7 @@ fn sync_no_autosync_stops_the_syncer_even_when_the_instance_cannot_be_reached() 
     assert!(out(&ctx).contains("Stopped autosync of 7"));
     assert_eq!(syncers.killed.lock().unwrap().len(), 1);
     assert!(syncers.killed.lock().unwrap()[0].starts_with("kill -TERM "));
-    assert!(store::autosync_pid(&w.t.env(), &link).is_none());
+    assert!(release_settles(&w.t.env(), &link));
     let status = store::load_status(&w.t.env(), &link).unwrap();
     assert_eq!(status.state, "stopped: stopped by you");
     assert!(status.errors.is_empty());

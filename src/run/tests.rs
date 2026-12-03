@@ -339,7 +339,12 @@ fn persistent_transport_failure_stops_after_a_small_budget() {
 }
 
 mod expiry_prompt;
+mod fake_vast;
+mod launch_log;
+mod launch_stages;
 mod lifecycle;
+mod retry;
+mod retry_property;
 
 #[test]
 fn include_uploads_untracked_gpu_runs_script_and_lists_it_in_dry_run() {

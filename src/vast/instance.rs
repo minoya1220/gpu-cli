@@ -62,20 +62,31 @@ pub fn wait_for_lifecycle(ctx: &Ctx, instance_id: &str, action: &str, timeout: f
     }
 }
 
-/// Fragments of Vast's `status_msg` that mean the instance will never run:
-/// an image that cannot be pulled, or a container or VM that cannot be
-/// created. A slow pull, a plain "loading" or a rate limit Vast retries is
-/// not among them.
-const LAUNCH_ERRORS: [&str; 8] = [
+/// Fragments of Vast's `status_msg` that mean the instance will never run.
+/// An image that cannot be pulled fails on every host; a container or VM the
+/// host cannot create is that host's fault. A slow pull, a plain "loading" or
+/// a rate limit Vast retries is not among them.
+const IMAGE_ERRORS: [&str; 5] = [
     "manifest unknown",
     "pull access denied",
     "repository does not exist",
     "invalid reference format",
     "no such image",
+];
+const HOST_ERRORS: [&str; 3] = [
     "oci runtime create failed",
     "failed to create",
     "creation failed",
 ];
+
+/// Whose fault a definite launch error is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fault {
+    /// The image: every host would fail the same way.
+    Image,
+    /// This host: another machine may start the instance.
+    Host,
+}
 
 /// How long a VM may stay created or loading after Vast reported its image
 /// loaded. A live VM started 4 minutes after its image loaded; one host loaded
@@ -92,15 +103,25 @@ const IMAGE_LOADED: [&str; 4] = [
 
 /// Vast's message for a definite launch error, redacted and bounded, or
 /// `None` while the instance may still start.
-pub(crate) fn launch_error(instance: &Dict) -> Option<String> {
+pub(crate) fn launch_error(instance: &Dict) -> Option<(String, Fault)> {
     if instance.get("actual_status").and_then(Value::as_str) == Some("running") {
         return None;
     }
     let message = instance.get("status_msg").and_then(Value::as_str)?.trim();
     let lower = message.to_ascii_lowercase();
-    let definite = LAUNCH_ERRORS.iter().any(|error| lower.contains(error))
-        || (lower.contains("manifest for") && lower.contains("not found"));
-    definite.then(|| redact_text(&message.chars().take(500).collect::<String>()))
+    let fault = if IMAGE_ERRORS.iter().any(|error| lower.contains(error))
+        || (lower.contains("manifest for") && lower.contains("not found"))
+    {
+        Fault::Image
+    } else if HOST_ERRORS.iter().any(|error| lower.contains(error)) {
+        Fault::Host
+    } else {
+        return None;
+    };
+    Some((
+        redact_text(&message.chars().take(500).collect::<String>()),
+        fault,
+    ))
 }
 
 /// Poll Vast and SSH until ready; shared by all editor launchers and expiry.
@@ -163,11 +184,15 @@ pub(crate) fn wait_for_ssh_with_hint(
         };
         let instance =
             find_instance(&live, instance_id).ok_or_else(|| Error::not_found(instance_id))?;
-        if let Some(message) = launch_error(instance) {
-            return Err(Error::status(
+        if let Some((message, fault)) = launch_error(instance) {
+            let error = Error::status(
                 ExitCode::LaunchFailed,
                 format!("Vast could not start instance {instance_id}: {message}"),
-            ));
+            );
+            return Err(match fault {
+                Fault::Host => error.host_failure(),
+                Fault::Image => error,
+            });
         }
         seen.status(ctx, instance_id, instance)?;
         if let Some(since) = seen.loaded_vm(ctx, instance) {
@@ -180,7 +205,8 @@ pub(crate) fn wait_for_ssh_with_hint(
                         general(VM_START_LIMIT),
                         seen.provider()
                     ),
-                ));
+                )
+                .host_failure());
             }
         }
         if let Some(Value::Str(state)) = instance.get("actual_status") {

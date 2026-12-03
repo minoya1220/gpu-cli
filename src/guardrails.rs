@@ -132,6 +132,19 @@ pub(crate) fn spending(
     rate: Option<f64>,
     deadline: Option<Timestamp>,
 ) -> Result<Option<crate::spend::Budget>> {
+    spending_after(ctx, cfg, rate, deadline, 0.0)
+}
+
+/// `spending` for a retried launch: `earlier` is what this launch's failed
+/// attempts were billed. It counts toward `max_session_spend` with the new
+/// estimate; `max_daily_spend` already holds it in the spend ledger.
+pub(crate) fn spending_after(
+    ctx: &Ctx,
+    cfg: &Dict,
+    rate: Option<f64>,
+    deadline: Option<Timestamp>,
+    earlier: f64,
+) -> Result<Option<crate::spend::Budget>> {
     let session = cap_setting(cfg, "max_session_spend")?;
     let daily = cap_setting(cfg, "max_daily_spend")?;
     if session.is_none() && daily.is_none() {
@@ -147,7 +160,9 @@ pub(crate) fn spending(
     };
     if let Some(cap) = session {
         match estimate {
-            Some(estimate) if estimate <= cap => ctx.result("estimated_spend", Value::Float(estimate)),
+            Some(estimate) if earlier + estimate <= cap => {
+                ctx.result("estimated_spend", Value::Float(estimate))
+            }
             _ => {
                 return Err(Error::status(ExitCode::SpendLimit, "Cannot satisfy max_session_spend. Pass --expire, choose cheaper hardware/a shorter duration, or change \
             the opt-in cap in config.json."))

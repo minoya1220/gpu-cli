@@ -98,11 +98,19 @@ pub struct Message {
     rejected: bool,
     /// The provider is limiting request rate (HTTP 429): retry more slowly.
     throttled: bool,
+    /// The rented host failed before the job started; another machine may work.
+    host_failure: bool,
 }
 
 impl Message {
     pub fn as_str(&self) -> &str {
         &self.text
+    }
+
+    /// Put `prefix` before the text, keeping the next step and every flag.
+    pub fn prepend(&mut self, prefix: &str) {
+        self.text.insert_str(0, prefix);
+        self.summary += prefix.len();
     }
 }
 
@@ -114,6 +122,7 @@ impl From<String> for Message {
             next: None,
             rejected: false,
             throttled: false,
+            host_failure: false,
         }
     }
 }
@@ -261,6 +270,19 @@ impl Error {
             message.throttled = true;
         }
         self
+    }
+
+    /// Mark a failure of the rented host itself (it never started the
+    /// instance, or could not create it): a launch may retry elsewhere.
+    pub fn host_failure(mut self) -> Error {
+        if let Some(message) = self.message_mut() {
+            message.host_failure = true;
+        }
+        self
+    }
+
+    pub fn is_host_failure(&self) -> bool {
+        self.message().is_some_and(|message| message.host_failure)
     }
 
     pub fn is_throttled(&self) -> bool {

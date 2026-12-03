@@ -63,6 +63,12 @@ pub enum Command {
     /// Search Vast offers with launch filters, or list AMD MI300X catalog prices; rents nothing
     #[command(after_help = offers_help())]
     Offers(OffersFlags),
+    /// List recent launch attempts of gpu run and gpu job start from the launch log
+    Launches {
+        /// Show at most this many attempts, newest first
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// List rented instances
     Ls {
         /// Filled from the global JSON flag
@@ -210,6 +216,7 @@ impl Command {
             Self::Link(_) => "link",
             Self::Unlink { .. } => "unlink",
             Self::AutosyncRun(_) => "autosync-run",
+            Self::Launches { .. } => "launches",
         }
     }
 }
@@ -616,6 +623,12 @@ pub struct RunFlags {
     /// Readiness timeout in seconds (SSH, or Modal image build/pull and scheduling), not job runtime [default: 600; --mode vm: 1800; Modal: 1200]
     #[arg(long, value_parser = positive_seconds)]
     pub timeout: Option<f64>,
+    /// Times to retry on another machine when the host fails before the command starts (Vast, with --yes and no --offer); 0 disables
+    #[arg(long, value_name = "N", default_value_t = crate::run::retry::DEFAULT_RETRIES)]
+    pub retries: u32,
+    /// Also use machines that failed before their job started in the last 24 hours (see gpu launches)
+    #[arg(long)]
+    pub retry_bad_hosts: bool,
     /// Override the container image (container mode only; a VM boots vm_image from config)
     #[arg(long)]
     pub image: Option<String>,

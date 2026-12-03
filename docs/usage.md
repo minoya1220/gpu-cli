@@ -62,10 +62,13 @@ Rented containers usually block the GPU's performance counters, so Nsight Comput
 
 ```sh
 gpu offers --provider vast --gpu 'RTX 4090' --mode vm               # VM-capable offers
-gpu run --mode vm --gpu 'RTX 4090' --expire 1h --yes -- \
-  ncu --set full -o outputs/report python bench.py
-gpu job start --mode vm --gpu 'RTX 4090' --expire 1h --yes --json -- sh profile.sh
+gpu run --mode vm --gpu 'RTX 4090' --expire 45m --yes \
+  --setup 'apt-get install -y nsight-compute-2025.1.1' -- \
+  /opt/nvidia/nsight-compute/2025.1.1/ncu --set full -o outputs/report python bench.py
+gpu job start --mode vm --gpu 'RTX 4090' --expire 45m --yes --json -- bash profile.sh
 ```
+
+Which `ncu` to run: the default image's own Nsight Compute 2025.4.0 (the `ncu` on `PATH`) is newer than the NVIDIA driver some hosts run, and refuses with `Cuda driver is not compatible with Nsight Compute` (seen on driver 575.51.03). Installing Nsight Compute 2025.1.1 from the NVIDIA repository the image already configures works there with full hardware counters: run `apt-get install -y nsight-compute-2025.1.1` (as `--setup`, or first in your script) and call `/opt/nvidia/nsight-compute/2025.1.1/ncu` by its full path, since the older `ncu` on `PATH` stays first. A live check on an RTX 4070 Ti VM collected `DRAM Throughput` and `Duration` this way. `nvidia-smi` shows the host's driver version.
 
 - The search keeps only offers with VM support (`vms_enabled=true`), and the instance is created like `gpu up --mode vm`: the `vm_image` (default `docker.io/vastai/kvm:cuda-12.8.1-auto`; Vast publishes no `latest` tag for it, so a custom `vm_image` needs an explicit tag such as one `vastai search templates image=vastai/kvm` lists) and `vm_disk` (default 130 GB) config values, unless `--disk` says otherwise. `--image` sets a container image, so it is refused with `--mode vm`; set `vm_image` in `config.json` instead. Only Vast rents VMs: `--mode vm` with another `--provider` is refused, and the picker offers no Modal GPUs.
 - The VM's startup is the `gpu up --mode vm` tooling. The default image ships Nsight Compute 2025.4.0 and the CUDA 12.8 compiler in `/opt/nvidia/nsight-compute/2025.4.0` and `/usr/local/cuda-12.8/bin` but not on `PATH`; startup adds them to `PATH` and installs from NVIDIA's Ubuntu 22.04 repository only what is still missing (`ncu`, `nvcc`, `g++`, `curl`), then uv. The job waits for it, like a container job waits for uv, and its setup and command find `ncu` and `nvcc` on `PATH`. If startup fails, the job fails (exit 1) before its command runs, and its log shows `Instance startup failed.` with the end of the VM's startup log, `/root/gpu-onstart.log`, which names the command that failed. The job runs as root, so the NVIDIA driver's default of allowing performance counters to administrators only needs no change.

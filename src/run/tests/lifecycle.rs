@@ -559,7 +559,7 @@ fn a_container_run_reports_its_mode_and_keeps_its_request() {
 #[test]
 fn a_vm_that_never_answers_gets_the_vm_boot_wait_then_is_destroyed() {
     for (flags, waited) in [
-        (vm_flags(&[]), "1200s"),
+        (vm_flags(&[]), "1800s"),
         (flags(&["--env", "TOKEN", "--expire", "2h"]), "600s"),
     ] {
         let (code, result, _, calls) = flow_with_flags(End::WaitTimeout, flags);

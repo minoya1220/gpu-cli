@@ -162,6 +162,13 @@ fn endpoint(instance: &Dict) -> (Option<String>, String) {
     (host, port)
 }
 
+/// The endpoint the managed alias names, as `HOST:PORT`, and its route.
+pub(crate) fn describe_endpoint(instance: &Dict) -> (String, &'static str) {
+    let (host, port) = endpoint(instance);
+    let route = if is_vm(instance) { "direct" } else { "proxy" };
+    (format!("{}:{port}", host.unwrap_or_default()), route)
+}
+
 /// Write the instance's managed alias.
 pub fn update_host(env: &Env, instance: &Dict) -> std::result::Result<String, HostError> {
     let instance_id = py_str(instance.get("id").ok_or_else(|| Error::key("id"))?);

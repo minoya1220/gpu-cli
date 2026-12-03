@@ -12,9 +12,10 @@ use crate::vast::offers::offer_price;
 use crate::vast::startup::VM_TOOL_PATH;
 use crate::vast::{self, Mode, Vast};
 
-/// The default `--timeout` for a VM: it boots a whole OS, so it answers SSH
-/// much later than a container does.
-pub(crate) const VM_READINESS_TIMEOUT: f64 = 1200.0;
+/// The default `--timeout` for a VM. It pulls a large image and boots a whole
+/// OS: one live VM took 8 minutes to run and another did not answer within
+/// 20, so it gets 30 (still capped by `--expire`, less the results reserve).
+pub(crate) const VM_READINESS_TIMEOUT: f64 = 1800.0;
 
 fn ssh(alias: &str, command: &str, timeout: f64) -> Cmd {
     crate::ssh::command(&["ssh", "-T"], true, alias, command)

@@ -16,9 +16,10 @@ use crate::vast::run;
 use crate::vast::ssh_config::{has_host, remove_host, update_host, HostError};
 use crate::vast::{find_instance, list_instances};
 
-/// Bounded provider read with typed retryability.
+/// Bounded provider read with typed retryability. `vastai show instances`
+/// can take tens of seconds; a read that runs out is retried by the caller.
 fn poll_instances(ctx: &Ctx, timeout: f64) -> Result<Vec<Dict>> {
-    list_instances(ctx, Some(timeout.min(15.0)))
+    list_instances(ctx, Some(timeout.min(45.0)))
 }
 
 /// Verify provider state, not just acceptance of a lifecycle request.
@@ -108,11 +109,17 @@ pub(crate) fn wait_for_ssh_with_hint(
     hint: &str,
 ) -> Result<(String, String)> {
     let poll = ctx.polling(timeout, 3.0);
-    let mut reason = "instance not running".to_string();
-    let timed_out = |reason: &str| {
-        Error::status(crate::error::ExitCode::WaitTimeout, format!(
-            "Timed out waiting for instance {instance_id} to run and answer SSH after {}s ({reason}). {hint}", general(timeout)
-        ))
+    let mut seen = Seen::default();
+    let timed_out = |seen: &Seen| {
+        ctx.result("readiness", seen.value());
+        Error::status(
+            crate::error::ExitCode::WaitTimeout,
+            format!(
+                "Timed out waiting for instance {instance_id} to run and answer SSH after {}s ({}). {hint}",
+                general(timeout),
+                seen.describe()
+            ),
+        )
     };
     ctx.progress(&format!(
         "Waiting for instance {instance_id} and SSH (up to {}s)...",
@@ -122,12 +129,13 @@ pub(crate) fn wait_for_ssh_with_hint(
         poll.check_cancelled()?;
         let remaining = poll.remaining();
         if remaining <= 0.0 {
-            return Err(timed_out(&reason));
+            return Err(timed_out(&seen));
         }
         let live = match poll_instances(ctx, remaining) {
             Ok(live) => live,
             Err(err) if err.retryable() => {
-                reason = err.text().into();
+                seen.read_failures += 1;
+                seen.read_error = Some(err.text().into());
                 poll.pause();
                 continue;
             }
@@ -141,8 +149,8 @@ pub(crate) fn wait_for_ssh_with_hint(
                 format!("Vast could not start instance {instance_id}: {message}"),
             ));
         }
+        seen.status(ctx, instance_id, instance)?;
         if let Some(Value::Str(state)) = instance.get("actual_status") {
-            reason = format!("provider status: {}", redact_text(state));
             let stopping = matches!(
                 instance.get("intended_status"),
                 Some(Value::Str(intended)) if intended != "running"
@@ -156,15 +164,18 @@ pub(crate) fn wait_for_ssh_with_hint(
             }
         }
         if instance.get("actual_status") == Some(&Value::str("running")) {
+            let (endpoint, route) = crate::vast::ssh_config::describe_endpoint(instance);
             match update_host(&ctx.env, instance) {
                 // SSH endpoint not provisioned yet.
                 Err(HostError::NotReady(_)) => {
-                    reason = "SSH endpoint not provisioned".into();
+                    seen.ssh_error = Some(format!("no usable {route} SSH endpoint listed yet"));
                 }
                 Err(HostError::Failed(err)) => return Err(err),
                 Ok(alias) => {
                     let remaining = poll.remaining();
                     if remaining > 0.0 {
+                        seen.ssh_attempts += 1;
+                        seen.endpoint = Some((endpoint, route));
                         let probe = crate::ssh::command(&["ssh"], false, &alias, "true")
                             .timeout(Some(remaining.min(11.0)));
                         match ctx.run(&probe) {
@@ -182,10 +193,19 @@ pub(crate) fn wait_for_ssh_with_hint(
                                 return Ok((alias, directory));
                             }
                             Ok(output) => {
-                                reason = format!("SSH probe exited with status {}", output.code);
+                                let detail = crate::process::failure_detail(&output);
+                                let last = detail.lines().rev().find(|l| !l.trim().is_empty());
+                                seen.ssh_error = Some(match last {
+                                    Some(line) => format!(
+                                        "exit status {}: {}",
+                                        output.code,
+                                        ctx.safe_diagnostic(line.trim())
+                                    ),
+                                    None => format!("exit status {}", output.code),
+                                });
                             }
                             Err(RunError::TimedOut) => {
-                                reason = "SSH probe timed out".into();
+                                seen.ssh_error = Some("SSH probe timed out".into());
                             }
                             Err(other) => return Err(Error::msg(other.describe("ssh"))),
                         }
@@ -195,9 +215,94 @@ pub(crate) fn wait_for_ssh_with_hint(
         }
         let remaining = poll.remaining();
         if remaining <= 0.0 {
-            return Err(timed_out(&reason));
+            return Err(timed_out(&seen));
         }
         poll.pause();
+    }
+}
+
+/// What a readiness wait last saw, so a timeout says why without a rerun.
+#[derive(Default)]
+struct Seen {
+    actual_status: Option<String>,
+    status_msg: Option<String>,
+    /// The SSH endpoint last probed, and its route (`proxy` or `direct`).
+    endpoint: Option<(String, &'static str)>,
+    ssh_error: Option<String>,
+    ssh_attempts: i64,
+    read_failures: i64,
+    read_error: Option<String>,
+}
+
+impl Seen {
+    /// Record the provider's status, and print it when it changes.
+    fn status(&mut self, ctx: &Ctx, instance_id: &str, instance: &Dict) -> Result<()> {
+        let text = |key: &str| match instance.get(key) {
+            Some(Value::Str(value)) if !value.trim().is_empty() => Some(redact_text(
+                &value.trim().chars().take(200).collect::<String>(),
+            )),
+            _ => None,
+        };
+        let (status, message) = (text("actual_status"), text("status_msg"));
+        if (&status, &message) != (&self.actual_status, &self.status_msg) {
+            self.actual_status = status;
+            self.status_msg = message;
+            ctx.progress(&format!("Instance {instance_id}: {}", self.provider()))?;
+        }
+        Ok(())
+    }
+
+    fn provider(&self) -> String {
+        match (&self.actual_status, &self.status_msg) {
+            (Some(status), Some(message)) => format!("{status} ({message})"),
+            (Some(status), None) => status.clone(),
+            (None, Some(message)) => format!("no status ({message})"),
+            (None, None) => "no status".into(),
+        }
+    }
+
+    fn describe(&self) -> String {
+        let mut parts = vec![
+            if self.actual_status.is_some() || self.status_msg.is_some() {
+                format!("last provider status: {}", self.provider())
+            } else {
+                "no provider status seen".into()
+            },
+        ];
+        match (&self.endpoint, &self.ssh_error) {
+            (Some((endpoint, route)), Some(error)) => parts.push(format!(
+                "SSH to {endpoint} ({route}) failed: {error}, {} attempt(s)",
+                self.ssh_attempts
+            )),
+            (None, Some(error)) => parts.push(error.clone()),
+            _ => {}
+        }
+        if self.read_failures > 0 {
+            parts.push(format!(
+                "{} provider reads failed, last: {}",
+                self.read_failures,
+                self.read_error.as_deref().unwrap_or("unknown")
+            ));
+        }
+        parts.join("; ")
+    }
+
+    fn value(&self) -> Value {
+        let text = |value: &Option<String>| value.as_deref().map_or(Value::Null, Value::str);
+        let mut d = Dict::new();
+        d.insert("actual_status", text(&self.actual_status));
+        d.insert("status_msg", text(&self.status_msg));
+        let (endpoint, route) = match &self.endpoint {
+            Some((endpoint, route)) => (Value::str(endpoint), Value::str(*route)),
+            None => (Value::Null, Value::Null),
+        };
+        d.insert("ssh_endpoint", endpoint);
+        d.insert("ssh_route", route);
+        d.insert("ssh_error", text(&self.ssh_error));
+        d.insert("ssh_attempts", Value::Int(self.ssh_attempts));
+        d.insert("provider_read_failures", Value::Int(self.read_failures));
+        d.insert("provider_read_error", text(&self.read_error));
+        Value::Dict(d)
     }
 }
 

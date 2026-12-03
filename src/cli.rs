@@ -613,7 +613,7 @@ pub struct RunFlags {
     /// Lifetime ceiling including boot, upload and download (prompted in a terminal when unset)
     #[arg(long, value_name = "DURATION")]
     pub expire: Option<String>,
-    /// Readiness timeout in seconds (SSH, or Modal image build/pull and scheduling), not job runtime [default: 600; --mode vm and Modal: 1200]
+    /// Readiness timeout in seconds (SSH, or Modal image build/pull and scheduling), not job runtime [default: 600; --mode vm: 1800; Modal: 1200]
     #[arg(long, value_parser = positive_seconds)]
     pub timeout: Option<f64>,
     /// Override the container image (container mode only; a VM boots vm_image from config)

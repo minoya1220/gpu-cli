@@ -114,3 +114,86 @@ fn the_ssh_wait_ends_with_the_provider_message_on_a_launch_error() {
     assert!(clock.elapsed() < 1.0, "no waiting: {}", clock.elapsed());
     assert_eq!(runner.calls().len(), 1);
 }
+
+#[test]
+fn a_readiness_timeout_reports_the_last_status_ssh_endpoint_and_read_failures() {
+    let env = TestEnv::new();
+    let clock = crate::testing::FakeClock::now_real();
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = reads.clone();
+    let runner = FakeRunner::new(move |cmd| match cmd.program() {
+        "vastai" => match counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => testing::ok(
+                r#"[{"id":123,"actual_status":"loading","status_msg":"491bb8f50d39: Download complete"}]"#,
+            ),
+            // A slow provider read now and then must not end the wait or
+            // hide what was seen before it.
+            n if n % 3 == 1 => Err(crate::process::RunError::TimedOut),
+            _ => testing::ok(
+                r#"[{"id":123,"actual_status":"running","status_msg":"success, running docker.io/vastai/kvm:cuda-12.8.1-auto",
+                "image_uuid":"docker.io/vastai/kvm:cuda-12.8.1-auto","ssh_host":"ssh2.vast.ai","ssh_port":18736,
+                "public_ipaddr":"203.0.113.67","ports":{"22/tcp":[{"HostIp":"0.0.0.0","HostPort":"40055"}]}}]"#,
+            ),
+        },
+        "ssh" => Ok(crate::process::Output {
+            code: 255,
+            stdout: String::new(),
+            stderr: "ssh: connect to host 203.0.113.67 port 40055: Connection refused\n".into(),
+        }),
+        _ => panic!("{:?}", cmd.argv),
+    });
+    let ctx = env
+        .ctx()
+        .runner(&runner)
+        .clock(&clock)
+        .build()
+        .for_command(true);
+    let error = instance::wait_for_ssh(&ctx, "123", 120.0).unwrap_err();
+    assert_eq!(error.exit_code(), 14, "{}", error.text());
+    let text = error.text();
+    for part in [
+        "after 120s",
+        "provider status: running (success, running docker.io/vastai/kvm:cuda-12.8.1-auto)",
+        "SSH to 203.0.113.67:40055 (direct) failed: exit status 255: ssh: connect to host 203.0.113.67 port 40055: Connection refused",
+        "provider reads failed",
+        "Timed out running vastai",
+    ] {
+        assert!(text.contains(part), "missing {part:?} in {text}");
+    }
+    let snapshot = ctx.result_snapshot();
+    let readiness = snapshot.get("readiness").and_then(Value::as_dict).unwrap();
+    assert_eq!(readiness.get("actual_status"), Some(&Value::str("running")));
+    assert_eq!(
+        readiness.get("ssh_endpoint"),
+        Some(&Value::str("203.0.113.67:40055"))
+    );
+    assert_eq!(readiness.get("ssh_route"), Some(&Value::str("direct")));
+    assert!(matches!(readiness.get("ssh_attempts"), Some(Value::Int(n)) if *n > 1));
+    assert!(matches!(readiness.get("provider_read_failures"), Some(Value::Int(n)) if *n >= 1));
+    assert!(
+        reads.load(std::sync::atomic::Ordering::SeqCst) > 3,
+        "the wait went on after a failed read"
+    );
+}
+
+#[test]
+fn a_wait_that_never_reads_the_provider_says_so() {
+    let env = TestEnv::new();
+    let clock = crate::testing::FakeClock::now_real();
+    let runner = FakeRunner::new(|cmd| match cmd.program() {
+        "vastai" => Err(crate::process::RunError::TimedOut),
+        _ => panic!("{:?}", cmd.argv),
+    });
+    let ctx = env
+        .ctx()
+        .runner(&runner)
+        .clock(&clock)
+        .build()
+        .for_command(true);
+    let text = instance::wait_for_ssh(&ctx, "123", 60.0)
+        .unwrap_err()
+        .text()
+        .to_string();
+    assert!(text.contains("no provider status seen"), "{text}");
+    assert!(text.contains("provider reads failed"), "{text}");
+}

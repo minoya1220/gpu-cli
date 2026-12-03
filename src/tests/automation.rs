@@ -225,7 +225,7 @@ fn bounded_wait_reports_a_reason_and_post_create_timeout_keeps_id() {
         let error = object.get("error").unwrap().as_dict().unwrap();
         assert_eq!(error.get("code"), Some(&Value::str("wait_timeout")));
         assert!(crate::pyfmt::py_str(error.get("message").unwrap())
-            .contains("SSH probe exited with status 255"));
+            .contains("(proxy) failed: exit status 255"));
     }
 }
 

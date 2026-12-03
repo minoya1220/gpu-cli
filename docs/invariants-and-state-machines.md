@@ -679,9 +679,11 @@ which holds because gpu keeps the rented price at or under `--max-price`
 
 ### INV-M7: one MCP launch's attempts bill at most its reservation
 
-**Held.** `run_job` reserves the price it will rent at (the cheapest offer
-matching its filters, or the named offer's) times the lifetime, and starts gpu
-with that price as `--max-price`. gpu's retries run one after another, each
+**Held.** `run_job` reserves the most it may rent at per hour (the price of
+the third cheapest offer matching its filters, or of the dearest when fewer
+match, so each of gpu's two retries has another machine under it; or the
+named offer's price) times the lifetime, and starts gpu with that price as
+`--max-price` and `--retries 2`. gpu's retries run one after another, each
 after the previous instance's destroy is confirmed, under the deadline set when
 the launch began, and every retry searches under the same `--max-price`. So the
 attempts' billed times add up to at most the lifetime, each at most the
@@ -690,8 +692,10 @@ reserved price. `every_instance_ends_destroyed_or_owed_and_the_command_runs_at_m
 price caps that every created instance rented at most `--max-price` and that
 together they billed at most `--max-price` × lifetime, counting an instance
 still live as billing until the deadline. On the server,
-`test_a_retried_launch_never_counts_more_than_its_reservation` checks that the
-ledger never counts more than the reservation for such a launch, and
+`test_a_retried_launch_never_counts_more_than_its_reservation` checks over
+random offer lists that the reserved price is the third cheapest (or dearest)
+listed and that the ledger never counts more than the reservation for such a
+launch, and
 `_check_reservation` (`mcp/src/gpu_mcp/tools.py`) checks every launch's
 reported attempts: if gpu reports a price above the reservation's, the most
 the launch can bill is counted in full and the result carries a warning.

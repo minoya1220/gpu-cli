@@ -86,8 +86,9 @@ def test_a_failed_launch_that_created_an_instance_holds_its_rented_price(tools, 
 
 # --- INV-M7: one launch's attempts bill at most its reservation -------------
 #
-# run_job reserves the offer's price times the lifetime and launches gpu with
-# that price as --max-price. gpu's retries run one after another under the
+# run_job reserves the price of the third cheapest matching offer (the
+# dearest when fewer match) times the lifetime and launches gpu with that
+# price as --max-price. gpu's retries run one after another under the
 # launch's one deadline (checked on the gpu side in
 # src/run/tests/retry_property.rs), so whatever its hosts do, the attempts'
 # bills fit in the reservation, and the ledger never counts more.
@@ -96,11 +97,13 @@ attempt = st.tuples(st.floats(0.01, 1.0), st.integers(0, 3600))  # share of the 
 
 
 @settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
-@given(rate=st.floats(0.05, 1.0), minutes=st.integers(11, 240), failed=st.lists(attempt, max_size=3),
+@given(prices=st.lists(st.floats(0.05, 1.0), min_size=1, max_size=5), minutes=st.integers(11, 240), failed=st.lists(attempt, max_size=3),
        final_share=st.floats(0.01, 1.0), ok=st.booleans())
 def test_a_retried_launch_never_counts_more_than_its_reservation(
-        fake_gpu, config, rate, minutes, failed, final_share, ok):
+        fake_gpu, config, prices, minutes, failed, final_share, ok):
     seconds = minutes * 60
+    prices = sorted(prices)
+    rate = prices[min(2, len(prices) - 1)]
     failed = [(rate * share, billed) for share, billed in failed]
     # Failed attempts run one after another inside the lifetime.
     used, kept = 0, []
@@ -115,7 +118,7 @@ def test_a_retried_launch_never_counts_more_than_its_reservation(
     attempts.append({"machine_id": 99, "offer_id": 99, "id": "99", "price_per_hour": final_rate,
                      "phase": "started" if ok else "uploading", "error": None if ok else "error",
                      "billed_seconds": None, "cost": None, "job_id": "job-1" if ok else None})
-    fake_gpu.offers(rate)
+    fake_gpu.offers(*prices)
     if ok:
         fake_gpu.reply("job start", {"job_id": "job-1", "id": "99", "created": True, "phase": "started",
                                      "price_per_hour": final_rate, "attempts": attempts})
@@ -132,6 +135,8 @@ def test_a_retried_launch_never_counts_more_than_its_reservation(
         except ToolError as exc:
             assert not ok and "Cleanup unverified" in str(exc) and "above the reserved" not in str(exc)
         assert tools.ledger.spent("owner") <= reserved + 1e-9
+        start = [c for c in fake_gpu.calls() if c["argv"][1:3] == ["job", "start"]][-1]
+        assert f"--max-price={rate!r}" in start["argv"] and rate <= config.caps.max_price_per_hour
         if ok:
             # The job's own bill, once destroyed at the deadline.
             tools.ledger.bill("owner", "job-1", final_rate * (seconds - used) / 3600)

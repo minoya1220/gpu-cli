@@ -1,10 +1,12 @@
 """Per-caller daily spend cap: estimated cost of each launch in the last 24 hours.
 
-Each launch reserves the hourly price it will rent at (the cheapest offer
-matching its filters, or the offer it names) times its lifetime before the gpu
-process starts. gpu launches with that price as its --max-price, so no
-attempt, retries included, rents dearer; and its attempts run one after
-another under one deadline, so together they bill at most the reservation.
+Each launch reserves the most it may rent at per hour (the price of the third
+cheapest offer matching its filters, so each of gpu's two retries has another
+machine under it, or the price of the offer it names) times its lifetime
+before the gpu process starts. gpu launches with that price as its
+--max-price, so no attempt, retries included, rents dearer; and its attempts
+run one after another under one deadline, so together they bill at most the
+reservation.
 Once the job runs, the reservation becomes the rented price times its
 lifetime. When its instance is destroyed, wherever the
 server sees that, the launch is billed: the rented price times the time the

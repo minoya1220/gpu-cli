@@ -48,6 +48,11 @@ OFFERS_DEFAULT = 10
 OFFERS_MAX = 25
 # How far down the price-sorted search run_job looks for a named offer.
 NAMED_OFFER_SEARCH = 200
+# The times gpu retries a launch on another machine when the host fails before
+# the job starts (gpu's own default). run_job passes it explicitly and reserves
+# at the price of the (RETRIES + 1)-th cheapest match, so each retry still has
+# a machine under the price it may rent at.
+RETRIES = 2
 RESERVED_TOP = {"gpu-runs", ".git"}
 
 
@@ -65,7 +70,7 @@ def refuse(message: str) -> ToolError:
 
 @dataclass(frozen=True)
 class Reservation:
-    """What one launch holds in the daily ledger: the hourly price it rents at
+    """What one launch holds in the daily ledger: the most it rents at per hour
     times its lifetime.
 
     gpu launches with `rate` as its --max-price and keeps one deadline across
@@ -280,8 +285,11 @@ class GpuTools:
         rest = [f"--expire={expire}", f"--owner={owner}", f"--source-repo={source_repo}",
                 f"--ref={ref}", f"--outputs={outputs}"]
         if offer_id is not None:
-            # gpu checks the offer against every filter, the price cap included.
+            # gpu checks the offer against every filter, the price cap included,
+            # and never retries a named offer on another machine.
             rest.append(f"--offer={offer_id}")
+        else:
+            rest.append(f"--retries={RETRIES}")
         if setup is not None and no_setup:
             raise refuse("Pass setup or no_setup, not both.")
         if setup is not None:
@@ -298,7 +306,10 @@ class GpuTools:
             rest.append(f"--include={path}")
 
         rate = await self._rental_price(_filters(gpu_name, num_gpus, price, disk, min_gpu_ram), price, offer_id)
-        # gpu rents at most the reserved price on every attempt, retries included.
+        # gpu rents at most the reserved price on every attempt, retries included,
+        # and that price is never above the caller's or the server's cap.
+        if not 0 < rate <= price <= self.config.caps.max_price_per_hour:
+            raise ToolError(f"Internal error: the rental price {rate!r}/hr is not under the caps.")
         args = ["job", "start", "--yes", *_filters(gpu_name, num_gpus, rate, disk, min_gpu_ram), *rest]
         await self.sweep_work()
         try:
@@ -333,11 +344,13 @@ class GpuTools:
         return result
 
     async def _rental_price(self, filters: list[str], cap: float, offer: int | None) -> float:
-        """The hourly price run_job will rent at: the named offer's, or else the
-        cheapest offer matching `filters` (whose price cap is `cap`), from the
-        search search_offers runs.
-        Refused when nothing matches or the price is not one gpu may rent at."""
-        limit = 1 if offer is None else NAMED_OFFER_SEARCH
+        """The most run_job will rent at per hour, from the search search_offers
+        runs with `filters` (whose price cap is `cap`): the named offer's price,
+        or else the price of the (RETRIES + 1)-th cheapest match, or of the
+        dearest when fewer match. gpu takes the cheapest offer under this price
+        first, and a retry that skips a failed machine finds another under it.
+        Refused when nothing matches or a price is not one gpu may rent at."""
+        limit = RETRIES + 1 if offer is None else NAMED_OFFER_SEARCH
         res = await self._gpu(["offers", "--provider=vast", *filters, "--sort=price", f"--limit={limit}"])
         if res.code in (NO_CAPACITY, OVER_MAX_PRICE):
             raise refuse(res.error)
@@ -351,11 +364,13 @@ class GpuTools:
                              "Call search_offers for current ones.")
         if not listed:
             raise refuse("No matching Vast offers.")
-        rate = listed[0].get("price_per_hour")
-        if not _price(rate) or not 0 < rate <= cap:
-            raise refuse(f"Refused: gpu listed offer {listed[0].get('id')} at a price of {rate!r} per hour, "
-                         f"which is not a positive number at or under ${cap}/hr.")
-        return float(rate)
+        listed = listed[:1] if offer is not None else listed[:RETRIES + 1]
+        for o in listed:
+            rate = o.get("price_per_hour")
+            if not _price(rate) or not 0 < rate <= cap:
+                raise refuse(f"Refused: gpu listed offer {o.get('id')} at a price of {rate!r} per hour, "
+                             f"which is not a positive number at or under ${cap}/hr.")
+        return float(max(o["price_per_hour"] for o in listed))
 
     async def sweep_work(self) -> None:
         """Remove launch folders older than the retention whose jobs have all ended."""

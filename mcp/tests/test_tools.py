@@ -51,11 +51,11 @@ def test_run_job_maps_arguments_and_keeps_secrets_out(tools, fake_gpu, config):
     assert "results_dir" not in result and "outputs_dir" not in result
     search, c = fake_gpu.calls()
     assert "--max-price=0.8" in search["argv"]
-    # The cheapest match rents at $0.50/hr, so that is gpu's price cap.
+    # The only match rents at $0.50/hr, so that is gpu's price cap.
     assert c["argv"] == [
         "--json", "job", "start", "--yes", "--gpu=RTX 4090", "--num-gpus=1", "--max-price=0.5",
         "--disk=40", "--expire=2h", "--owner=owner", "--source-repo=acme/widgets", "--ref=my-branch",
-        "--outputs=outputs", "--setup=pip install -e .", "--include=scripts/job.sh",
+        "--outputs=outputs", "--retries=2", "--setup=pip install -e .", "--include=scripts/job.sh",
         "--", "python", "train.py",
     ]
     workdir = config.data_dir / "work"
@@ -588,6 +588,8 @@ def test_run_job_passes_an_offer_through_with_every_cap(tools, fake_gpu, config)
     assert argv[:9] == ["--json", "job", "start", "--yes", "--gpu=RTX 4090", "--num-gpus=1",
                         "--max-price=0.35", "--min-gpu-ram=20", "--expire=2h"]
     assert "--offer=987" in argv and argv.index("--offer=987") < argv.index("--")
+    # gpu never retries a named offer, so run_job asks for no retries with one.
+    assert not any(a.startswith("--retries") for a in argv)
     # The caps still refuse before gpu runs, offer or not.
     for change, message in [({"max_price": 1.5}, "over the server cap"),
                             ({"expire": "5h"}, "over the server cap"),
@@ -618,28 +620,76 @@ def test_an_offer_gpu_refuses_gives_the_reservation_back(tools, fake_gpu):
 
 # Reserving at the rental price ----------------------------------------------
 #
-# A launch reserves the hourly price it will actually rent at (the cheapest
-# matching offer, or the named one) times its lifetime, and gpu may rent no
-# dearer than that on any attempt.
+# A launch reserves the most it may rent at per hour (the price of the third
+# cheapest matching offer, so each of gpu's two retries has a machine left
+# under it, or the named offer's price) times its lifetime, and gpu may rent
+# no dearer than that on any attempt.
 
 
 def entries(tools, caller="owner"):
     return json.loads(tools.ledger.path.read_text())[caller]
 
 
-def test_run_job_reserves_the_cheapest_offers_price_times_the_lifetime(tools, fake_gpu):
+def test_run_job_reserves_the_third_cheapest_offers_price_times_the_lifetime(tools, fake_gpu):
     started(fake_gpu, rate=0.09)
-    fake_gpu.offers(0.09, 0.11)
+    fake_gpu.offers(0.09, 0.091, 0.092)
     call(tools, "run_job", **RUN, min_gpu_ram=15)
     search, start = fake_gpu.calls()
-    # The same filters run_job passes to gpu, at the caller's price cap.
+    # The same filters run_job passes to gpu, at the caller's price cap, down
+    # to one offer per attempt: the first and gpu's two retries.
     assert search["argv"] == ["--json", "offers", "--provider=vast", "--gpu=RTX 4090", "--num-gpus=1",
-                              "--max-price=1.0", "--min-gpu-ram=15", "--sort=price", "--limit=1"]
-    # $0.09/hr for 2 h, not the $1/hr cap's $2.00.
+                              "--max-price=1.0", "--min-gpu-ram=15", "--sort=price", "--limit=3"]
+    # $0.092/hr for 2 h, not the $1/hr cap's $2.00.
     [entry] = entries(tools)
-    assert entry["estimate"] == pytest.approx(0.09 * 2)
-    # gpu may rent no dearer than the reserved price, on the first attempt or a retry.
-    assert "--max-price=0.09" in start["argv"] and "--max-price=1.0" not in start["argv"]
+    assert entry["estimate"] == pytest.approx(0.092 * 2)
+    # gpu may rent no dearer than the reserved price, on the first attempt or a
+    # retry, and retries twice: once per offer under that price after the first.
+    assert "--max-price=0.092" in start["argv"] and "--max-price=1.0" not in start["argv"]
+    assert "--retries=2" in start["argv"]
+
+
+@pytest.mark.parametrize("prices, rate", [((0.09,), 0.09), ((0.09, 0.1), 0.1)])
+def test_with_fewer_matches_than_attempts_run_job_reserves_the_dearest(tools, fake_gpu, prices, rate):
+    started(fake_gpu, rate=0.09)
+    fake_gpu.offers(*prices)
+    call(tools, "run_job", **RUN)
+    [entry] = entries(tools)
+    assert entry["estimate"] == pytest.approx(rate * 2)
+    assert f"--max-price={rate!r}" in starts(fake_gpu)[0]["argv"]
+
+
+def test_a_retry_after_a_failed_host_rents_another_machine_under_the_reservation(tools, fake_gpu):
+    # The cheapest host never boots. Reserving at its own $0.09/hr would leave
+    # gpu no other machine to retry on; at the third cheapest, the second
+    # cheapest is still under --max-price and the launch runs there.
+    fake_gpu.offers(0.09, 0.0905, 0.091)
+    failed = {**FAILED_ATTEMPT, "price_per_hour": 0.09, "billed_seconds": 600, "cost": 0.09 * 600 / 3600}
+    final = {**failed, "machine_id": 12, "offer_id": 2, "id": "1002", "price_per_hour": 0.0905,
+             "phase": "started", "error": None, "billed_seconds": None, "cost": None, "job_id": "job-1"}
+    fake_gpu.reply("job start", {**job("job-1"), "price_per_hour": 0.0905, "phase": "started",
+                                 "created": True, "attempts": [failed, final]})
+    result = call(tools, "run_job", **RUN)
+    assert "warning" not in result and len(result["attempts"]) == 2
+    assert "--max-price=0.091" in starts(fake_gpu)[0]["argv"]
+    reserved = 0.091 * 2
+    assert sum(e["estimate"] for e in entries(tools)) <= reserved + 1e-9
+    # gpu's record once the instance is destroyed at the deadline.
+    tools.ledger.bill("owner", "job-1", 0.0905 * 6600 / 3600)
+    assert tools.ledger.spent("owner") <= reserved + 1e-9
+
+
+def test_the_headroom_never_passes_the_callers_price_cap(tools, fake_gpu):
+    # gpu lists only offers under the caller's max_price, so the reserved
+    # price is at most that cap however many offers there are.
+    started(fake_gpu, rate=0.3)
+    fake_gpu.offers(0.3, 0.4, 0.5)
+    call(tools, "run_job", **RUN, max_price=0.5)
+    search, start = fake_gpu.calls()
+    assert "--max-price=0.5" in search["argv"] and "--max-price=0.5" in start["argv"]
+    fake_gpu.offers(0.3, 0.4, 0.6)
+    with pytest.raises(ToolError, match="at or under \\$0.5/hr"):
+        call(tools, "run_job", **RUN, max_price=0.5)
+    assert len(starts(fake_gpu)) == 1
 
 
 def test_a_named_offer_reserves_at_that_offers_price(tools, fake_gpu):
@@ -647,7 +697,8 @@ def test_a_named_offer_reserves_at_that_offers_price(tools, fake_gpu):
     fake_gpu.offers(0.09, 0.12, ids=[5, 987])
     call(tools, "run_job", **RUN, offer=987)
     search, start = fake_gpu.calls()
-    assert search["argv"][1] == "offers" and "--limit=1" not in search["argv"]
+    assert search["argv"][1] == "offers" and "--limit=200" in search["argv"]
+    # Only the named offer's price: gpu does not retry a named offer.
     [entry] = entries(tools)
     assert entry["estimate"] == pytest.approx(0.12 * 2)
     assert "--max-price=0.12" in start["argv"] and "--offer=987" in start["argv"]

@@ -363,3 +363,97 @@ fn test_up_offers_editor_on_success() {
         assert_eq!(ctx.ui.remaining(), 0);
     }
 }
+
+/// A running instance as `vastai show instances --raw` lists it: proxy SSH
+/// on `ssh_host:ssh_port`, direct SSH on `public_ipaddr` and the host port
+/// mapped to 22 (fields from a live Vast VM, with documentation addresses).
+fn listed(image: &str, ports: &str) -> Dict {
+    crate::testing::dict(&format!(
+        r#"{{"id": 63823488, "actual_status": "running", "image_uuid": "{image}",
+        "image_runtype": "ssh_direc ssh_proxy", "ssh_host": "ssh2.vast.ai", "ssh_port": 18736,
+        "public_ipaddr": "203.0.113.67", "ports": {ports}}}"#
+    ))
+}
+
+const DIRECT_22: &str = r#"{"22/tcp": [{"HostIp": "0.0.0.0", "HostPort": "40055"}, {"HostIp": "::", "HostPort": "40055"}]}"#;
+
+fn alias_endpoint(env: &crate::ctx::Env) -> (String, String) {
+    let text = read(&env.home().join(".ssh/vst_config"));
+    let value = |key: &str| {
+        text.lines()
+            .find_map(|l| l.trim().strip_prefix(&format!("{key} ")).map(String::from))
+            .unwrap()
+    };
+    (value("HostName"), value("Port"))
+}
+
+#[test]
+fn test_a_vm_alias_uses_the_direct_endpoint_vast_ssh_url_names() {
+    for image in [
+        "docker.io/vastai/kvm:cuda-12.8.1-auto",
+        "vastai/kvm:ubuntu_cli_22.04-2025-11-21",
+        "docker.io/vastai/kvm@sha256:0123",
+    ] {
+        let t = TestEnv::new();
+        let env = t.env();
+        assert_eq!(
+            update_host(&env, &listed(image, DIRECT_22)).unwrap(),
+            "vast-63823488"
+        );
+        assert_eq!(
+            alias_endpoint(&env),
+            ("203.0.113.67".into(), "40055".into()),
+            "{image}"
+        );
+    }
+}
+
+#[test]
+fn test_a_container_alias_keeps_the_proxy_even_with_a_direct_port() {
+    for image in [
+        "vastai/base-image:@vastai-automatic-tag",
+        "docker.io/acme/kvm:latest",
+        "vastai/kvmx:1",
+    ] {
+        let t = TestEnv::new();
+        let env = t.env();
+        update_host(&env, &listed(image, DIRECT_22)).unwrap();
+        assert_eq!(
+            alias_endpoint(&env),
+            ("ssh2.vast.ai".into(), "18736".into()),
+            "{image}"
+        );
+    }
+}
+
+#[test]
+fn test_a_vm_without_a_usable_direct_endpoint_is_not_ready_yet() {
+    let t = TestEnv::new();
+    let env = t.env();
+    let vm = "docker.io/vastai/kvm:cuda-12.8.1-auto";
+    for ports in [
+        "{}",
+        "null",
+        r#"{"22/tcp": []}"#,
+        r#"{"22/tcp": [{"HostIp": "0.0.0.0", "HostPort": "0"}]}"#,
+        r#"{"22/tcp": [{"HostIp": "0.0.0.0", "HostPort": "22; rm -rf /"}]}"#,
+    ] {
+        assert!(
+            matches!(
+                update_host(&env, &listed(vm, ports)),
+                Err(crate::vast::ssh_config::HostError::NotReady(_))
+            ),
+            "{ports}"
+        );
+    }
+    let mut bad_ip = listed(vm, DIRECT_22);
+    bad_ip.insert(
+        "public_ipaddr",
+        Value::str("203.0.113.67\nProxyCommand evil"),
+    );
+    assert!(matches!(
+        update_host(&env, &bad_ip),
+        Err(crate::vast::ssh_config::HostError::NotReady(_))
+    ));
+    assert!(!env.home().join(".ssh/vst_config").exists());
+}

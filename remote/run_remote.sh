@@ -112,8 +112,11 @@ task() {
     if [ "${WAIT_FOR_STARTUP:-1}" = 1 ] && [ ! -e "$HOME/.works" ]; then
         printf 'Waiting for instance startup to finish.\n'
         while [ ! -e "$HOME/.works" ]; do
-            if [ "$(cat /workspace/.gpu-setup 2>/dev/null)" = failed ]; then
-                echo 'Instance startup failed.' >&2; exit 1
+            if [ "$(cat "${GPU_SETUP_MARKER:-/workspace/.gpu-setup}" 2>/dev/null)" = failed ]; then
+                echo 'Instance startup failed.' >&2
+                # A VM's startup logs here (Vast shows no onstart log for VMs).
+                tail -n 20 "$HOME/gpu-onstart.log" 2>/dev/null >&2
+                exit 1
             fi
             sleep 1
         done

@@ -206,7 +206,7 @@ fn vm_job_startup_fits_the_onstart_limit_with_its_guard() {
 #[test]
 fn vm_job_startup_publishes_done_when_the_profiler_is_already_installed() {
     let env = TestEnv::new();
-    for tool in ["ncu", "uv"] {
+    for tool in ["ncu", "nvcc", "g++", "curl", "uv"] {
         env.executable(tool, "#!/bin/sh\nexit 0\n");
     }
     for tool in ["wget", "dpkg", "apt", "entrypoint.sh"] {
@@ -243,4 +243,71 @@ fn vm_job_startup_records_a_failed_profiler_install_and_never_claims_ready() {
         "failed\n"
     );
     assert!(!env.home.join(".works").exists());
+}
+
+#[test]
+fn vm_startup_finds_the_images_own_profiler_off_path_and_installs_nothing() {
+    let env = TestEnv::new();
+    let opt = env.root.join("opt-nvidia");
+    let cuda = env.root.join("cuda-12.8");
+    std::fs::create_dir_all(opt.join("nsight-compute/2025.4.0")).unwrap();
+    std::fs::create_dir_all(cuda.join("bin")).unwrap();
+    for path in [
+        opt.join("nsight-compute/2025.4.0/ncu"),
+        cuda.join("bin/nvcc"),
+    ] {
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+    }
+    for tool in ["g++", "curl", "uv"] {
+        env.executable(tool, "#!/bin/sh\nexit 0\n");
+    }
+    for tool in ["wget", "dpkg", "apt-get"] {
+        env.executable(tool, "#!/bin/sh\ntouch \"$MARKER\"\nexit 0\n");
+    }
+    for script in [
+        vm_job_startup(&env),
+        startup_script(&Repo::NoRepo, "vm", &config::defaults(), None)
+            .unwrap()
+            .replace("/workspace", &env.root.join("workspace").to_string_lossy())
+            .replace("/root", &env.home.to_string_lossy())
+            .replace("source /etc/environment", "source /dev/null"),
+    ] {
+        let script = script
+            .replace("/opt/nvidia", &opt.to_string_lossy())
+            .replace("/usr/local/cuda-12.8", &cuda.to_string_lossy());
+        let _ = std::fs::remove_file(env.home.join(".works"));
+        let output = execute(&env, &script);
+        let log = std::fs::read_to_string(env.home.join("gpu-onstart.log")).unwrap_or_default();
+        assert!(output.status.success(), "{output:?}\n{log}");
+        assert!(
+            !env.root.join("installed").exists(),
+            "nothing installed: {log}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(env.root.join("workspace/.gpu-setup")).unwrap(),
+            "done\n"
+        );
+        assert!(env.home.join(".works").exists());
+    }
+}
+
+#[test]
+fn a_failed_vm_startup_logs_the_command_that_failed() {
+    let env = TestEnv::new();
+    checksum_tool(&env);
+    env.executable("uv", "#!/bin/sh\nexit 0\n");
+    env.executable(
+        "wget",
+        "#!/bin/sh\nprintf corrupt >cuda-keyring_1.1-1_all.deb\n",
+    );
+    let output = execute(&env, &vm_job_startup(&env));
+    assert!(!output.status.success());
+    let log = std::fs::read_to_string(env.home.join("gpu-onstart.log")).unwrap();
+    assert!(log.contains("gpu onstart failed at: "), "{log}");
+    assert!(
+        log.contains("FAILED"),
+        "the checksum failure itself is logged: {log}"
+    );
 }

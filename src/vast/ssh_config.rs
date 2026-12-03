@@ -119,21 +119,61 @@ impl From<HostError> for Error {
     }
 }
 
+/// Whether a listed instance is a Vast VM: Vast boots VMs only from its
+/// `vastai/kvm` images, under any tag or digest.
+pub(crate) fn is_vm(instance: &Dict) -> bool {
+    let Some(Value::Str(image)) = instance.get("image_uuid") else {
+        return false;
+    };
+    let image = image.strip_prefix("docker.io/").unwrap_or(image);
+    let repository = image.split(['@', ':']).next().unwrap_or("");
+    repository == "vastai/kvm"
+}
+
+/// The SSH host and port to reach `instance`, as `vastai ssh-url` names them.
+/// A container answers on Vast's proxy (`ssh_host:ssh_port`). A VM does not:
+/// it answers only directly, on `public_ipaddr` and the host port Vast maps
+/// to its port 22.
+fn endpoint(instance: &Dict) -> (Option<String>, String) {
+    if !is_vm(instance) {
+        let host = match instance.get("ssh_host") {
+            Some(Value::Str(host)) => Some(host.clone()),
+            _ => None,
+        };
+        return (
+            host,
+            py_str(instance.get("ssh_port").unwrap_or(&Value::Null)),
+        );
+    }
+    let host = match instance.get("public_ipaddr") {
+        Some(Value::Str(address)) => Some(address.trim().to_string()),
+        _ => None,
+    };
+    let port = instance
+        .get("ports")
+        .and_then(Value::as_dict)
+        .and_then(|ports| ports.get("22/tcp"))
+        .and_then(Value::as_list)
+        .and_then(|mappings| mappings.first())
+        .and_then(Value::as_dict)
+        .and_then(|mapping| mapping.get("HostPort"))
+        .map(py_str)
+        .unwrap_or_default();
+    (host, port)
+}
+
 /// Write the instance's managed alias.
 pub fn update_host(env: &Env, instance: &Dict) -> std::result::Result<String, HostError> {
     let instance_id = py_str(instance.get("id").ok_or_else(|| Error::key("id"))?);
     if !is_digits(&instance_id) {
         return Err(Error::msg("Invalid instance ID for SSH host").into());
     }
-    let host = match instance.get("ssh_host") {
-        Some(Value::Str(host)) if HOST.is_match(host) => host.clone(),
-        _ => {
-            return Err(HostError::NotReady(format!(
-                "Instance {instance_id} has no usable SSH host yet"
-            )))
-        }
+    let (host, port) = endpoint(instance);
+    let Some(host) = host.filter(|host| HOST.is_match(host)) else {
+        return Err(HostError::NotReady(format!(
+            "Instance {instance_id} has no usable SSH host yet"
+        )));
     };
-    let port = py_str(instance.get("ssh_port").unwrap_or(&Value::Null));
     if !is_digits(&port) || !port.parse::<u64>().is_ok_and(|p| (1..=65535).contains(&p)) {
         return Err(HostError::NotReady(format!(
             "Instance {instance_id} has no usable SSH port yet"

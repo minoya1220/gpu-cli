@@ -84,21 +84,32 @@ fn preamble(deadline: Option<Timestamp>) -> Vec<String> {
 /// added to PATH for workspace shells and for every VM job.
 pub const VM_TOOL_PATH: &str = "/opt/nvidia/nsight-compute/2025.4.0:/usr/local/cuda-12.8/bin";
 
-/// VM tooling that `gpu up --mode vm` and VM jobs share: Nsight Compute and
-/// the CUDA compiler unless the image already has `ncu`, their PATH, and uv.
-/// Jobs run as root, so the driver's default of allowing GPU performance
-/// counters to admin users only needs no change.
+/// Where a VM's startup writes its output: Vast shows no onstart log for a
+/// VM, so a failed setup is diagnosed from this file over SSH.
+pub const VM_ONSTART_LOG: &str = "/root/gpu-onstart.log";
+
+/// VM tooling that `gpu up --mode vm` and VM jobs share: Nsight Compute, the
+/// CUDA 12.8 compiler and a host C++ compiler, their PATH, and uv. The default
+/// `vm_image` (`vastai/kvm:cuda-12.8.1-auto`) ships `ncu` and `nvcc` in these
+/// directories but not on PATH, so PATH comes first and the apt install runs
+/// only for a tool still missing, waiting for the dpkg lock a fresh VM's
+/// unattended upgrades may hold. Jobs run as root, so the driver's default
+/// of allowing GPU performance counters to admin users only needs no change.
 fn vm_tools() -> Vec<String> {
     vec![
-        "if ! command -v ncu >/dev/null 2>&1; then cd /tmp; wget -q --timeout=120 \
+        format!("exec >>{VM_ONSTART_LOG} 2>&1"),
+        r#"trap 'echo "gpu onstart failed at: $BASH_COMMAND" >&2' ERR"#.to_string(),
+        format!("export PATH=$PATH:{VM_TOOL_PATH}"),
+        "if ! (command -v ncu && command -v nvcc && command -v g++ && command -v curl) >/dev/null 2>&1; then \
+            cd /tmp; wget -q --timeout=120 \
             https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb; \
             echo 'd93190d50b98ad4699ff40f4f7af50f16a76dac3bb8da1eaaf366d47898ff8df  cuda-keyring_1.1-1_all.deb' | \
-            sha256sum -c -; dpkg -i cuda-keyring_1.1-1_all.deb; apt update || true; apt install -y gh git curl \
-            build-essential nsight-compute-2025.4.0 cuda-nvcc-12-8; fi".to_string(),
+            sha256sum -c -; dpkg -i cuda-keyring_1.1-1_all.deb; apt-get -o DPkg::Lock::Timeout=600 update || true; \
+            apt-get -o DPkg::Lock::Timeout=600 install -y gh git curl build-essential nsight-compute-2025.4.0 \
+            cuda-nvcc-12-8; fi".to_string(),
         format!("grep -q nsight-compute /root/.bashrc || cat >> /root/.bashrc <<'EOF'\nexport \
             PATH=$PATH:{VM_TOOL_PATH}\nexport \
             LD_LIBRARY_PATH=${{LD_LIBRARY_PATH:-}}:/usr/local/cuda-12.8/lib64\nexport PATH=\"/root/.local/bin:$PATH\"\nEOF"),
-        format!("export PATH=$PATH:{VM_TOOL_PATH}"),
         UV_INSTALL.to_string(),
     ]
 }

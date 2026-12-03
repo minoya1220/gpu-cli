@@ -99,6 +99,20 @@ check grep -q ':/opt/vm-tools$' "$TMP/work/vmpath/setup-path"
 check grep -q ':/opt/vm-tools$' "$TMP/work/vmpath/job-path"
 passed=$((passed+1))
 
+# A failed startup ends the job before its command, with the VM startup log.
+mkdir -p "$TMP/marker"
+printf 'failed\n' >"$TMP/marker/setup"
+printf 'gpu onstart failed at: apt-get install\n' >"$HOME/gpu-onstart.log"
+EXTRA_CONFIG="GPU_SETUP_MARKER=$TMP/marker/setup" launch badstart 'echo ran'
+status=$(wait_done badstart)
+check test "$(printf '%s' "$status" | cut -f2)" = 1
+check grep -Fxq 'Instance startup failed.' "$TMP/state/badstart/log"
+check grep -Fq 'gpu onstart failed at: apt-get install' "$TMP/state/badstart/log"
+check test "$(grep -c '^ran$' "$TMP/state/badstart/log")" = 0
+unset EXTRA_CONFIG
+rm -f "$HOME/gpu-onstart.log"
+passed=$((passed+1))
+
 # Setup waits for onstart (uv install) to finish, bounded by the job deadline.
 launch notready 'echo ran'
 wait_startup_log notready

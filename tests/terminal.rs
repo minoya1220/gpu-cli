@@ -340,7 +340,7 @@ fn test_keyboard_dry_run_launch_after_going_back() {
     let output = term.output_text();
     assert!(output.contains("DRY RUN: no instance created"));
     assert!(output.contains("\"100\"") && output.contains("/workspace/other-repo"));
-    assert!(output.contains("\"docker.io/vastai/kvm\""));
+    assert!(output.contains("\"docker.io/vastai/kvm:cuda-12.8.1-auto\""));
     assert_eq!(sorted_tools(&sandbox), ["gh", "vastai", "vastai", "vastai"]);
 }
 

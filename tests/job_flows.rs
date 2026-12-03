@@ -775,7 +775,7 @@ fn a_vm_job_rents_a_vm_and_keeps_the_whole_job_flow() {
         .unwrap();
     assert!(search.contains(" vms_enabled=true"), "{search}");
     assert!(
-        calls.contains(" --image docker.io/vastai/kvm --disk 130 "),
+        calls.contains(" --image docker.io/vastai/kvm:cuda-12.8.1-auto --disk 130 "),
         "{calls}"
     );
     // The record keeps the mode for every later command.
@@ -884,7 +884,10 @@ fn run_and_job_start_dry_runs_show_the_vm_request() {
             let at = request.iter().position(|w| w == &Value::str(flag)).unwrap();
             request[at + 1].clone()
         };
-        assert_eq!(after("--image"), Value::str("docker.io/vastai/kvm"));
+        assert_eq!(
+            after("--image"),
+            Value::str("docker.io/vastai/kvm:cuda-12.8.1-auto")
+        );
         assert_eq!(after("--disk"), Value::str("130"));
         assert!(!request.contains(&Value::str("--env")));
     }

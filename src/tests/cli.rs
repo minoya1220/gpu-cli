@@ -173,7 +173,7 @@ fn test_launch_request_exact_image_env_script_and_offer() {
             "instance",
             "123",
             "--image",
-            "docker.io/vastai/kvm",
+            "docker.io/vastai/kvm:cuda-12.8.1-auto",
             "--disk",
             "130"
         ]

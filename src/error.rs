@@ -20,6 +20,9 @@ pub enum ExitCode {
     InstanceLost = 18,
     CleanupUnverified = 19,
     CommandTimeout = 20,
+    /// The provider reported a definite launch error (an image it cannot
+    /// pull, a container or VM it cannot create): the instance never runs.
+    LaunchFailed = 21,
 }
 
 impl ExitCode {
@@ -36,6 +39,7 @@ impl ExitCode {
             Self::InstanceLost => "instance_lost",
             Self::CleanupUnverified => "cleanup_unverified",
             Self::CommandTimeout => "command_timeout",
+            Self::LaunchFailed => "launch_failed",
         }
     }
 }
@@ -55,6 +59,7 @@ pub(crate) fn help_codes(run: bool) -> String {
         InstanceLost,
         CleanupUnverified,
         CommandTimeout,
+        LaunchFailed,
     ];
     codes
         .into_iter()
@@ -73,6 +78,7 @@ pub(crate) fn help_codes(run: bool) -> String {
                 CleanupUnverified => "cleanup unverified",
                 CommandTimeout if run => "helper timeout",
                 CommandTimeout => "command timeout",
+                LaunchFailed => "launch failed",
             };
             format!("{} {label}", code as i32)
         })

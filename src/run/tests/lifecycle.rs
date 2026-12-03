@@ -28,6 +28,8 @@ enum End {
     DownloadFailure,
     WaitTimeout,
     WaitTimeoutCleanupFailure,
+    /// Vast reports a definite launch error while the instance loads.
+    LaunchError,
 }
 
 fn flow(end: End) -> (i32, Value, String, Vec<Cmd>) {
@@ -77,6 +79,10 @@ fn flow_with_statuses(
                         testing::ok("[]")
                     } else if matches!(end, End::WaitTimeout | End::WaitTimeoutCleanupFailure) {
                         testing::ok(r#"[{"id":123,"actual_status":"loading"}]"#)
+                    } else if matches!(end, End::LaunchError) {
+                        testing::ok(
+                            r#"[{"id":123,"actual_status":"loading","status_msg":"Error response from daemon: manifest for vastai/kvm:latest not found: manifest unknown: manifest unknown"}]"#,
+                        )
                     } else {
                         testing::ok(
                             r#"[{"id":123,"actual_status":"running","ssh_host":"fake","ssh_port":1234}]"#,
@@ -494,7 +500,10 @@ fn a_vm_run_rents_a_vm_offer_with_the_vm_image_and_disk_and_runs_the_same_job() 
         .unwrap();
     assert!(search.argv[3].contains(" vms_enabled=true"), "{search:?}");
     assert!(search.argv[3].contains(" disk_space>=130 "), "{search:?}");
-    assert_eq!(create_arg(&calls, "--image"), "docker.io/vastai/kvm");
+    assert_eq!(
+        create_arg(&calls, "--image"),
+        "docker.io/vastai/kvm:cuda-12.8.1-auto"
+    );
     assert_eq!(create_arg(&calls, "--disk"), "130");
     let deadline: jiff::Timestamp = "2026-11-07T14:00:00Z".parse().unwrap();
     assert_eq!(
@@ -584,4 +593,31 @@ fn an_explicit_timeout_overrides_the_vm_boot_wait() {
         message.as_str().unwrap().contains("after 2s"),
         "{message:?}"
     );
+}
+
+#[test]
+fn a_definite_launch_error_stops_the_wait_at_once_and_destroys_the_instance() {
+    for flags in [vm_flags(&[]), flags(&["--env", "TOKEN", "--expire", "2h"])] {
+        let (code, result, _, calls) = flow_with_flags(End::LaunchError, flags);
+        assert_eq!(code, 21);
+        let error = result.get("error").unwrap();
+        assert_eq!(error.get("code"), Some(&Value::str("launch_failed")));
+        let message = error.get("message").unwrap().as_str().unwrap();
+        assert!(message.contains("Instance 123 was destroyed."), "{message}");
+        assert!(
+            message.contains("manifest for vastai/kvm:latest not found"),
+            "{message}"
+        );
+        let r = result.get("result").unwrap();
+        assert_eq!(r.get("destroyed"), Some(&Value::Bool(true)));
+        assert!(matches!(r.get("billed_seconds"), Some(Value::Int(_))));
+        // One inventory read saw the error: no polling until the boot wait ends.
+        let shows_before_destroy = calls
+            .iter()
+            .take_while(|c| c.argv.get(1).map(String::as_str) != Some("destroy"))
+            .filter(|c| c.argv.get(1).map(String::as_str) == Some("show"))
+            .count();
+        assert_eq!(shows_before_destroy, 1);
+        assert!(!calls.iter().any(|c| c.program() == "ssh"));
+    }
 }

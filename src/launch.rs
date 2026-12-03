@@ -584,6 +584,7 @@ fn launch_offer(
         );
     }
     let reservation = crate::spend::reserve(ctx, budget)?;
+    let created_at = ctx.clock.now().as_second();
     let (summary, instance_id) = match create(ctx, vast, &request, deadline) {
         Ok(created) => created,
         Err(error) => {
@@ -604,7 +605,13 @@ fn launch_offer(
         )
         .next("gpu ls"));
     }
-    let ready_alias = arm_expiry(ctx, args, instance_id.as_deref(), deadline)?;
+    let ready_alias = match arm_expiry(ctx, args, instance_id.as_deref(), deadline) {
+        Err(error @ Error::Status(crate::error::ExitCode::LaunchFailed, _)) => {
+            let id = instance_id.as_deref().unwrap_or_default();
+            return Err(destroy_failed_launch(ctx, id, rate, created_at, error));
+        }
+        armed => armed?,
+    };
     announced?;
     record_picks(ctx, &[("mode", &mode), ("gpu", &gpu)]);
     if let Some(id) = &instance_id {
@@ -811,6 +818,34 @@ fn create(
     Ok((summary, instance_id))
 }
 
+/// Vast reported a definite launch error for the new instance `id`: it will
+/// never run, so destroy it now and settle what it billed, as `gpu run` does.
+fn destroy_failed_launch(
+    ctx: &Ctx,
+    id: &str,
+    rate: Option<f64>,
+    created_at: i64,
+    error: Error,
+) -> Error {
+    ctx.set_interrupt_notice(None);
+    if let Err(cleanup) = crate::vast::instance::destroy_created(ctx, id) {
+        let text = format!("{} {}", error.text(), cleanup.text());
+        return cleanup.with_text(text);
+    }
+    let billed = (ctx.clock.now().as_second() - created_at).max(0);
+    ctx.result("destroyed", Value::Bool(true));
+    ctx.result("billed_seconds", Value::Int(billed));
+    if let Some(rate) = rate {
+        crate::spend::settle_best_effort(
+            ctx,
+            &crate::spend::key("vast", id),
+            crate::spend::at_rate(rate, billed),
+        );
+    }
+    let text = format!("Instance {id} was destroyed. {}", error.text());
+    error.with_text(text)
+}
+
 /// Arm the instance's own expiry when `--expire` asked for one; the managed
 /// SSH alias once it answered.
 fn arm_expiry(
@@ -835,6 +870,8 @@ fn arm_expiry(
         )));
     };
     match expire_instance(ctx, instance_id, "arm", deadline) {
+        // The caller destroys an instance Vast could not start.
+        Err(error @ Error::Status(crate::error::ExitCode::LaunchFailed, _)) => Err(error),
         Err(error) => {
             let text = error.text();
             let names_expire = error

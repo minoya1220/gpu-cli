@@ -1051,7 +1051,9 @@ fn settle(owned: &Owned, mut outcome: Result<()>, started: f64) -> Result<()> {
             crate::spend::at_rate(session.rate, billed),
         );
         ctx.set_interrupt_notice(None);
-        if let Err(Error::Status(ExitCode::WaitTimeout, message)) = &mut outcome {
+        if let Err(Error::Status(ExitCode::WaitTimeout | ExitCode::LaunchFailed, message)) =
+            &mut outcome
+        {
             *message = format!("Instance {id} was destroyed. {message}").into();
         }
         if ctx.interrupts() > 0 {

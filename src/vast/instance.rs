@@ -61,6 +61,34 @@ pub fn wait_for_lifecycle(ctx: &Ctx, instance_id: &str, action: &str, timeout: f
     }
 }
 
+/// Fragments of Vast's `status_msg` that mean the instance will never run:
+/// an image that cannot be pulled, or a container or VM that cannot be
+/// created. A slow pull, a plain "loading" or a rate limit Vast retries is
+/// not among them.
+const LAUNCH_ERRORS: [&str; 8] = [
+    "manifest unknown",
+    "pull access denied",
+    "repository does not exist",
+    "invalid reference format",
+    "no such image",
+    "oci runtime create failed",
+    "failed to create",
+    "creation failed",
+];
+
+/// Vast's message for a definite launch error, redacted and bounded, or
+/// `None` while the instance may still start.
+pub(crate) fn launch_error(instance: &Dict) -> Option<String> {
+    if instance.get("actual_status").and_then(Value::as_str) == Some("running") {
+        return None;
+    }
+    let message = instance.get("status_msg").and_then(Value::as_str)?.trim();
+    let lower = message.to_ascii_lowercase();
+    let definite = LAUNCH_ERRORS.iter().any(|error| lower.contains(error))
+        || (lower.contains("manifest for") && lower.contains("not found"));
+    definite.then(|| redact_text(&message.chars().take(500).collect::<String>()))
+}
+
 /// Poll Vast and SSH until ready; shared by all editor launchers and expiry.
 pub fn wait_for_ssh(ctx: &Ctx, instance_id: &str, timeout: f64) -> Result<(String, String)> {
     wait_for_ssh_with_hint(
@@ -107,6 +135,12 @@ pub(crate) fn wait_for_ssh_with_hint(
         };
         let instance =
             find_instance(&live, instance_id).ok_or_else(|| Error::not_found(instance_id))?;
+        if let Some(message) = launch_error(instance) {
+            return Err(Error::status(
+                ExitCode::LaunchFailed,
+                format!("Vast could not start instance {instance_id}: {message}"),
+            ));
+        }
         if let Some(Value::Str(state)) = instance.get("actual_status") {
             reason = format!("provider status: {}", redact_text(state));
             let stopping = matches!(

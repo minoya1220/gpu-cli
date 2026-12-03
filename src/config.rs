@@ -14,6 +14,10 @@ pub const CONTAINER_ENV: &str = concat!(
     r#"localhost:6006:16006:/:Tensorboard""#,
 );
 
+/// The default `vm_image`. Vast's KVM image has no `latest` tag; an untagged
+/// name never finishes loading ("manifest for vastai/kvm:latest not found").
+pub const VM_IMAGE: &str = "docker.io/vastai/kvm:cuda-12.8.1-auto";
+
 pub fn defaults() -> Dict {
     let mut cfg = Dict::new();
     cfg.insert("owner", Value::str(""));
@@ -26,7 +30,9 @@ pub fn defaults() -> Dict {
         "container_image",
         Value::str("vastai/base-image:@vastai-automatic-tag"),
     );
-    cfg.insert("vm_image", Value::str("docker.io/vastai/kvm"));
+    // Vast publishes no `latest` tag for its VM image, so the tag is pinned:
+    // CUDA 12.8 matches the Nsight Compute and nvcc the VM startup installs.
+    cfg.insert("vm_image", Value::str(VM_IMAGE));
     cfg
 }
 

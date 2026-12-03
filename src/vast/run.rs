@@ -34,6 +34,68 @@ pub(crate) struct VastBackend {
 }
 
 impl VastBackend {
+    /// The GPUs the rented offer has; at least one.
+    fn gpus(&self) -> i64 {
+        self.offer
+            .as_ref()
+            .and_then(|offer| offer.get("num_gpus"))
+            .and_then(|n| crate::pyfmt::py_float(n).ok())
+            .filter(|n| n.is_finite() && *n >= 1.0)
+            .map_or(1, |n| n as i64)
+    }
+
+    /// A VM can answer SSH before its GPU is usable (the driver still
+    /// loading, or a broken passthrough), and the job would then fail with
+    /// "No devices were found". Wait, within what is left of the boot wait,
+    /// until `nvidia-smi -L` lists every rented GPU; otherwise fail the launch
+    /// with what it printed, so the instance is destroyed like one that never
+    /// booted.
+    fn wait_for_gpus(&self, ctx: &Ctx, id: &str, timeout: f64, hint: &str) -> Result<()> {
+        let expected = self.gpus();
+        let poll = ctx.polling(timeout, 5.0);
+        let mut shown = String::new();
+        let mut listed = 0;
+        loop {
+            poll.check_cancelled()?;
+            let out = ctx.run(&self.remote("nvidia-smi -L", poll.remaining().clamp(1.0, 30.0)));
+            let last = match out {
+                Ok(out) => {
+                    listed = out
+                        .stdout
+                        .lines()
+                        .filter(|line| line.starts_with("GPU "))
+                        .count() as i64;
+                    if out.code == 0 && listed >= expected {
+                        return Ok(());
+                    }
+                    let detail = crate::process::failure_detail(&out);
+                    let line = detail.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                    format!(
+                        "exit status {}: {}",
+                        out.code,
+                        ctx.safe_diagnostic(line.trim())
+                    )
+                }
+                Err(error) => ctx.safe_diagnostic(&error.describe("ssh")),
+            };
+            if poll.remaining() <= 0.0 {
+                return Err(Error::status(
+                    ExitCode::WaitTimeout,
+                    format!(
+                        "Instance {id} answers SSH but its GPU is not usable after {}s: nvidia-smi -L listed \
+                         {listed} of {expected} GPU(s) (last: {last}). {hint}",
+                        crate::pyfmt::general(timeout)
+                    ),
+                ));
+            }
+            if last != shown {
+                ctx.progress(&format!("Instance {id}: waiting for its GPU ({last})"))?;
+                shown = last.clone();
+            }
+            poll.pause();
+        }
+    }
+
     pub(crate) fn new(offer: Dict, mode: Mode) -> Self {
         Self {
             alias: String::new(),
@@ -143,11 +205,16 @@ impl RunBackend for VastBackend {
         let hint = format!(
             "{cap}Next: retry gpu run with a longer --expire/--timeout or another --offer."
         );
+        let waiting = ctx.clock.monotonic();
         let (alias, _) =
             crate::vast::instance::wait_for_ssh_with_hint(ctx, &id, wait_timeout, &hint)?;
         crate::vast::expiry::manage_expiry(ctx, &alias, &id, "arm", Some(deadline))?;
         self.alias = alias;
         ctx.result("expiry_armed", Value::Bool(true));
+        if self.mode == Mode::Vm {
+            let left = wait_timeout - (ctx.clock.monotonic() - waiting);
+            self.wait_for_gpus(ctx, &id, left.max(0.0), &hint)?;
+        }
         Ok(id)
     }
 

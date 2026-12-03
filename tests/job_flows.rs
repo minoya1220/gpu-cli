@@ -33,6 +33,7 @@ esac
 for last do :; done
 case "$last" in
  true) [ ! -e "$HOME/unreachable" ];;
+ 'nvidia-smi -L') echo 'GPU 0: NVIDIA GeForce RTX 4090 (UUID: GPU-0)';;
  *' -s -- arm '*) cat >/dev/null; echo arm >>"$HOME/arms"; printf '{"status":"armed","deadline":2000000000}\n';;
  'mkdir -p '*) cat >/dev/null;;
  *' -s -- start '*) if [ -e "$HOME/fail-start" ]; then cat >/dev/null; exit 1; fi

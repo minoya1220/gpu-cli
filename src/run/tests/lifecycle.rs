@@ -30,6 +30,10 @@ enum End {
     WaitTimeoutCleanupFailure,
     /// Vast reports a definite launch error while the instance loads.
     LaunchError,
+    /// The VM answers SSH before its GPU is usable, then the GPU appears.
+    GpuLate,
+    /// The VM answers SSH but never lists its GPU.
+    GpuNever,
 }
 
 fn flow(end: End) -> (i32, Value, String, Vec<Cmd>) {
@@ -52,6 +56,7 @@ fn flow_with_statuses(
     std::fs::write(cwd.join("requirements.txt"), "").unwrap();
     let destroyed = Arc::new(Mutex::new(false));
     let status_calls = Arc::new(Mutex::new(0));
+    let gpu_checks = Arc::new(Mutex::new(0));
     let holder = Arc::new(Mutex::new(None::<crate::ctx::Ctx>));
     let holder2 = holder.clone();
     let runner = FakeRunner::new(move |cmd| {
@@ -102,6 +107,21 @@ fn flow_with_statuses(
                 let remote = cmd.argv.last().unwrap();
                 if remote == "true" {
                     return testing::ok("");
+                }
+                if remote == "nvidia-smi -L" {
+                    *gpu_checks.lock().unwrap() += 1;
+                    let n = *gpu_checks.lock().unwrap();
+                    return if matches!(end, End::GpuNever)
+                        || (matches!(end, End::GpuLate) && n <= 2)
+                    {
+                        Ok(crate::process::Output {
+                            code: 6,
+                            stdout: "No devices were found\n".into(),
+                            stderr: String::new(),
+                        })
+                    } else {
+                        testing::ok("GPU 0: NVIDIA GeForce RTX 5060 Ti (UUID: GPU-0)\n")
+                    };
                 }
                 if matches!(&cmd.stdin, Input::Text(t) if t.starts_with("GPU_EXPIRE_SOURCE=")) {
                     return if matches!(end, End::ArmFailure) {
@@ -620,4 +640,51 @@ fn a_definite_launch_error_stops_the_wait_at_once_and_destroys_the_instance() {
         assert_eq!(shows_before_destroy, 1);
         assert!(!calls.iter().any(|c| c.program() == "ssh"));
     }
+}
+
+#[test]
+fn a_vm_job_starts_only_once_its_gpu_is_listed() {
+    let (code, _, _, calls) = flow_with_flags(End::GpuLate, vm_flags(&[]));
+    assert_eq!(code, 0);
+    let remote = |c: &Cmd| c.argv.last().cloned().unwrap_or_default();
+    let checks: Vec<usize> = (0..calls.len())
+        .filter(|&i| calls[i].program() == "ssh" && remote(&calls[i]) == "nvidia-smi -L")
+        .collect();
+    assert_eq!(checks.len(), 3);
+    let upload = calls
+        .iter()
+        .position(|c| matches!(c.stdin, Input::File(_)))
+        .unwrap();
+    assert!(
+        checks.iter().all(|&i| i < upload),
+        "GPU checked before upload"
+    );
+    // A container job does not ask.
+    let (_, _, _, calls) = flow_with_flags(End::Success, flags(&["--env", "TOKEN"]));
+    assert!(!calls.iter().any(|c| remote(c) == "nvidia-smi -L"));
+}
+
+#[test]
+fn a_vm_whose_gpu_never_appears_fails_the_launch_and_is_destroyed() {
+    let (code, result, _, calls) = flow_with_flags(End::GpuNever, vm_flags(&["--timeout", "120"]));
+    assert_eq!(code, 14);
+    let error = result.get("error").unwrap();
+    assert_eq!(error.get("code"), Some(&Value::str("wait_timeout")));
+    let message = error.get("message").unwrap().as_str().unwrap();
+    for part in [
+        "Instance 123 was destroyed.",
+        "answers SSH but its GPU is not usable",
+        "nvidia-smi -L listed 0 of 1 GPU(s)",
+        "No devices were found",
+    ] {
+        assert!(message.contains(part), "missing {part:?}: {message}");
+    }
+    let r = result.get("result").unwrap();
+    assert_eq!(r.get("destroyed"), Some(&Value::Bool(true)));
+    assert!(matches!(r.get("billed_seconds"), Some(Value::Int(_))));
+    // The job never started: nothing was uploaded or launched.
+    assert!(!calls.iter().any(|c| matches!(c.stdin, Input::File(_))));
+    assert!(!calls
+        .iter()
+        .any(|c| matches!(&c.stdin, Input::Text(t) if t.contains("GPU_RUN_SOURCE="))));
 }

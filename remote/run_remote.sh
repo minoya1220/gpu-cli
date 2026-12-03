@@ -115,7 +115,7 @@ task() {
             if [ "$(cat "${GPU_SETUP_MARKER:-/workspace/.gpu-setup}" 2>/dev/null)" = failed ]; then
                 echo 'Instance startup failed.' >&2
                 # A VM's startup logs here (Vast shows no onstart log for VMs).
-                tail -n 20 "$HOME/gpu-onstart.log" 2>/dev/null >&2
+                tail -n 20 "$HOME/gpu-onstart.log" >&2 2>/dev/null
                 exit 1
             fi
             sleep 1

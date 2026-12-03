@@ -189,10 +189,28 @@ pub fn update_host(env: &Env, instance: &Dict) -> std::result::Result<String, Ho
     ensure_include(env)?;
     let path = managed_path(env);
     let timeout = crate::ssh::config_timeout();
+    let known = known_hosts(env, &instance_id);
+    let known_text = known.to_string_lossy();
+    if known_text.contains(['"', '\n', '\r']) {
+        return Err(Error::msg(format!(
+            "Unusable state directory for SSH host keys: {known_text}"
+        ))
+        .into());
+    }
+    // Best effort: without the directory ssh still connects; it only
+    // cannot record the key, which no other instance would read anyway.
+    if let Some(directory) = known.parent() {
+        let _ = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory);
+    }
     let entry = format!(
         "Host vast-{instance_id}\n  HostName {host}\n  Port {port}\n  User root\n  IdentityFile \
-            ~/.ssh/id_ed25519\n  StrictHostKeyChecking accept-new\n  ServerAliveInterval 15\n  ServerAliveCountMax 4\n{timeout}"
+            ~/.ssh/id_ed25519\n  StrictHostKeyChecking accept-new\n  UserKnownHostsFile \"{known_text}\"\n  \
+            ServerAliveInterval 15\n  ServerAliveCountMax 4\n{timeout}"
     );
+    let rewritten = std::cell::Cell::new(false);
     crate::atomic_file::update(&path, |original| {
         let current = String::from_utf8_lossy(original)
             .replace("\r\n", "\n")
@@ -204,6 +222,7 @@ pub fn update_host(env: &Env, instance: &Dict) -> std::result::Result<String, Ho
         {
             return Ok(original.to_vec());
         }
+        rewritten.set(true);
         let rest = without_entry(&current, &instance_id);
         Ok(if rest.trim_end_matches('\n').is_empty() {
             entry.clone()
@@ -212,7 +231,31 @@ pub fn update_host(env: &Env, instance: &Dict) -> std::result::Result<String, Ho
         }
         .into_bytes())
     })?;
+    // A new or moved endpoint starts without host keys recorded for the old one.
+    if rewritten.get() {
+        remove_known_hosts(&known)?;
+    }
     Ok(format!("vast-{instance_id}"))
+}
+
+/// The host keys ssh records for one managed instance alias. Rented hosts
+/// reuse addresses and ports, so a key from an earlier rental must never
+/// meet a new instance: each alias gets its own file, outside the user's
+/// `~/.ssh/known_hosts`, which gpu never reads or writes.
+pub(crate) fn known_hosts(env: &Env, instance_id: &str) -> PathBuf {
+    env.xdg("XDG_STATE_HOME", ".local/state")
+        .join("gpu")
+        .join("known_hosts")
+        .join(format!("vast-{instance_id}"))
+}
+
+/// Delete an alias's host keys. Only a file that is still there afterwards
+/// is an error; one that never existed (or whose directory cannot) is not.
+fn remove_known_hosts(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if path.exists() => Err(os_error(&e, path)),
+        _ => Ok(()),
+    }
 }
 
 /// Whether gpu has written a managed stanza for this instance.
@@ -227,8 +270,10 @@ pub fn has_host(env: &Env, instance_id: &str) -> Result<bool> {
         .any(|caps| &caps[1] == instance_id))
 }
 
-/// Remove only this instance's managed stanza; never edit user SSH config.
+/// Remove only this instance's managed stanza and its host keys; never edit
+/// user SSH config.
 pub fn remove_host(env: &Env, instance_id: &str) -> Result<()> {
+    remove_known_hosts(&known_hosts(env, instance_id))?;
     let path = managed_path(env);
     if !path.exists() {
         return Ok(());

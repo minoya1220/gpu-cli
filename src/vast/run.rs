@@ -17,6 +17,11 @@ use crate::vast::{self, Mode, Vast};
 /// 20, so it gets 30 (still capped by `--expire`, less the results reserve).
 pub(crate) const VM_READINESS_TIMEOUT: f64 = 1800.0;
 
+/// How long a VM that answers SSH may take to list its GPUs. A live host
+/// that never did would otherwise hold the launch for the rest of the boot
+/// wait; failing sooner lets the launch retry on another machine.
+const GPU_WAIT: f64 = 300.0;
+
 fn ssh(alias: &str, command: &str, timeout: f64) -> Cmd {
     crate::ssh::command(&["ssh", "-T"], true, alias, command)
         .timeout(Some(timeout.max(0.1)))
@@ -213,7 +218,7 @@ impl RunBackend for VastBackend {
         ctx.result("expiry_armed", Value::Bool(true));
         if self.mode == Mode::Vm {
             let left = wait_timeout - (ctx.clock.monotonic() - waiting);
-            self.wait_for_gpus(ctx, &id, left.max(0.0), &hint)?;
+            self.wait_for_gpus(ctx, &id, left.clamp(0.0, GPU_WAIT), &hint)?;
         }
         Ok(id)
     }

@@ -254,8 +254,13 @@ fn test_managed_ssh_config_with_crlf_replaces_stale_alias() {
         "Host vast-12\r\n  HostName old.example\r\n  Port 1\r\nHost vast-34\r\n  HostName ssh7.vast.ai\r\n  Port 2222\r\n",
     )
     .unwrap();
-    let entry = "Host vast-12\n  HostName ssh6.vast.ai\n  Port 12345\n  User root\n  IdentityFile ~/.ssh/id_ed25519\n  \
-        StrictHostKeyChecking accept-new\n  ServerAliveInterval 15\n  ServerAliveCountMax 4\n  ConnectTimeout 10\n";
+    let known = crate::vast::ssh_config::known_hosts(&env, "12");
+    let entry = format!(
+        "Host vast-12\n  HostName ssh6.vast.ai\n  Port 12345\n  User root\n  IdentityFile ~/.ssh/id_ed25519\n  \
+        StrictHostKeyChecking accept-new\n  UserKnownHostsFile \"{}\"\n  ServerAliveInterval 15\n  ServerAliveCountMax 4\n  \
+        ConnectTimeout 10\n",
+        known.display()
+    );
     assert_eq!(update_host(&env, &instances()[0]).unwrap(), "vast-12");
     assert_eq!(
         read(&managed),
@@ -456,4 +461,45 @@ fn test_a_vm_without_a_usable_direct_endpoint_is_not_ready_yet() {
         Err(crate::vast::ssh_config::HostError::NotReady(_))
     ));
     assert!(!env.home().join(".ssh/vst_config").exists());
+}
+
+#[test]
+fn test_each_alias_keeps_its_own_host_keys_outside_the_users_known_hosts() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = TestEnv::new();
+    let env = t.env();
+    let vm = listed("docker.io/vastai/kvm:cuda-12.8.1-auto", DIRECT_22);
+    update_host(&env, &vm).unwrap();
+    let file = crate::vast::ssh_config::known_hosts(&env, "63823488");
+    assert!(file.starts_with(&t.state), "{file:?}");
+    let config = read(&env.home().join(".ssh/vst_config"));
+    assert!(
+        config.contains(&format!("  UserKnownHostsFile \"{}\"\n", file.display())),
+        "{config}"
+    );
+    assert!(
+        config.contains("  StrictHostKeyChecking accept-new\n"),
+        "{config}"
+    );
+    // ssh creates the file; gpu made its private directory.
+    let dir = file.parent().unwrap();
+    assert_eq!(
+        std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    std::fs::write(&file, "[203.0.113.67]:40055 ssh-ed25519 AAAA-old\n").unwrap();
+    // The same endpoint again keeps the key ssh recorded for this instance.
+    update_host(&env, &vm).unwrap();
+    assert!(file.exists());
+    // A new endpoint for the instance starts without the old key.
+    let mut moved = vm.clone();
+    moved.insert("public_ipaddr", Value::str("198.51.100.4"));
+    update_host(&env, &moved).unwrap();
+    assert!(!file.exists());
+    std::fs::write(&file, "x").unwrap();
+    // Destroying the alias removes its host keys too.
+    remove_host(&env, "63823488").unwrap();
+    assert!(!file.exists());
+    // The user's own known_hosts is never written.
+    assert!(!env.home().join(".ssh/known_hosts").exists());
 }

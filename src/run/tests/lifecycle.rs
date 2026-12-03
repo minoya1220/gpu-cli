@@ -666,14 +666,15 @@ fn a_vm_job_starts_only_once_its_gpu_is_listed() {
 
 #[test]
 fn a_vm_whose_gpu_never_appears_fails_the_launch_and_is_destroyed() {
-    let (code, result, _, calls) = flow_with_flags(End::GpuNever, vm_flags(&["--timeout", "120"]));
+    // The default 1800s boot wait; the GPU gets 5 minutes once SSH answers.
+    let (code, result, _, calls) = flow_with_flags(End::GpuNever, vm_flags(&[]));
     assert_eq!(code, 14);
     let error = result.get("error").unwrap();
     assert_eq!(error.get("code"), Some(&Value::str("wait_timeout")));
     let message = error.get("message").unwrap().as_str().unwrap();
     for part in [
         "Instance 123 was destroyed.",
-        "answers SSH but its GPU is not usable",
+        "answers SSH but its GPU is not usable after 300s",
         "nvidia-smi -L listed 0 of 1 GPU(s)",
         "No devices were found",
     ] {

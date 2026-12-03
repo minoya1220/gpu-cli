@@ -251,6 +251,23 @@ pub(crate) fn wait_for_ssh_with_hint(
                                 }
                                 return Ok((alias, directory));
                             }
+                            Ok(output)
+                                if output.stderr.contains("Host key verification failed") =>
+                            {
+                                // Not something a later probe fixes: the key
+                                // recorded for this instance no longer matches.
+                                seen.ssh_error = Some("Host key verification failed".into());
+                                ctx.result("readiness", seen.value());
+                                let (endpoint, route) = seen.endpoint.clone().unwrap_or_default();
+                                return Err(Error::status(
+                                    crate::error::ExitCode::WaitTimeout,
+                                    format!(
+                                        "SSH to instance {instance_id} at {endpoint} ({route}) failed: Host key \
+                                         verification failed: its key differs from the one recorded for this \
+                                         instance, so gpu stops probing. {hint}"
+                                    ),
+                                ));
+                            }
                             Ok(output) => {
                                 let detail = crate::process::failure_detail(&output);
                                 let last = detail.lines().rev().find(|l| !l.trim().is_empty());
@@ -434,6 +451,22 @@ pub fn ssh(ctx: &Ctx, instance_id: &str, exec: bool) -> Result<()> {
         let words = shlex::split(&url).ok_or_else(|| Error::msg("No closing quotation"))?;
         let mut argv = vec!["ssh".to_string()];
         argv.extend(crate::ssh::connect_options());
+        // The instance's own host keys, as its managed alias uses: a reused
+        // host address must not meet a key from an earlier rental.
+        let known = crate::vast::ssh_config::known_hosts(&ctx.env, instance_id);
+        if let Some(directory) = known.parent() {
+            let _ = std::os::unix::fs::DirBuilderExt::mode(
+                std::fs::DirBuilder::new().recursive(true),
+                0o700,
+            )
+            .create(directory);
+        }
+        argv.extend([
+            "-o".into(),
+            "StrictHostKeyChecking=accept-new".into(),
+            "-o".into(),
+            format!("UserKnownHostsFile={}", known.display()),
+        ]);
         argv.extend(words);
         return Err(Error::msg(ctx.exec(&argv)));
     }

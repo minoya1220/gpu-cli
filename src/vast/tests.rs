@@ -333,3 +333,44 @@ fn vast_rate_limit_replies_are_throttled_unavailable_errors() {
     }
     assert!(crate::provider_errors::vast("instance 64290429 is loading").is_none());
 }
+
+#[test]
+fn a_changed_host_key_ends_the_ssh_wait_at_once() {
+    let env = TestEnv::new();
+    let clock = crate::testing::FakeClock::now_real();
+    let runner = FakeRunner::new(|cmd| {
+        match cmd.program() {
+        "vastai" => testing::ok(&listed_vm(
+            "running",
+            "success, running vastai/base-image",
+            "vastai/base-image:@vastai-automatic-tag",
+        )),
+        "ssh" => Ok(crate::process::Output {
+            code: 255,
+            stdout: String::new(),
+            stderr: "@@@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@@@\nHost key verification failed.\n".into(),
+        }),
+        _ => panic!("{:?}", cmd.argv),
+    }
+    });
+    let ctx = env.ctx().runner(&runner).clock(&clock).build();
+    let error = instance::wait_for_ssh(&ctx, "123", 1800.0).unwrap_err();
+    assert_eq!(error.exit_code(), 14, "{}", error.text());
+    assert!(
+        error.text().contains("Host key verification failed"),
+        "{}",
+        error.text()
+    );
+    assert!(
+        error.text().contains("ssh2.vast.ai:18736"),
+        "{}",
+        error.text()
+    );
+    assert!(clock.elapsed() < 30.0, "no waiting: {}", clock.elapsed());
+    let probes = runner
+        .calls()
+        .iter()
+        .filter(|c| c.program() == "ssh")
+        .count();
+    assert_eq!(probes, 1);
+}

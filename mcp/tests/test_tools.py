@@ -567,3 +567,59 @@ def test_ledger_window_drops_old_entries(tools):
     assert tools.ledger.spent("owner") == 0
     tools.ledger.settle("owner", key, 1.0)
     tools.ledger.reserve("owner", 4.9, 5.0)
+
+
+def test_run_job_and_search_offers_pass_vm_mode_through(tools, fake_gpu):
+    fake_gpu.reply("offers", {"provider": "vast", "mode": "vm", "matched": 1, "offers": [offer(987, 0.35)]})
+    result = call(tools, "search_offers", gpu_name="RTX 4090", mode="vm", limit=1)
+    assert result["offers"][0]["offer_id"] == 987
+    started(fake_gpu)
+    fake_gpu.reply("job start", {**job("job-1", mode="vm"), "price_per_hour": 0.35, "phase": "started",
+                                 "created": True})
+    result = call(tools, "run_job", **RUN, mode="vm", offer=987)
+    assert result["mode"] == "vm"
+    search, start = fake_gpu.calls()
+    assert search["argv"] == ["--json", "offers", "--provider=vast", "--gpu=RTX 4090", "--num-gpus=1",
+                              "--max-price=1.0", "--mode=vm", "--sort=price", "--limit=1"]
+    assert start["argv"][:8] == ["--json", "job", "start", "--yes", "--gpu=RTX 4090", "--num-gpus=1",
+                                 "--max-price=1.0", "--mode=vm"]
+    assert "--offer=987" in start["argv"] and start["argv"].index("--offer=987") < start["argv"].index("--")
+
+
+def test_container_mode_is_the_default_and_adds_no_flag(tools, fake_gpu):
+    fake_gpu.reply("offers", {"matched": 0, "offers": []})
+    call(tools, "search_offers", gpu_name="RTX 4090", mode="container")
+    started(fake_gpu)
+    call(tools, "run_job", **RUN, mode="container")
+    call(tools, "run_job", **RUN)
+    assert all(not any(a.startswith("--mode") for a in c["argv"]) for c in fake_gpu.calls())
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        ({"mode": "kvm"}, "mode must be container or vm"),
+        ({"mode": "--yes"}, "mode must be container or vm"),
+        ({"mode": None}, "mode must be container or vm"),
+        ({"mode": "vm", "image": "nvidia/cuda:12.8.0-devel-ubuntu22.04"}, "image applies to container jobs"),
+        ({"mode": "vm", "max_price": 1.5}, "over the server cap"),
+        ({"mode": "vm", "expire": "5h"}, "over the server cap"),
+    ],
+)
+def test_vm_jobs_keep_every_refusal(tools, fake_gpu, config, change, message):
+    started(fake_gpu)
+    with pytest.raises(ToolError, match=message):
+        call(tools, "run_job", **{**RUN, **change})
+    if "image" not in change:
+        with pytest.raises(ToolError, match=message):
+            call(tools, "search_offers", gpu_name="RTX 4090",
+                 **{k: v for k, v in change.items() if k in ("mode", "max_price", "expire")})
+    assert fake_gpu.calls() == []
+    assert tools.ledger.spent("owner") == 0
+
+
+def test_vm_jobs_count_against_the_daily_cap(tools, fake_gpu):
+    tools.ledger.reserve("owner", 4.0, 5.0)
+    with pytest.raises(ToolError, match="daily spend cap"):
+        call(tools, "run_job", **{**RUN, "mode": "vm"})
+    assert fake_gpu.calls() == []

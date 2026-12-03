@@ -44,6 +44,7 @@ NOT_FOUND = "Job {} not found."
 NO_CAPACITY = 10
 OVER_MAX_PRICE = 11
 WAIT_TIMEOUT = 14  # an instance did not answer in time
+MODES = ("container", "vm")
 OFFERS_DEFAULT = 10
 OFFERS_MAX = 25
 RESERVED_TOP = {"gpu-runs", ".git"}
@@ -170,10 +171,10 @@ class GpuTools:
     async def search_offers(self, caller: str, gpu_name: str, num_gpus: int = 1,
                             max_price: float | None = None, expire: str = "1h",
                             disk: int | None = None, min_gpu_ram: float | None = None,
-                            limit: int = OFFERS_DEFAULT) -> dict[str, Any]:
+                            limit: int = OFFERS_DEFAULT, mode: str = "container") -> dict[str, Any]:
         self._owner(caller)
         price, seconds = self._caps(max_price, expire)
-        filters = _filters(gpu_name, num_gpus, price, disk, min_gpu_ram)
+        filters = _filters(gpu_name, num_gpus, price, disk, min_gpu_ram, mode)
         count = _int(limit, "limit", 1, OFFERS_MAX)
         # The same search run_job's gpu job start --yes picks from, so a listed
         # offer passes its --offer check with these filters.
@@ -190,7 +191,7 @@ class GpuTools:
             "offers": offers,
             "matched": matched,
             "note": note or ("Cheapest first. Pass an offer_id to run_job as offer, with the same gpu, "
-                             "num_gpus, max_price, disk and min_gpu_ram; offers change quickly."),
+                             "num_gpus, max_price, disk, min_gpu_ram and mode; offers change quickly."),
             "expire_seconds": seconds,
             "max_price_per_hour": price,
             "server_caps": self._cap_view(),
@@ -242,7 +243,7 @@ class GpuTools:
                       files: dict[str, str] | None = None, setup: str | None = None,
                       no_setup: bool = False, image: str | None = None,
                       disk: int | None = None, min_gpu_ram: float | None = None,
-                      offer: int | None = None) -> dict[str, Any]:
+                      offer: int | None = None, mode: str = "container") -> dict[str, Any]:
         owner = self._owner(caller)
         price, seconds = self._caps(max_price, expire)
         if (not isinstance(source_repo, str) or not REPO.fullmatch(source_repo)
@@ -254,7 +255,7 @@ class GpuTools:
         if not isinstance(outputs, str) or not OUTPUTS.fullmatch(outputs) or ".." in outputs.split("/"):
             raise refuse("outputs must be a relative folder such as outputs.")
         inline = _inline_files(files or {}, self.config.limits)
-        args = ["job", "start", "--yes", *_filters(gpu_name, num_gpus, price, disk, min_gpu_ram),
+        args = ["job", "start", "--yes", *_filters(gpu_name, num_gpus, price, disk, min_gpu_ram, mode),
                 f"--expire={expire}", f"--owner={owner}", f"--source-repo={source_repo}",
                 f"--ref={ref}", f"--outputs={outputs}"]
         if offer is not None:
@@ -269,6 +270,8 @@ class GpuTools:
         if no_setup:
             args.append("--no-setup")
         if image is not None:
+            if mode == "vm":
+                raise refuse("image applies to container jobs; a VM job boots the server's configured vm_image.")
             if not isinstance(image, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:@-]{0,255}", image):
                 raise refuse("image must be a container image reference.")
             args.append(f"--image={image}")
@@ -582,7 +585,7 @@ class GpuTools:
 
 JOB_FIELDS = (
     "job_id", "state", "exit_code", "timed_out", "elapsed_seconds", "cost_usd", "price_per_hour",
-    "gpu", "id", "owner", "expires_at", "outputs_collected", "destroyed", "destroy_pending", "command",
+    "gpu", "mode", "id", "owner", "expires_at", "outputs_collected", "destroyed", "destroy_pending", "command",
     "source_repo", "source_ref", "source_commit", "provider_status", "stale", "warning",
     "log_bytes", "retained_until",
 )
@@ -623,14 +626,20 @@ def _price(value: Any) -> bool:
             and math.isfinite(value) and value >= 0)
 
 
-def _filters(gpu_name: Any, num_gpus: Any, price: float, disk: Any, min_gpu_ram: Any) -> list[str]:
+def _filters(gpu_name: Any, num_gpus: Any, price: float, disk: Any, min_gpu_ram: Any,
+             mode: Any) -> list[str]:
     """The offer filters search_offers and run_job both pass, so they match the same offers."""
+    if not isinstance(mode, str) or mode not in MODES:
+        raise refuse("mode must be container or vm.")
     args = [f"--gpu={_gpu_name(gpu_name)}", f"--num-gpus={_int(num_gpus, 'num_gpus', 1, 16)}",
             f"--max-price={price!r}"]
     if disk is not None:
         args.append(f"--disk={_int(disk, 'disk', 1, 2000)}")
     if min_gpu_ram is not None:
         args.append(f"--min-gpu-ram={_gpu_ram(min_gpu_ram)}")
+    # gpu's default is a container; a VM exposes the GPU's performance counters.
+    if mode == "vm":
+        args.append("--mode=vm")
     return args
 
 

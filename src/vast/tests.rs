@@ -335,7 +335,7 @@ fn vast_rate_limit_replies_are_throttled_unavailable_errors() {
 }
 
 #[test]
-fn a_changed_host_key_ends_the_ssh_wait_at_once() {
+fn a_changed_host_key_of_an_existing_instance_ends_the_ssh_wait_at_once() {
     let env = TestEnv::new();
     let clock = crate::testing::FakeClock::now_real();
     let runner = FakeRunner::new(|cmd| {
@@ -373,4 +373,53 @@ fn a_changed_host_key_ends_the_ssh_wait_at_once() {
         .filter(|c| c.program() == "ssh")
         .count();
     assert_eq!(probes, 1);
+}
+
+#[test]
+fn a_booting_instance_records_a_changed_host_key_again_and_keeps_probing() {
+    let env = TestEnv::new();
+    let clock = crate::testing::FakeClock::now_real();
+    let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = probes.clone();
+    let runner = FakeRunner::new(move |cmd| match cmd.program() {
+        "vastai" => testing::ok(&listed_vm(
+            "running",
+            "success, running docker.io/vastai/kvm:cuda-12.8.1-auto",
+            "vastai/base-image:@vastai-automatic-tag",
+        )),
+        "ssh" => {
+            if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                Ok(crate::process::Output {
+                    code: 255,
+                    stdout: String::new(),
+                    stderr: "Host key verification failed.\n".into(),
+                })
+            } else {
+                testing::ok("")
+            }
+        }
+        _ => panic!("{:?}", cmd.argv),
+    });
+    let ctx = env.ctx().runner(&runner).clock(&clock).build();
+    let known = crate::vast::ssh_config::known_hosts(&ctx.env, "123");
+    std::fs::create_dir_all(known.parent().unwrap()).unwrap();
+    std::fs::write(
+        &known,
+        "[ssh2.vast.ai]:18736 ssh-ed25519 AAAA-early-boot-key\n",
+    )
+    .unwrap();
+    let (alias, _) = instance::wait_for_ssh_with_hint(
+        &ctx,
+        "123",
+        1800.0,
+        "Next: retry.",
+        instance::HostKeys::Booting,
+    )
+    .unwrap();
+    assert_eq!(alias, "vast-123");
+    assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(
+        !known.exists(),
+        "the early key was dropped so ssh records the final one"
+    );
 }

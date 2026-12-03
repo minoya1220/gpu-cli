@@ -34,6 +34,10 @@ enum End {
     GpuLate,
     /// The VM answers SSH but never lists its GPU.
     GpuNever,
+    /// The first SSH probe meets a host key that boot later replaces.
+    KeyChangeAtBoot,
+    /// The host key changes once more while the VM's GPU is awaited.
+    KeyChangeAtGpu,
 }
 
 fn flow(end: End) -> (i32, Value, String, Vec<Cmd>) {
@@ -57,6 +61,7 @@ fn flow_with_statuses(
     let destroyed = Arc::new(Mutex::new(false));
     let status_calls = Arc::new(Mutex::new(0));
     let gpu_checks = Arc::new(Mutex::new(0));
+    let probes = Arc::new(Mutex::new(0));
     let holder = Arc::new(Mutex::new(None::<crate::ctx::Ctx>));
     let holder2 = holder.clone();
     let runner = FakeRunner::new(move |cmd| {
@@ -105,8 +110,26 @@ fn flow_with_statuses(
             },
             "ssh" => {
                 let remote = cmd.argv.last().unwrap();
+                let key_changed = || {
+                    Ok(crate::process::Output {
+                        code: 255,
+                        stdout: String::new(),
+                        stderr: "@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\nHost key verification failed.\n".into(),
+                    })
+                };
                 if remote == "true" {
+                    *probes.lock().unwrap() += 1;
+                    if matches!(end, End::KeyChangeAtBoot) && *probes.lock().unwrap() == 1 {
+                        return key_changed();
+                    }
                     return testing::ok("");
+                }
+                if remote == "nvidia-smi -L"
+                    && matches!(end, End::KeyChangeAtGpu)
+                    && *gpu_checks.lock().unwrap() == 0
+                {
+                    *gpu_checks.lock().unwrap() += 1;
+                    return key_changed();
                 }
                 if remote == "nvidia-smi -L" {
                     *gpu_checks.lock().unwrap() += 1;
@@ -688,4 +711,21 @@ fn a_vm_whose_gpu_never_appears_fails_the_launch_and_is_destroyed() {
     assert!(!calls
         .iter()
         .any(|c| matches!(&c.stdin, Input::Text(t) if t.contains("GPU_RUN_SOURCE="))));
+}
+
+#[test]
+fn a_host_key_that_changes_while_the_instance_boots_is_recorded_again() {
+    for end in [End::KeyChangeAtBoot, End::KeyChangeAtGpu] {
+        let (code, result, logs, calls) = flow_with_flags(end, vm_flags(&[]));
+        assert_eq!(code, 0, "{logs}");
+        assert_eq!(
+            result.get("result").unwrap().get("destroyed"),
+            Some(&Value::Bool(true))
+        );
+        // The job ran after the new key was recorded.
+        assert!(calls
+            .iter()
+            .any(|c| matches!(&c.stdin, Input::Text(t) if t.contains("GPU_RUN_SOURCE="))));
+        assert!(logs.contains("host key changed while it boots"), "{logs}");
+    }
 }

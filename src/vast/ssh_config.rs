@@ -249,6 +249,14 @@ pub(crate) fn known_hosts(env: &Env, instance_id: &str) -> PathBuf {
         .join(format!("vast-{instance_id}"))
 }
 
+/// Forget the host key recorded for an instance, so ssh records the key it
+/// meets next (`StrictHostKeyChecking accept-new`). Only for an instance
+/// that is still booting: a VM can answer with one key early in boot and
+/// another once its own sshd runs.
+pub(crate) fn forget_host_key(env: &Env, instance_id: &str) -> Result<()> {
+    remove_known_hosts(&known_hosts(env, instance_id))
+}
+
 /// Delete an alias's host keys. Only a file that is still there afterwards
 /// is an error; one that never existed (or whose directory cannot) is not.
 fn remove_known_hosts(path: &Path) -> Result<()> {

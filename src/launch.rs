@@ -869,7 +869,9 @@ fn arm_expiry(
             guard.unwrap_or_default()
         )));
     };
-    match expire_instance(ctx, instance_id, "arm", deadline) {
+    // gpu up arms expiry on the instance it just created, still booting.
+    let booting = crate::vast::instance::HostKeys::Booting;
+    match expire_instance(ctx, instance_id, "arm", deadline, booting) {
         // The caller destroys an instance Vast could not start.
         Err(error @ Error::Status(crate::error::ExitCode::LaunchFailed, _)) => Err(error),
         Err(error) => {

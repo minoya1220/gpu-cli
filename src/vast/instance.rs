@@ -13,7 +13,10 @@ use crate::pyjson::{Dict, Value};
 use crate::redact::redact_text;
 use crate::vast::expiry::{expiry_summary, manage_expiry};
 use crate::vast::run;
-use crate::vast::ssh_config::{has_host, remove_host, update_host, HostError};
+use crate::vast::ssh_config::{forget_host_key, has_host, remove_host, update_host, HostError};
+
+/// What ssh prints when a host's key differs from the one recorded for it.
+pub(crate) const HOST_KEY_CHANGED: &str = "Host key verification failed";
 use crate::vast::{find_instance, list_instances};
 
 /// Bounded provider read with typed retryability. `vastai show instances`
@@ -124,13 +127,27 @@ pub(crate) fn launch_error(instance: &Dict) -> Option<(String, Fault)> {
     ))
 }
 
+/// What a changed SSH host key means for a readiness wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostKeys {
+    /// The instance was just created and nothing has been uploaded or run:
+    /// a VM can answer with one key early in boot and another once its own
+    /// sshd starts, so a changed key replaces the recorded one.
+    Booting,
+    /// The instance passed readiness before (or is someone's existing
+    /// instance): its recorded key is trusted, and a change is fatal.
+    Pinned,
+}
+
 /// Poll Vast and SSH until ready; shared by all editor launchers and expiry.
+/// The instance already exists, so its host key is pinned.
 pub fn wait_for_ssh(ctx: &Ctx, instance_id: &str, timeout: f64) -> Result<(String, String)> {
     wait_for_ssh_with_hint(
         ctx,
         instance_id,
         timeout,
         &format!("Next: gpu wait {instance_id} --timeout 120"),
+        HostKeys::Pinned,
     )
 }
 
@@ -141,6 +158,7 @@ pub(crate) fn wait_for_ssh_with_hint(
     instance_id: &str,
     timeout: f64,
     hint: &str,
+    keys: HostKeys,
 ) -> Result<(String, String)> {
     let poll = ctx.polling(timeout, 3.0);
     let mut seen = Seen::default();
@@ -252,8 +270,20 @@ pub(crate) fn wait_for_ssh_with_hint(
                                 return Ok((alias, directory));
                             }
                             Ok(output)
-                                if output.stderr.contains("Host key verification failed") =>
+                                if keys == HostKeys::Booting
+                                    && output.stderr.contains(HOST_KEY_CHANGED) =>
                             {
+                                let (endpoint, _) = seen.endpoint.clone().unwrap_or_default();
+                                forget_host_key(&ctx.env, instance_id)?;
+                                ctx.eprintln(&format!(
+                                    "Instance {instance_id}: SSH host key changed while it boots \
+                                     ({endpoint}); recording the new key."
+                                ))?;
+                                seen.ssh_error = Some(
+                                    "host key changed while booting; recorded the new key".into(),
+                                );
+                            }
+                            Ok(output) if output.stderr.contains(HOST_KEY_CHANGED) => {
                                 // Not something a later probe fixes: the key
                                 // recorded for this instance no longer matches.
                                 seen.ssh_error = Some("Host key verification failed".into());
@@ -415,13 +445,20 @@ impl Seen {
     }
 }
 
-pub fn expire_instance(
+pub(crate) fn expire_instance(
     ctx: &Ctx,
     instance_id: &str,
     action: &str,
     deadline: Option<Timestamp>,
+    keys: HostKeys,
 ) -> Result<String> {
-    let (alias, _) = wait_for_ssh(ctx, instance_id, ctx.ssh_timeout())?;
+    let (alias, _) = wait_for_ssh_with_hint(
+        ctx,
+        instance_id,
+        ctx.ssh_timeout(),
+        &format!("Next: gpu wait {instance_id} --timeout 120"),
+        keys,
+    )?;
     let result = manage_expiry(ctx, &alias, instance_id, action, deadline)?;
     let deadlines = match result.get("deadline") {
         Some(Value::Int(seconds)) => Timestamp::from_second(*seconds)

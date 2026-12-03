@@ -64,6 +64,15 @@ impl VastBackend {
             poll.check_cancelled()?;
             let out = ctx.run(&self.remote("nvidia-smi -L", poll.remaining().clamp(1.0, 30.0)));
             let last = match out {
+                // Still booting: a VM's own sshd may replace the key that
+                // answered first. Record the new one and ask again.
+                Ok(out) if out.stderr.contains(crate::vast::instance::HOST_KEY_CHANGED) => {
+                    crate::vast::ssh_config::forget_host_key(&ctx.env, id)?;
+                    ctx.eprintln(&format!(
+                        "Instance {id}: SSH host key changed while it boots; recording the new key."
+                    ))?;
+                    "host key changed while booting".to_string()
+                }
                 Ok(out) => {
                     listed = out
                         .stdout
@@ -211,8 +220,13 @@ impl RunBackend for VastBackend {
             "{cap}Next: retry gpu run with a longer --expire/--timeout or another --offer."
         );
         let waiting = ctx.clock.monotonic();
-        let (alias, _) =
-            crate::vast::instance::wait_for_ssh_with_hint(ctx, &id, wait_timeout, &hint)?;
+        let (alias, _) = crate::vast::instance::wait_for_ssh_with_hint(
+            ctx,
+            &id,
+            wait_timeout,
+            &hint,
+            crate::vast::instance::HostKeys::Booting,
+        )?;
         crate::vast::expiry::manage_expiry(ctx, &alias, &id, "arm", Some(deadline))?;
         self.alias = alias;
         ctx.result("expiry_armed", Value::Bool(true));

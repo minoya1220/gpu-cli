@@ -803,7 +803,7 @@ Low-consequence notes without a test:
   data directory would race. The server is run as one process.
 - Owner-identifying text already committed: the git history's commit author
   name and email. `.DS_Store` at the repository root holds only the entry
-  name `target`. The README's macOS example paths use a placeholder account
+  name `target`. docs/mcp.md's macOS example paths use a placeholder account
   name. Nothing was changed.
 
 ## One coherent implementation PR

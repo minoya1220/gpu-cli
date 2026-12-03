@@ -740,12 +740,12 @@ pub fn outputs(ctx: &Ctx, id: &str) -> Result<()> {
     }
     let paths = (record.root.clone(), record.jobdir.clone());
     let session = Session {
-        created_id: Some(record.instance.clone()),
+        // A saved job's start request went out when it was launched.
+        stage: crate::run::Stage::Started(record.instance.clone()),
         ledger: None,
         run_id: record.job_id.clone(),
         local: record.local.clone(),
         paths: Some(paths.clone()),
-        launched: true,
         rate: record.rate,
         created_at: record.created_at,
     };

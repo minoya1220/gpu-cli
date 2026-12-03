@@ -430,6 +430,10 @@ impl Ctx {
         self.output.lock_recover().result.insert(key, value);
     }
 
+    pub(crate) fn remove_result(&self, key: &str) {
+        self.output.lock_recover().result.remove(key);
+    }
+
     /// What an interrupted command must still tell the user, such as a
     /// created instance that keeps running. Shared by every copy of this
     /// `Ctx`, including the one the SIGINT handler holds.

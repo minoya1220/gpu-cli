@@ -32,6 +32,14 @@ class FakeGpu:
         self.responses[key] = {"code": code, "envelope": envelope, "sleep": sleep}
         self._save()
 
+    def offers(self, *prices: float, ids: list[int] | None = None) -> None:
+        """Script `gpu offers --provider vast --json`: one offer per price, listed in this order."""
+        ids = ids or list(range(1, len(prices) + 1))
+        rows = [{"id": i, "machine_id": 100 + i, "gpu": "RTX 4090", "num_gpus": 1, "gpu_ram_gb": 24.0,
+                 "price_per_hour": price, "reliability": 0.99, "verification": "verified",
+                 "location": "Region, ZZ"} for i, price in zip(ids, prices)]
+        self.reply("offers", {"provider": "vast", "mode": "container", "matched": len(rows), "offers": rows})
+
     def _save(self) -> None:
         (self.root / "responses.json").write_text(json.dumps(self.responses))
 

@@ -51,9 +51,23 @@ gpu run --gpu 'RTX 4090' --expire 30m --yes --env HF_TOKEN -- python train.py
 - Secrets: `--env NAME` sends a local variable over SSH stdin, never in arguments or Vast metadata. Job output is not filtered.
 - Results: write to `outputs/`. They land in `./gpu-runs/<time>-<id>/` with `log.txt` and `result.json`; add `gpu-runs/` to `.gitignore`.
 - `--expire` must exceed 10 minutes, which are reserved for downloading results. `--timeout` limits the readiness wait (SSH; on Modal, image build/pull and GPU scheduling), not the job.
+- Retries: when gpu picked the offer (`--yes`, no `--offer`) and the host fails before your command starts (it never answers SSH, stays loading, vanishes, or drops SSH during setup or upload), gpu destroys it, confirms the destroy, and launches again on another machine, up to `--retries N` more times (default 2; `0` turns it off). Each retry searches again with the same flags and caps and skips every machine that already failed in this launch. It keeps the original `--expire` deadline, counts the earlier attempts' bills against `max_session_spend` and `max_daily_spend`, and is refused with exit 15 like any launch when a cap would be passed. A failure after the start request (a non-zero exit, a crash, a timeout, an instance lost mid-run) is never retried, nor is a refusal, a provider rejection, or a launch with `--offer` (gpu suggests dropping it). Each failed attempt prints one line with its machine, location, stage, reason and bill; with `--json` the result has `attempts`, a list of `{"machine_id", "offer_id", "id", "gpu", "location", "price_per_hour", "phase", "error", "billed_seconds", "cost", "job_id"}`, oldest first, where `phase` is how far the attempt got (`searching`, `requested`, `created`, `booting`, `uploading` or `started`) and `error` is the exit code name, or null for the attempt that succeeded.
 - Ctrl-C once stops the job, downloads partial outputs and destroys the instance; twice skips the download; three times exits at once and prints the cleanup command. If the CLI dies, only the deadline remains.
 
 The job's exit code passes through. `run` adds 17 job timeout, 18 instance lost, 19 cleanup unverified (it may still bill: run `gpu down ID --yes`) and 130 cancelled.
+
+### Launch log: `gpu launches`
+
+`gpu run` and `gpu job start` append one JSON line per launch attempt to `~/.local/state/gpu/launches.jsonl` (`$XDG_STATE_HOME/gpu/`, next to `spend.json`): `time`, `owner`, `provider`, `machine_id`, `offer_id`, `id` (the instance), `gpu`, `location`, `price_per_hour`, `phase` (how far it got), `outcome` (`ok` or the exit code name), `host_failed` (it failed before the command started, through no fault of the request), `billed_seconds`, `cost` and `job_id` when there is one. It never holds the command, its arguments, file names, environment or anything secret. Each write replaces the file whole under a lock, so a line is all there or absent, and drops lines older than 30 days. The log never blocks or fails a launch: a log that cannot be read or written, or a damaged line, is reported once and ignored.
+
+A new launch skips offers on machines with a `host_failed` line in the last 24 hours, and says how many it skipped; `--retry-bad-hosts` uses them anyway, and a launch with `--offer` is never filtered. When every match was skipped, the launch exits 10 and names the flag.
+
+```sh
+gpu launches               # the 20 most recent attempts, newest first
+gpu launches --limit 100 --json
+```
+
+With `--json` the result has `launches` (the log lines, newest first) and `damaged_lines`.
 
 ### Async jobs: `gpu job`
 

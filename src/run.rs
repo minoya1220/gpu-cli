@@ -19,8 +19,13 @@ use crate::run_files;
 use crate::vast::offers::OfferSearch;
 use crate::vast::Vast;
 
+pub(crate) mod retry;
+pub(crate) mod stage;
 #[cfg(test)]
 mod tests;
+
+use retry::Attempt;
+pub(crate) use stage::Stage;
 
 pub const REMOTE_SOURCE: &str = include_str!("../remote/run_remote.sh");
 pub(crate) const DOWNLOAD_RESERVE: i64 = 600;
@@ -259,7 +264,33 @@ enum Selection {
     Modal(String, Option<crate::modal::Rates>),
 }
 
-fn choose(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, args: &UpArgs) -> Result<Selection> {
+/// `offers` without those on machines that failed before their job started
+/// in the last 24 hours; says how many it skipped.
+fn skip_bad(ctx: &Ctx, offers: Vec<Dict>, bad: &[String]) -> Result<Vec<Dict>> {
+    let found = offers.len();
+    let offers = retry::without(offers, bad);
+    let skipped = found - offers.len();
+    if skipped > 0 && offers.is_empty() {
+        return Err(Error::status(
+            ExitCode::NoCapacity,
+            "Every matching offer is on a machine that failed before its job started in the last 24 hours (see gpu launches). Pass --retry-bad-hosts to use them.",
+        ));
+    }
+    if skipped > 0 {
+        ctx.eprintln(&format!(
+            "Skipped {skipped} offer(s) on machines that failed before their job started in the last 24 hours; --retry-bad-hosts uses them."
+        ))?;
+    }
+    Ok(offers)
+}
+
+fn choose(
+    ctx: &Ctx,
+    flags: &RunFlags,
+    cfg: &Dict,
+    args: &UpArgs,
+    bad: &[String],
+) -> Result<Selection> {
     if ctx.interactive() {
         let modal_only = flags.provider == Some(Provider::Modal);
         let search = if modal_only {
@@ -318,16 +349,12 @@ fn choose(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, args: &UpArgs) -> Result<Sele
             return Ok(Selection::Vast(offer));
         }
         let search = search.ok_or_else(|| Error::usage("Modal requires --gpu MODEL."))?;
-        return crate::launch::select_offer(
-            ctx,
-            search.offers("container", picks.gpu.as_deref())?,
-            args,
-        )
-        .map(Selection::Vast);
+        let offers = skip_bad(ctx, search.offers("container", picks.gpu.as_deref())?, bad)?;
+        return crate::launch::select_offer(ctx, offers, args).map(Selection::Vast);
     }
     let search = OfferSearch::new(Vast::new(ctx), args, cfg)?;
-    crate::launch::select_offer(ctx, search.offers("container", flags.gpu.as_deref())?, args)
-        .map(Selection::Vast)
+    let offers = skip_bad(ctx, search.offers("container", flags.gpu.as_deref())?, bad)?;
+    crate::launch::select_offer(ctx, offers, args).map(Selection::Vast)
 }
 
 /// `cwd` is explicit so all file tests are isolated without process-wide chdir.
@@ -357,79 +384,295 @@ fn run_inner(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, cwd: &Path, detached: bool
     let job = prepare(ctx, flags, cfg, cwd, detached)?;
     let phase = Phase::start(ctx, "launch");
     report_plan(ctx, flags, &job);
-    let (mut backend, selected) = select_backend(ctx, flags, &job)?;
+    let log = crate::launches::Log::new(ctx);
+    // A named offer is the user's choice, even on a machine that failed.
+    let bad = if flags.retry_bad_hosts || flags.offer.is_some() {
+        Vec::new()
+    } else {
+        log.bad_machines(ctx)
+    };
+    let (mut backend, selected, mut offer) = select_backend(ctx, flags, &job, &bad)?;
     if detached && backend.provider() != Provider::Vast {
         return Err(crate::job::vast_only());
     }
-    let Some((request, ledger, rate)) = approve(ctx, flags, &selected, &job, backend.as_ref())?
-    else {
+    let Some(mut quote) = approve(ctx, flags, &selected, &job, backend.as_ref())? else {
         return Ok(());
     };
-    let (results, staging) = stage_results(ctx, cwd)?;
+    // gpu retries only an offer it chose itself; a named offer is the user's.
+    let may_retry = backend.provider() == Provider::Vast && flags.yes && flags.offer.is_none();
+    let mut retries = flags.retries;
+    let mut attempts: Vec<Attempt> = Vec::new();
     // Before create, Ctrl-C cancels at once: nothing has been rented yet.
     ctx.begin_run();
-    let mut session = Session {
-        created_id: None,
-        ledger,
-        run_id: String::new(),
-        local: results.clone(),
-        paths: None,
-        launched: false,
-        rate,
-        created_at: 0,
-    };
-    let mut outcome = execute(
-        &phase,
+    let launch = Launch {
+        phase: &phase,
         flags,
-        &job,
-        backend.as_mut(),
-        &request,
-        (&results, staging.path()),
-        &mut session,
-    );
-    // A create failure without an ID cannot be cleaned up, just as before.
-    let Some(id) = session.created_id.clone() else {
-        return outcome;
+        selected: &selected,
+        job: &job,
+        cwd,
+        started,
+        bad: &bad,
     };
-    if detached && outcome.is_ok() {
-        // The job runs on without this process: save what a later one needs
-        // to find it, and leave the instance and its expiry to the job.
-        outcome = match session.paths.as_ref() {
-            Some(paths) => crate::job::save_started(
+    loop {
+        let (outcome, attempt) = launch.attempt(backend.as_mut(), &quote, offer.take());
+        let host_failed = outcome
+            .as_ref()
+            .err()
+            .is_some_and(|error| retry::host_failed_before_start(&attempt.stage, error))
+            && attempt.billed_seconds.is_some()
+            && ctx.interrupts() == 0;
+        if host_failed {
+            let _ = ctx.eprintln(&attempt.summary(attempts.len() + 1));
+        }
+        log.record(
+            ctx,
+            &crate::launches::line(
                 ctx,
-                crate::job::Start {
-                    run_id: &session.run_id,
-                    instance: &id,
-                    owner: crate::owner::from_cfg(&job.cfg),
-                    gpu: selected.gpu.clone(),
-                    command: &flags.command,
-                    source: job.source.clone(),
-                    rate: session.rate,
-                    created_at: session.created_at,
-                    deadline: job.deadline.as_second(),
-                    linger: job.linger,
-                    outputs: &flags.outputs,
-                    local: &session.local,
-                    paths,
-                },
+                crate::owner::from_cfg(&job.cfg),
+                backend.provider(),
+                &attempt,
+                host_failed,
             ),
-            None => Err(Error::msg("Job start left no remote paths.")),
+        );
+        let results = attempt.results.clone();
+        attempts.push(attempt);
+        ctx.result("attempts", retry::report(&attempts));
+        let outcome = match results {
+            Some(local) => write_result(ctx, &local, outcome),
+            None => outcome,
         };
-        if outcome.is_ok() {
-            ctx.set_interrupt_notice(None);
-            phase.set("started");
-            return Ok(());
+        if !host_failed {
+            return outcome;
+        }
+        if !may_retry {
+            if flags.offer.is_some() {
+                let _ = ctx.eprintln("The named offer's host failed before the command started. gpu retries on another machine only when it picks the offer: drop --offer to let it.");
+            }
+            return outcome;
+        }
+        if retries == 0 {
+            return outcome;
+        }
+        retries -= 1;
+        match launch.next(&attempts) {
+            Ok(Some(next)) => {
+                backend = next.backend;
+                offer = Some(next.offer);
+                quote = next.quote;
+            }
+            Ok(None) => return outcome,
+            // A cap or Ctrl-C ends the launch with its own error.
+            Err(error @ (Error::Status(ExitCode::SpendLimit, _) | Error::Cancelled(_))) => {
+                return Err(error)
+            }
+            Err(error) => {
+                let _ = ctx.eprintln(&format!("Could not retry: {}", error.text()));
+                return outcome;
+            }
         }
     }
-    let owned = Owned {
-        phase: &phase,
-        outputs: &flags.outputs,
-        deadline: job.deadline,
-        backend: backend.as_ref(),
-        session: &session,
-        id: &id,
-    };
-    settle(&owned, outcome, started)
+}
+
+/// What a launch attempt was approved with: the provider request, the
+/// estimate to reserve before create, and the hourly price.
+struct Quote {
+    request: Value,
+    ledger: Option<crate::spend::Budget>,
+    rate: f64,
+}
+
+/// The attempt after a failed one: a new machine and its approval.
+struct Next {
+    backend: Box<dyn RunBackend>,
+    offer: Dict,
+    quote: Quote,
+}
+
+/// What every attempt of one launch shares.
+struct Launch<'a> {
+    phase: &'a Phase<'a>,
+    flags: &'a RunFlags,
+    selected: &'a RunFlags,
+    job: &'a Prepared,
+    cwd: &'a Path,
+    started: f64,
+    /// Machines that failed before their job started in the last 24 hours.
+    bad: &'a [String],
+}
+
+impl Launch<'_> {
+    /// One attempt: create, upload and start (and follow, for `gpu run`),
+    /// then clean up whatever it created. The attempt records how far it got.
+    fn attempt(
+        &self,
+        backend: &mut dyn RunBackend,
+        quote: &Quote,
+        offer: Option<Dict>,
+    ) -> (Result<()>, Attempt) {
+        let mut attempt = Attempt {
+            offer,
+            rate: quote.rate,
+            stage: Stage::Searching,
+            error: None,
+            billed_seconds: None,
+            job_id: None,
+            results: None,
+        };
+        let outcome = self.attempt_inner(backend, quote, &mut attempt);
+        attempt.error = outcome.as_ref().err().cloned();
+        (outcome, attempt)
+    }
+
+    fn attempt_inner(
+        &self,
+        backend: &mut dyn RunBackend,
+        quote: &Quote,
+        attempt: &mut Attempt,
+    ) -> Result<()> {
+        let Launch {
+            phase, flags, job, ..
+        } = *self;
+        let ctx = phase.ctx;
+        let (results, staging) = stage_results(ctx, self.cwd)?;
+        let mut session = Session {
+            stage: Stage::Searching,
+            ledger: quote.ledger,
+            run_id: String::new(),
+            local: results.clone(),
+            paths: None,
+            rate: quote.rate,
+            created_at: 0,
+        };
+        let mut outcome = execute(
+            phase,
+            flags,
+            job,
+            backend,
+            &quote.request,
+            (&results, staging.path()),
+            &mut session,
+        );
+        attempt.stage = session.stage.clone();
+        // A create failure without an ID cannot be cleaned up, just as before.
+        let Some(id) = session.stage.id().map(str::to_owned) else {
+            return outcome;
+        };
+        if job.detached && outcome.is_ok() {
+            // The job runs on without this process: save what a later one needs
+            // to find it, and leave the instance and its expiry to the job.
+            outcome = match session.paths.as_ref() {
+                Some(paths) => crate::job::save_started(
+                    ctx,
+                    crate::job::Start {
+                        run_id: &session.run_id,
+                        instance: &id,
+                        owner: crate::owner::from_cfg(&job.cfg),
+                        gpu: self.selected.gpu.clone(),
+                        command: &flags.command,
+                        source: job.source.clone(),
+                        rate: session.rate,
+                        created_at: session.created_at,
+                        deadline: job.deadline.as_second(),
+                        linger: job.linger,
+                        outputs: &flags.outputs,
+                        local: &session.local,
+                        paths,
+                    },
+                ),
+                None => Err(Error::msg("Job start left no remote paths.")),
+            };
+            if outcome.is_ok() {
+                attempt.job_id = Some(session.run_id.clone());
+                ctx.set_interrupt_notice(None);
+                phase.set("started");
+                return Ok(());
+            }
+        }
+        let owned = Owned {
+            phase,
+            outputs: &flags.outputs,
+            deadline: job.deadline,
+            backend: &*backend,
+            session: &session,
+            id: &id,
+        };
+        let (outcome, billed) = settle(&owned, outcome, self.started);
+        attempt.billed_seconds = billed;
+        attempt.results = Some(session.local.clone());
+        outcome
+    }
+
+    /// The next attempt after a host failed before the command started:
+    /// search again with the same flags and caps, without the machines that
+    /// already failed, and price it against the caps with the earlier
+    /// attempts' bills. `None` when there is no time or no machine left.
+    fn next(&self, attempts: &[Attempt]) -> Result<Option<Next>> {
+        let Launch {
+            phase, flags, job, ..
+        } = *self;
+        let ctx = phase.ctx;
+        ctx.check_cancelled()?;
+        if ctx.clock.now().as_second() >= job.deadline.as_second() - DOWNLOAD_RESERVE {
+            ctx.eprintln(
+                "No time is left in the job's lifetime for another attempt; not retrying.",
+            )?;
+            return Ok(None);
+        }
+        let mut excluded: Vec<String> = attempts.iter().filter_map(Attempt::machine).collect();
+        excluded.extend(self.bad.iter().cloned());
+        let search = OfferSearch::new(Vast::new(ctx), &job.args, &job.cfg)?;
+        let offers = retry::without(search.offers("container", flags.gpu.as_deref())?, &excluded);
+        let Some(offer) = offers.into_iter().next() else {
+            ctx.eprintln("No other machine matches the search; not retrying.")?;
+            return Ok(None);
+        };
+        let backend = crate::vast::run::VastBackend::new(offer.clone());
+        let plan = backend.plan(ctx, self.selected, &job.cfg, job.deadline, label(job))?;
+        let earlier: f64 = attempts.iter().filter_map(Attempt::cost).sum();
+        let ledger = crate::guardrails::spending_after(
+            ctx,
+            &job.cfg,
+            Some(plan.rate),
+            Some(job.deadline),
+            earlier,
+        )?;
+        let request = plan.request?;
+        // Refused retries above leave the failed attempt's report in place.
+        reset_attempt_results(ctx);
+        phase.set("launch");
+        ctx.result("price_per_hour", Value::Float(plan.rate));
+        ctx.result("gpu", plan.gpu);
+        ctx.result("gpu_ram_gb", crate::vast::offers::gpu_ram_value(&offer));
+        let quote = Quote {
+            request,
+            ledger,
+            rate: plan.rate,
+        };
+        Ok(Some(Next {
+            backend: Box::new(backend),
+            offer,
+            quote,
+        }))
+    }
+}
+
+/// Clear what the failed attempt reported about its own instance, so the
+/// next attempt's result does not inherit it.
+fn reset_attempt_results(ctx: &Ctx) {
+    for key in ["created", "destroyed", "expiry_armed"] {
+        ctx.result(key, Value::Bool(false));
+    }
+    for key in [
+        "id",
+        "run_id",
+        "log_path",
+        "log_tail",
+        "exit_code",
+        "downloaded_bytes",
+        "billed_seconds",
+    ] {
+        ctx.remove_result(key);
+    }
 }
 
 /// Everything `gpu run` checks and builds locally before choosing hardware.
@@ -453,15 +696,15 @@ struct Prepared {
 
 /// What a run owns once a paid instance may exist.
 pub(crate) struct Session {
-    pub(crate) created_id: Option<String>,
+    /// How far the launch got: the instance it owns, and whether the start
+    /// request went out.
+    pub(crate) stage: Stage,
     /// The launch estimate to reserve right before create.
     pub(crate) ledger: Option<crate::spend::Budget>,
     pub(crate) run_id: String,
     pub(crate) local: PathBuf,
     /// The remote state root and job directory, once known.
     pub(crate) paths: Option<(String, String)>,
-    /// Whether the job start request went out.
-    pub(crate) launched: bool,
     /// The hourly price the plan was approved at.
     pub(crate) rate: f64,
     /// When the instance was created, as the clock read it.
@@ -706,17 +949,20 @@ fn select_backend(
     ctx: &Ctx,
     flags: &RunFlags,
     job: &Prepared,
-) -> Result<(Box<dyn RunBackend>, RunFlags)> {
+    bad: &[String],
+) -> Result<(Box<dyn RunBackend>, RunFlags, Option<Dict>)> {
     let mut selected = flags.clone();
+    let mut chosen = None;
     let backend: Box<dyn RunBackend> = if let Some(provider) = flags.provider.filter(|p| p.amd()) {
         Box::new(crate::amd::Backend(provider))
     } else if flags.provider == Some(Provider::Modal) && (flags.gpu.is_some() || !ctx.interactive())
     {
         Box::new(crate::modal::ModalBackend::new(None))
     } else {
-        match choose(ctx, flags, &job.cfg, &job.args)? {
+        match choose(ctx, flags, &job.cfg, &job.args, bad)? {
             Selection::Vast(offer) => {
                 ctx.result("gpu_ram_gb", crate::vast::offers::gpu_ram_value(&offer));
+                chosen = Some(offer.clone());
                 Box::new(crate::vast::run::VastBackend::new(offer))
             }
             Selection::Modal(name, rates) => {
@@ -729,7 +975,7 @@ fn select_backend(
         }
     };
     ctx.result("provider", Value::str(backend.provider().key()));
-    Ok((backend, selected))
+    Ok((backend, selected, chosen))
 }
 
 /// Price the plan against the spending limits, then end a dry run or ask for
@@ -740,16 +986,8 @@ fn approve(
     selected: &RunFlags,
     job: &Prepared,
     backend: &dyn RunBackend,
-) -> Result<Option<(Value, Option<crate::spend::Budget>, f64)>> {
-    let label = job
-        .upload
-        .root
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
-    let label = crate::owner::tag(&label, &job.cfg);
-    let plan = backend.plan(ctx, selected, &job.cfg, job.deadline, label)?;
+) -> Result<Option<Quote>> {
+    let plan = backend.plan(ctx, selected, &job.cfg, job.deadline, label(job))?;
     let rate = plan.rate;
     let ledger = crate::guardrails::spending(ctx, &job.cfg, Some(rate), Some(job.deadline))?;
     let estimate = rate * job.seconds as f64 / 3600.0;
@@ -794,7 +1032,23 @@ fn approve(
             "Not enough time remains before expiry; choose a longer --expire.",
         ));
     }
-    Ok(Some((request, ledger, rate)))
+    Ok(Some(Quote {
+        request,
+        ledger,
+        rate,
+    }))
+}
+
+/// The instance label: the project directory's name, tagged with the owner.
+fn label(job: &Prepared) -> String {
+    let name = job
+        .upload
+        .root
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    crate::owner::tag(&name, &job.cfg)
 }
 
 /// Prove the destination is writable before spending anything. Keep a unique
@@ -837,10 +1091,11 @@ fn execute(
         });
     let backend_key = backend.provider().key();
     let mut reservation = crate::spend::reserve(ctx, session.ledger)?;
+    session.stage.request()?;
     let launched = backend.launch(ctx, request, job.deadline, timeout, &mut |id, named| {
         // Record ownership before any local I/O can fail. Launch readiness
         // failures must still reach provider-state-verified destruction.
-        session.created_id = Some(id.to_string());
+        session.stage.created(id)?;
         session.created_at = ctx.clock.now().as_second();
         crate::spend::claim_best_effort(
             ctx,
@@ -859,15 +1114,16 @@ fn execute(
             "log_path",
             Value::str(session.local.join("log.txt").to_string_lossy()),
         );
-        Ok(())
+        session.stage.booting()
     });
     let id = match launched {
-        Err(error) if error.is_rejection() && session.created_id.is_none() => {
+        Err(error) if error.is_rejection() && session.stage.id().is_none() => {
             crate::spend::release_best_effort(ctx, reservation.take());
             return Err(error);
         }
         launched => launched?,
     };
+    session.stage.uploading()?;
     let run_id = session.run_id.clone();
     let jobdir = format!("/workspace/gpu-run-{run_id}");
     let root = format!("/root/.local/state/gpu-run/{run_id}");
@@ -927,7 +1183,16 @@ fn execute(
         shell_quote(&root),
         shell_quote(&run_id)
     );
-    session.launched = true;
+    // A job started after its own deadline is killed at once with exit 17
+    // and an empty log: fail the launch instead, before anything runs.
+    if ctx.clock.now().as_second() >= job.deadline.as_second() - DOWNLOAD_RESERVE {
+        return Err(Error::status(
+            ExitCode::WaitTimeout,
+            "Booting and uploading used all of the job's time (its lifetime minus the 10 minutes kept for results); the command was not started.",
+        )
+        .next("retry with a longer --expire"));
+    }
+    session.stage.start()?;
     checked(
         ctx,
         backend,
@@ -949,8 +1214,9 @@ fn execute(
 }
 
 /// After a created instance's job ends, however it ended: recover the log
-/// and outputs, destroy the instance, and write `result.json`.
-fn settle(owned: &Owned, mut outcome: Result<()>, started: f64) -> Result<()> {
+/// and outputs, destroy the instance, and write `result.json`. Also returns
+/// the seconds the instance billed, once its destroy is confirmed.
+fn settle(owned: &Owned, mut outcome: Result<()>, started: f64) -> (Result<()>, Option<i64>) {
     let Owned {
         phase,
         backend,
@@ -972,7 +1238,7 @@ fn settle(owned: &Owned, mut outcome: Result<()>, started: f64) -> Result<()> {
     if modal_lost && ctx.interrupts() == 0 {
         outcome = Err(Error::status(
             ExitCode::InstanceLost,
-            if session.launched {
+            if session.stage.started() {
                 "Modal sandbox ended while the job was running (possibly preempted); recovering the last committed outputs.".into()
             } else {
                 format!("Modal sandbox ended during {}, before the job started; the job never ran. A sandbox stops itself when its upload makes no progress for 5 minutes; check network access to Modal.", phase.get())
@@ -981,7 +1247,7 @@ fn settle(owned: &Owned, mut outcome: Result<()>, started: f64) -> Result<()> {
     }
     // Before the start request nothing ran, so there is no log or output to
     // fetch: go straight to cleanup.
-    if let Some(paths) = session.paths.as_ref().filter(|_| session.launched) {
+    if let Some(paths) = session.paths.as_ref().filter(|_| session.stage.started()) {
         if modal_lost {
             if ctx.interrupts() < 2 {
                 phase.set("download");
@@ -1006,6 +1272,7 @@ fn settle(owned: &Owned, mut outcome: Result<()>, started: f64) -> Result<()> {
     }
     phase.set("cleanup");
     let cleaned = backend.destroy(ctx, id);
+    let mut billed_seconds = None;
     if let Err(error) = cleaned {
         outcome = Err(error);
         failure_phase = Value::str("cleanup");
@@ -1013,6 +1280,7 @@ fn settle(owned: &Owned, mut outcome: Result<()>, started: f64) -> Result<()> {
         // From create to the confirmed destroy: what the instance billed,
         // reported so a caller with its own ledger can settle the same way.
         let billed = (ctx.clock.now().as_second() - session.created_at).max(0);
+        billed_seconds = Some(billed);
         ctx.result("destroyed", Value::Bool(true));
         ctx.result("billed_seconds", Value::Int(billed));
         crate::spend::settle_best_effort(
@@ -1044,6 +1312,12 @@ fn settle(owned: &Owned, mut outcome: Result<()>, started: f64) -> Result<()> {
     } else {
         ctx.result("phase", failure_phase);
     }
+    (outcome, billed_seconds)
+}
+
+/// Write the run's envelope to `result.json` in its results folder, once
+/// the attempt is recorded in it.
+fn write_result(ctx: &Ctx, local: &Path, mut outcome: Result<()>) -> Result<()> {
     let object = crate::output::envelope(ctx, "run", &outcome);
     if local.exists() {
         if let Err(error) = fs::write(local.join("result.json"), pyjson::dumps(&object, None)) {
@@ -1082,7 +1356,7 @@ pub(crate) fn recover(owned: &Owned, paths: &(String, String), outcome: &mut Res
     };
     let status = || response().and_then(|out| parse_status(&out.stdout));
     let mut last = None;
-    if outcome.is_err() && session.launched {
+    if outcome.is_err() && session.stage.started() {
         let _ = checked(
             ctx,
             backend,

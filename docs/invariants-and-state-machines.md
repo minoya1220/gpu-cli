@@ -16,6 +16,9 @@ the `should_panic` harness, now runs as a normal passing test, and a Kani
 proof covers the new per-field `merge`. INV-E, INV-SEC, INV-SUM and the
 launch typestate are left as they were, to do when that code next changes.
 
+The third round (automatic retries before the job starts) made the launch
+typestate explicit; see [Launch lifecycle](#launch-lifecycle-srcrunstagers-srcrunrs-srcvastrunrs).
+
 Where a section describes the code before its fix, its line numbers are as
 of PR 36.
 
@@ -80,7 +83,7 @@ What the rental agent reported, checked against the code:
 | Result | Count | Invariants |
 |--------|-------|------------|
 | Proved | 4 | INV-ID (Kani), INV-G (Kani), INV-DC (from the code), INV-ENV (from the code) |
-| Held under random cases | 9 | INV-J1 (500), INV-J2 (500), INV-L1 (500), INV-P1 (1,000), INV-S1 one-token (2,000), INV-S2 (2,000), INV-M1 (1,000), INV-M6 read (1,000), INV-M6 inline (2,000) |
+| Held under random cases | 10 | INV-J1 (500), INV-J2 (500), INV-L1 (500), INV-P1 (1,000), INV-S1 one-token (2,000), INV-S2 (2,000), INV-M1 (1,000), INV-M6 read (1,000), INV-M6 inline (2,000), INV-M7 (64 gpu, 40 server) |
 | Fixed in the second round | 11 | INV-1, INV-2, INV-C, INV-9 (`67d1d0e`); INV-L2 (`d7179a7`); INV-O1 (`cddbe81`); INV-S1 (`aa1195d`); INV-M2, INV-M3, INV-M4, INV-M5 (`a019ba2`) |
 | Broken | 0 | |
 | Not well defined | 3 | INV-E (expiry), INV-SEC (printed output), INV-SUM (ledger total) |
@@ -203,46 +206,74 @@ and INV-C: `outputs`, `cancel`, `ls` and the MCP server can all see that a
 destroy is owed and retry it. Each field being monotonic is what makes
 `merge` safe, and it is small enough for a Kani proof over all pairs.
 
-### Launch lifecycle (`src/run.rs`, `src/vast/run.rs`, `src/launch.rs`)
+### Launch lifecycle (`src/run/stage.rs`, `src/run.rs`, `src/vast/run.rs`)
 
-The launch state is spread over the JSON `created` result, the `Session`
-struct (`src/run.rs:455`), an `Option<Reservation>` and call order:
+**Made explicit in the third round.** Before it, the launch state was spread
+over the JSON `created` result, a `created_id: Option<String>` and a
+`launched: bool` on `Session`, an `Option<Reservation>` and call order. It is
+now one type, `Stage` (`src/run/stage.rs`), held by `Session`:
 
-| Step | Marker |
-|------|--------|
-| planned | `created: false`, `expiry_armed: false` (`src/run.rs:653-655`, `src/launch.rs:55-56`) |
-| create request sent | `created: null` (`src/vast/run.rs:97`) |
-| Vast refused | `created: false` (`src/vast/run.rs:107`) |
-| created | `created: true`, `id` (`src/vast/run.rs:120`); the callback sets `session.created_id` and claims the reservation (`src/run.rs:843-849`) |
-| reachable | `wait_for_ssh` returns |
-| expiry armed | `expiry_armed: true` (`src/vast/run.rs:140-142`) |
-| upload, start, run, download | `phase` strings via `Phase::set` |
-| settled | `settle` (`src/run.rs:953`) destroys `session.created_id` |
+| Stage | What is true | Set by |
+|-------|--------------|--------|
+| `Searching` | Nothing rented, no create request sent | `Session` starts here |
+| `Requested` | The create request went out; the answer is not known | `request()`, right before `backend.launch` |
+| `Created(id)` | The provider created `id`; the reservation is claimed under it | `created(id)`, first thing in the `created` callback |
+| `Booting(id)` | The run owns `id` locally (run ID, results folder) and waits for SSH, then arms expiry | `booting()`, last thing in the callback |
+| `Uploading(id)` | `id` answers SSH and its expiry is armed; the files go up | `uploading()`, after `launch` returns |
+| `Started(id)` | The start request went out: the user's command may be running | `start()`, immediately before the start request |
+
+Each transition checks its predecessor and refuses anything else, and the
+stages after `Created` take the ID from the stage before, so the ID never
+changes once known. The JSON `created` field keeps its meaning for the MCP
+server (`false` before `Requested`, `null` at `Requested`, `true` from
+`Created`).
+
+`Stage::started()` is the one question the retry logic asks: only a
+`Started` launch can have run the user's command. `gpu job outputs` resumes a
+saved job as `Started`. Anything before `Started` is a launch failure; the
+job record's states (`src/job/record.rs`) take over after it.
+
+A launch whose boot and upload used up the job's time (its lifetime minus the
+10 minutes kept for results) now fails before `Started` with exit 14 and
+"the command was not started". Before, the start request still went out and
+the supervisor killed the job at once, which a caller saw as a started job
+with exit 17, `timed_out` and an empty log.
 
 Illegal or stuck states: a create reply with no instance ID ends in
-`CleanupUnverified` with `created: null`; the reservation is kept and nothing
-can destroy the instance, by design, with a message to check `gpu ls`. No
-other illegal state is reachable: destroyed implies created is
-[INV-DC](#inv-dc-destroyed-implies-created).
+`CleanupUnverified` at `Requested`; the reservation is kept and nothing can
+destroy the instance, by design, with a message to check `gpu ls`.
+Destroyed implies created is [INV-DC](#inv-dc-destroyed-implies-created).
+Tested in `src/run/stage.rs` (a property test over any sequence of
+transition calls) and `src/run/tests/launch_stages.rs`.
 
-Recommendation: **make it explicit, as a typestate, when this code is next
-touched.** It is correct today, but the MCP server's decision to give a
-reservation back depends on the exact meaning of `created`
-(`mcp/src/gpu_mcp/tools.py:328`), so that meaning is an interface:
+**Retries** (`src/run/retry.rs`, the loop in `run_inner`). A launch is a
+sequence of attempts, each with its own `Stage`. An attempt is retried on
+another machine only when all of these hold:
 
-```rust
-struct Planned { reservation: Option<Reservation> }
-struct Requested { reservation: Option<Reservation> }
-struct Created { id: String }          // the reservation is claimed here
-struct Armed { id: String, alias: String }
+- gpu picked the offer (`--yes`, Vast, no `--offer`);
+- the attempt ended at `Booting` or `Uploading`, so the start request never
+  went out;
+- the failure came from the host (SSH never answered, the instance stayed
+  loading or vanished, SSH dropped while arming expiry or uploading), not a
+  refusal, a provider rejection, a provider API error or Ctrl-C;
+- the failed instance's destroy was confirmed, which gives its billed
+  seconds.
 
-impl Planned { fn request(self, ctx: &Ctx) -> Result<Requested> }
-impl Requested {
-    /// Err(Refused) gives the reservation back; Err(Unknown) keeps it.
-    fn created(self, reply: Reply) -> Result<Created, Requested>
-}
-impl Created { fn arm(self, ctx: &Ctx, deadline: Timestamp) -> Result<Armed> }
-```
+The next attempt searches again with the same flags, drops every offer on a
+machine that already failed in this launch, and is priced against
+`max_session_spend` with the earlier attempts' bills added, and against
+`max_daily_spend`, whose ledger already holds them. A refused cap ends the
+launch with exit 15. Every attempt keeps the original deadline, so attempts
+never overlap and the launch never runs past the lifetime it was approved
+for. Invariants: every created instance ends destroyed or destroy-owed
+(exit 19 stops the retries), and the user's command starts at most once.
+Tested in `src/run/tests/retry.rs`.
+
+Every attempt also appends a line to the launch log (`src/launches.rs`,
+`launches.jsonl`), and a new launch skips machines with a `host_failed` line
+in the last 24 hours. The log is advisory: a failure to read or write it is
+reported once and never changes the launch's outcome. Tested in
+`src/run/tests/launch_log.rs`.
 
 ### Expiry (`src/vast/expiry.rs`, `remote/expiry_remote.sh`, `remote/expiry_guard.sh`)
 
@@ -646,6 +677,29 @@ changes nothing. It assumes a launch settles at or below its reservation,
 which holds because gpu keeps the rented price at or under `--max-price`
 (`src/vast/offers.rs:150`, `src/vast/offers.rs:226`).
 
+### INV-M7: one MCP launch's attempts bill at most its reservation
+
+**Held.** `run_job` reserves the most it may rent at per hour (the price of
+the third cheapest offer matching its filters, or of the dearest when fewer
+match, so each of gpu's two retries has another machine under it; or the
+named offer's price) times the lifetime, and starts gpu with that price as
+`--max-price` and `--retries 2`. gpu's retries run one after another, each
+after the previous instance's destroy is confirmed, under the deadline set when
+the launch began, and every retry searches under the same `--max-price`. So the
+attempts' billed times add up to at most the lifetime, each at most the
+reserved price. `every_instance_ends_destroyed_or_owed_and_the_command_runs_at_most_once`
+(`src/run/tests/retry_property.rs`) checks over random hosts, retry counts and
+price caps that every created instance rented at most `--max-price` and that
+together they billed at most `--max-price` × lifetime, counting an instance
+still live as billing until the deadline. On the server,
+`test_a_retried_launch_never_counts_more_than_its_reservation` checks over
+random offer lists that the reserved price is the third cheapest (or dearest)
+listed and that the ledger never counts more than the reservation for such a
+launch, and
+`_check_reservation` (`mcp/src/gpu_mcp/tools.py`) checks every launch's
+reported attempts: if gpu reports a price above the reservation's, the most
+the launch can bill is counted in full and the result carries a warning.
+
 ### INV-S1: a secret assignment is always redacted
 
 **Fixed in `aa1195d`.** A quoted value is redacted to its closing quote, and an
@@ -788,8 +842,8 @@ with its test already written:
   (INV-S1);
 - checked subtraction in `elapsed` and `apply` (INV-9).
 
-The launch typestate and the stored expiry state are worth doing when that
-code is next changed, not on their own.
+The stored expiry state is worth doing when that code is next changed, not
+on its own. The launch typestate was done in the third round.
 
 ## How to run everything
 

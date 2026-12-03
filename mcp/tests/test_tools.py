@@ -29,7 +29,14 @@ def call(tools, tool, caller="owner", **kwargs):
     return run(go())
 
 
+def starts(fake_gpu) -> list[dict]:
+    """The gpu job start calls, leaving out the offer searches before them."""
+    return [c for c in fake_gpu.calls() if c["argv"][1:3] == ["job", "start"]]
+
+
 def started(fake_gpu, job_id="job-1", rate=0.5):
+    """gpu job start succeeds at `rate`, the price of the one offer the search lists."""
+    fake_gpu.offers(rate)
     fake_gpu.reply("job start", {**job(job_id), "price_per_hour": rate, "phase": "started",
                                  "results_dir": "/x/gpu-runs/" + job_id, "source_repo": "acme/widgets",
                                  "source_ref": "my-branch", "source_commit": "a" * 40, "created": True})
@@ -42,11 +49,13 @@ def test_run_job_maps_arguments_and_keeps_secrets_out(tools, fake_gpu, config):
     assert result["job_id"] == "job-1"
     assert result["source_commit"] == "a" * 40
     assert "results_dir" not in result and "outputs_dir" not in result
-    [c] = fake_gpu.calls()
+    search, c = fake_gpu.calls()
+    assert "--max-price=0.8" in search["argv"]
+    # The only match rents at $0.50/hr, so that is gpu's price cap.
     assert c["argv"] == [
-        "--json", "job", "start", "--yes", "--gpu=RTX 4090", "--num-gpus=1", "--max-price=0.8",
+        "--json", "job", "start", "--yes", "--gpu=RTX 4090", "--num-gpus=1", "--max-price=0.5",
         "--disk=40", "--expire=2h", "--owner=owner", "--source-repo=acme/widgets", "--ref=my-branch",
-        "--outputs=outputs", "--setup=pip install -e .", "--include=scripts/job.sh",
+        "--outputs=outputs", "--retries=2", "--setup=pip install -e .", "--include=scripts/job.sh",
         "--", "python", "train.py",
     ]
     workdir = config.data_dir / "work"
@@ -55,7 +64,7 @@ def test_run_job_maps_arguments_and_keeps_secrets_out(tools, fake_gpu, config):
     assert "GPU_MCP_GITHUB_CLIENT_SECRET" not in c["env_keys"]
     assert "GPU_MCP_GITHUB_CLIENT_ID" not in c["env_keys"]
     assert "GPU_OWNER" not in c["env_keys"]
-    # The reservation becomes the rented price times the lifetime.
+    # The reservation is the rented price times the lifetime.
     assert tools.ledger.spent("owner") == pytest.approx(0.5 * 2)
     [line] = audit_lines(config)
     assert line["tool"] == "run_job" and line["status"] == "ok" and line["caller"] == "owner"
@@ -64,10 +73,11 @@ def test_run_job_maps_arguments_and_keeps_secrets_out(tools, fake_gpu, config):
     assert "echo hi" not in json.dumps(line)
 
 
-def test_run_job_defaults_price_to_cap(tools, fake_gpu):
+def test_run_job_searches_under_the_cap_by_default(tools, fake_gpu):
     started(fake_gpu)
     call(tools, "run_job", **RUN)
-    assert "--max-price=1.0" in fake_gpu.calls()[0]["argv"]
+    search, start = fake_gpu.calls()
+    assert "--max-price=1.0" in search["argv"] and "--max-price=0.5" in start["argv"]
 
 
 @pytest.mark.parametrize(
@@ -110,7 +120,7 @@ def test_daily_cap_counts_earlier_jobs(tools, fake_gpu, config):
     assert tools.ledger.spent("owner") == pytest.approx(4.0)
     with pytest.raises(ToolError, match=r"daily spend cap for owner is \$5.00; \$4.00"):
         call(tools, "run_job", **{**RUN, "expire": "2h"})
-    assert len(fake_gpu.calls()) == 1
+    assert len(starts(fake_gpu)) == 1
     # A cheaper job that fits under the remaining budget is fine.
     call(tools, "run_job", **{**RUN, "expire": "30m", "max_price": 1.0})
     assert audit_lines(config)[1]["status"] == "refused"
@@ -122,10 +132,11 @@ def test_daily_cap_is_per_caller(tmp_path, fake_gpu):
     started(fake_gpu, rate=1.0)
     call(tools, "run_job", **{**RUN, "expire": "4h"})
     call(tools, "run_job", caller="friend", **{**RUN, "expire": "4h"})
-    assert "--owner=friend" in fake_gpu.calls()[1]["argv"]
+    assert "--owner=friend" in starts(fake_gpu)[1]["argv"]
 
 
 def test_failed_launch_gives_back_only_uncreated_reservations(tools, fake_gpu):
+    fake_gpu.offers(0.5)
     fake_gpu.reply("job start", {"created": False}, code=10, error="No capacity")
     with pytest.raises(ToolError, match="No capacity"):
         call(tools, "run_job", **RUN)
@@ -133,29 +144,84 @@ def test_failed_launch_gives_back_only_uncreated_reservations(tools, fake_gpu):
     fake_gpu.reply("job start", {"created": None}, code=14, error="Readiness timeout")
     with pytest.raises(ToolError, match="Readiness timeout"):
         call(tools, "run_job", **RUN)
-    assert tools.ledger.spent("owner") == pytest.approx(2.0)
+    assert tools.ledger.spent("owner") == pytest.approx(1.0)
     # A failure before planning (an unknown ref) reports an empty result.
     fake_gpu.reply("job start", {}, code=2, error="Unknown ref main in acme/widgets.")
     with pytest.raises(ToolError, match="Unknown ref"):
         call(tools, "run_job", **RUN)
-    assert tools.ledger.spent("owner") == pytest.approx(2.0)
+    assert tools.ledger.spent("owner") == pytest.approx(1.0)
 
 
 def test_a_launch_that_fails_after_create_settles_at_the_time_billed(tools, fake_gpu):
     # Rented at $0.5/hr, then the start failed and gpu destroyed it after 6 minutes.
+    fake_gpu.offers(0.5)
     fake_gpu.reply("job start", {"created": True, "price_per_hour": 0.5, "destroyed": True,
                                  "billed_seconds": 360}, code=1, error="Job start failed")
     with pytest.raises(ToolError, match="Job start failed"):
         call(tools, "run_job", **RUN)
     assert tools.ledger.spent("owner") == pytest.approx(0.05)
     [entry] = json.loads(tools.ledger.path.read_text())["owner"]
-    assert entry["billed"] == pytest.approx(0.05) and entry["estimate"] == pytest.approx(2.0)
+    assert entry["billed"] == pytest.approx(0.05) and entry["estimate"] == pytest.approx(1.0)
     # A destroy gpu could not confirm may bill to the deadline: the rented price times the lifetime.
     fake_gpu.reply("job start", {"created": True, "price_per_hour": 0.5, "destroyed": False},
                    code=19, error="Cleanup unverified")
     with pytest.raises(ToolError, match="Cleanup unverified"):
         call(tools, "run_job", **RUN)
     assert tools.ledger.spent("owner") == pytest.approx(0.05 + 1.0)
+
+
+FAILED_ATTEMPT = {"machine_id": 11, "offer_id": 1, "id": "1001", "gpu": "RTX 4090", "location": "Region, ZZ",
+                  "price_per_hour": 0.4, "phase": "booting", "error": "wait_timeout", "billed_seconds": 90,
+                  "cost": 0.01, "job_id": None}
+
+
+def test_a_retried_launch_bills_each_failed_attempt(tools, fake_gpu):
+    # gpu's first machine never booted ($0.4/hr for 90 s, $0.01); the second ran the job.
+    final = {**FAILED_ATTEMPT, "machine_id": 12, "offer_id": 2, "id": "1002", "phase": "started",
+             "error": None, "billed_seconds": None, "cost": None, "job_id": "job-1"}
+    fake_gpu.offers(0.5)
+    fake_gpu.reply("job start", {**job("job-1"), "price_per_hour": 0.5, "phase": "started", "created": True,
+                                 "attempts": [FAILED_ATTEMPT, final]})
+    result = call(tools, "run_job", **RUN)
+    assert [a["phase"] for a in result["attempts"]] == ["booting", "started"]
+    assert result["attempts"][0]["instance_id"] == "1001" and "id" not in result["attempts"][0]
+    # The failed attempt's bill plus the running job's rented price times its
+    # lifetime, never more than the $1.00 reserved.
+    assert tools.ledger.spent("owner") == pytest.approx(1.0)
+    # Billing the job later replaces only the job's own entry.
+    tools.ledger.bill("owner", "job-1", 0.25)
+    assert tools.ledger.spent("owner") == pytest.approx(0.01 + 0.25)
+
+
+def test_a_launch_whose_retries_all_fail_bills_every_attempt(tools, fake_gpu):
+    last = {**FAILED_ATTEMPT, "machine_id": 12, "offer_id": 2, "id": "1002", "phase": "uploading",
+            "error": "error", "price_per_hour": 0.5, "billed_seconds": 360, "cost": 0.05}
+    fake_gpu.offers(0.5)
+    fake_gpu.reply("job start", {"created": True, "price_per_hour": 0.5, "destroyed": True,
+                                 "billed_seconds": 360, "attempts": [FAILED_ATTEMPT, last]},
+                   code=1, error="Upload failed")
+    with pytest.raises(ToolError, match=r"Upload failed.*2 attempts.*machine 11.*booting"):
+        call(tools, "run_job", **RUN)
+    assert tools.ledger.spent("owner") == pytest.approx(0.01 + 0.05)
+    # Together they never count more than the launch's reservation.
+    entries = json.loads(tools.ledger.path.read_text())["owner"]
+    assert sum(e["estimate"] for e in entries) == pytest.approx(1.0)
+
+
+def test_a_slow_launch_failure_reports_its_attempts_on_poll(tools, fake_gpu):
+    fake_gpu.offers(0.4)
+    fake_gpu.reply("job start", {"created": True, "price_per_hour": 0.4, "destroyed": True,
+                                 "billed_seconds": 90, "attempts": [FAILED_ATTEMPT]},
+                   code=14, error="Readiness timeout", sleep=3)
+
+    async def go():
+        first = await tools.run_job("owner", **RUN)
+        await tools.ops[first["launch_id"]].task
+        polled = await tools.job_status("owner", first["launch_id"])
+        assert polled["state"] == "start_failed"
+        assert polled["attempts"][0]["machine_id"] == 11
+
+    run(go())
 
 
 def ended(job_id="job-1", elapsed=900, **extra):
@@ -207,26 +273,31 @@ def test_a_bill_never_counts_more_than_the_reservation(tools, fake_gpu):
     started(fake_gpu)
     call(tools, "run_job", **RUN)
     # Destroyed late, past its lifetime: the bill is kept, but the cap counts at
-    # most the $2.00 reserved, so later launches are judged as when this one was.
+    # most the $1.00 reserved, so later launches are judged as when this one was.
     fake_gpu.reply("job status job-1", ended(elapsed=6 * 3600))
     call(tools, "job_status", job_id="job-1")
     [entry] = json.loads(tools.ledger.path.read_text())["owner"]
-    assert entry["billed"] == pytest.approx(3.0) and entry["usd"] == pytest.approx(2.0)
-    assert tools.ledger.spent("owner") == pytest.approx(2.0)
+    assert entry["billed"] == pytest.approx(3.0) and entry["usd"] == pytest.approx(1.0)
+    assert tools.ledger.spent("owner") == pytest.approx(1.0)
     # Jobs of other callers, and amounts that are not numbers, settle nothing.
     tools.ledger.bill("owner", "job-1", math.nan)
     tools.ledger.bill("friend", "job-1", 0.0)
-    assert tools.ledger.spent("owner") == pytest.approx(2.0)
+    assert tools.ledger.spent("owner") == pytest.approx(1.0)
 
 
 def test_launch_that_dies_without_an_envelope_keeps_its_reservation(tools, fake_gpu, monkeypatch):
+    fake_gpu.offers(0.5)
+    search = gpu.run
+
     async def died(binary, args, cwd, timeout):
-        return gpu.GpuResult(-9, None, "")
+        if args[:2] == ["job", "start"]:
+            return gpu.GpuResult(-9, None, "")
+        return await search(binary, args, cwd, timeout)
 
     monkeypatch.setattr(gpu, "run", died)
     with pytest.raises(ToolError):
         call(tools, "run_job", **RUN)
-    assert tools.ledger.spent("owner") == pytest.approx(2.0)
+    assert tools.ledger.spent("owner") == pytest.approx(1.0)
 
 
 def test_old_launch_folders_of_ended_jobs_are_removed(tools, fake_gpu, config):
@@ -277,6 +348,7 @@ def test_slow_launch_returns_a_launch_id_to_poll(tools, fake_gpu, config):
 
 
 def test_slow_launch_failure_is_reported_on_poll(tools, fake_gpu):
+    fake_gpu.offers(0.5)
     fake_gpu.reply("job start", {"created": False}, code=11, error="Over --max-price", sleep=3)
 
     async def go():
@@ -507,11 +579,17 @@ def test_search_offers_with_no_match_is_an_empty_list(tools, fake_gpu):
 
 def test_run_job_passes_an_offer_through_with_every_cap(tools, fake_gpu, config):
     started(fake_gpu, rate=0.35)
+    fake_gpu.offers(0.35, ids=[987])
     call(tools, "run_job", **RUN, offer=987, max_price=0.5, min_gpu_ram=20)
-    argv = fake_gpu.calls()[-1]["argv"]
+    search, start = fake_gpu.calls()
+    assert search["argv"][:8] == ["--json", "offers", "--provider=vast", "--gpu=RTX 4090", "--num-gpus=1",
+                                  "--max-price=0.5", "--min-gpu-ram=20", "--sort=price"]
+    argv = start["argv"]
     assert argv[:9] == ["--json", "job", "start", "--yes", "--gpu=RTX 4090", "--num-gpus=1",
-                        "--max-price=0.5", "--min-gpu-ram=20", "--expire=2h"]
+                        "--max-price=0.35", "--min-gpu-ram=20", "--expire=2h"]
     assert "--offer=987" in argv and argv.index("--offer=987") < argv.index("--")
+    # gpu never retries a named offer, so run_job asks for no retries with one.
+    assert not any(a.startswith("--retries") for a in argv)
     # The caps still refuse before gpu runs, offer or not.
     for change, message in [({"max_price": 1.5}, "over the server cap"),
                             ({"expire": "5h"}, "over the server cap"),
@@ -519,21 +597,188 @@ def test_run_job_passes_an_offer_through_with_every_cap(tools, fake_gpu, config)
                             ({"offer": True}, "offer must be")]:
         with pytest.raises(ToolError, match=message):
             call(tools, "run_job", **{**RUN, "offer": 987, **change})
-    assert len(fake_gpu.calls()) == 1
-    # The daily cap counts the price cap times the lifetime, as without an offer:
-    # 0.7 spent plus 2.0 held elsewhere leaves less than 4h at $1/hr.
-    tools.ledger.reserve("owner", 2.0, 5.0)
+    assert len(fake_gpu.calls()) == 2
+    # The daily cap counts the offer's price times the lifetime, as without an
+    # offer: 0.7 spent plus 3.0 held elsewhere leaves less than 4h at $0.35/hr.
+    tools.ledger.reserve("owner", 3.0, 5.0)
     with pytest.raises(ToolError, match="daily spend cap"):
         call(tools, "run_job", **{**RUN, "expire": "4h", "offer": 987})
-    assert len(fake_gpu.calls()) == 1
+    assert len(starts(fake_gpu)) == 1
 
 
 def test_an_offer_gpu_refuses_gives_the_reservation_back(tools, fake_gpu):
+    # The offer got dearer between the search and the create: gpu finds it
+    # over the reserved price and rents nothing.
+    fake_gpu.offers(0.45, ids=[987])
     fake_gpu.reply("job start", {"created": False, "offer_requested": 987}, code=11,
-                   error="Offer 987 costs $0.90/hr, above --max-price 0.5")
-    with pytest.raises(ToolError, match="above --max-price"):
+                   error="Offer 987 costs $0.90/hr, above --max-price 0.45")
+    with pytest.raises(ToolError, match="above --max-price 0.45"):
         call(tools, "run_job", **RUN, offer=987, max_price=0.5)
+    assert "--max-price=0.45" in starts(fake_gpu)[0]["argv"]
     assert tools.ledger.spent("owner") == 0
+
+
+# Reserving at the rental price ----------------------------------------------
+#
+# A launch reserves the most it may rent at per hour (the price of the third
+# cheapest matching offer, so each of gpu's two retries has a machine left
+# under it, or the named offer's price) times its lifetime, and gpu may rent
+# no dearer than that on any attempt.
+
+
+def entries(tools, caller="owner"):
+    return json.loads(tools.ledger.path.read_text())[caller]
+
+
+def test_run_job_reserves_the_third_cheapest_offers_price_times_the_lifetime(tools, fake_gpu):
+    started(fake_gpu, rate=0.09)
+    fake_gpu.offers(0.09, 0.091, 0.092)
+    call(tools, "run_job", **RUN, min_gpu_ram=15)
+    search, start = fake_gpu.calls()
+    # The same filters run_job passes to gpu, at the caller's price cap, down
+    # to one offer per attempt: the first and gpu's two retries.
+    assert search["argv"] == ["--json", "offers", "--provider=vast", "--gpu=RTX 4090", "--num-gpus=1",
+                              "--max-price=1.0", "--min-gpu-ram=15", "--sort=price", "--limit=3"]
+    # $0.092/hr for 2 h, not the $1/hr cap's $2.00.
+    [entry] = entries(tools)
+    assert entry["estimate"] == pytest.approx(0.092 * 2)
+    # gpu may rent no dearer than the reserved price, on the first attempt or a
+    # retry, and retries twice: once per offer under that price after the first.
+    assert "--max-price=0.092" in start["argv"] and "--max-price=1.0" not in start["argv"]
+    assert "--retries=2" in start["argv"]
+
+
+@pytest.mark.parametrize("prices, rate", [((0.09,), 0.09), ((0.09, 0.1), 0.1)])
+def test_with_fewer_matches_than_attempts_run_job_reserves_the_dearest(tools, fake_gpu, prices, rate):
+    started(fake_gpu, rate=0.09)
+    fake_gpu.offers(*prices)
+    call(tools, "run_job", **RUN)
+    [entry] = entries(tools)
+    assert entry["estimate"] == pytest.approx(rate * 2)
+    assert f"--max-price={rate!r}" in starts(fake_gpu)[0]["argv"]
+
+
+def test_a_retry_after_a_failed_host_rents_another_machine_under_the_reservation(tools, fake_gpu):
+    # The cheapest host never boots. Reserving at its own $0.09/hr would leave
+    # gpu no other machine to retry on; at the third cheapest, the second
+    # cheapest is still under --max-price and the launch runs there.
+    fake_gpu.offers(0.09, 0.0905, 0.091)
+    failed = {**FAILED_ATTEMPT, "price_per_hour": 0.09, "billed_seconds": 600, "cost": 0.09 * 600 / 3600}
+    final = {**failed, "machine_id": 12, "offer_id": 2, "id": "1002", "price_per_hour": 0.0905,
+             "phase": "started", "error": None, "billed_seconds": None, "cost": None, "job_id": "job-1"}
+    fake_gpu.reply("job start", {**job("job-1"), "price_per_hour": 0.0905, "phase": "started",
+                                 "created": True, "attempts": [failed, final]})
+    result = call(tools, "run_job", **RUN)
+    assert "warning" not in result and len(result["attempts"]) == 2
+    assert "--max-price=0.091" in starts(fake_gpu)[0]["argv"]
+    reserved = 0.091 * 2
+    assert sum(e["estimate"] for e in entries(tools)) <= reserved + 1e-9
+    # gpu's record once the instance is destroyed at the deadline.
+    tools.ledger.bill("owner", "job-1", 0.0905 * 6600 / 3600)
+    assert tools.ledger.spent("owner") <= reserved + 1e-9
+
+
+def test_the_headroom_never_passes_the_callers_price_cap(tools, fake_gpu):
+    # gpu lists only offers under the caller's max_price, so the reserved
+    # price is at most that cap however many offers there are.
+    started(fake_gpu, rate=0.3)
+    fake_gpu.offers(0.3, 0.4, 0.5)
+    call(tools, "run_job", **RUN, max_price=0.5)
+    search, start = fake_gpu.calls()
+    assert "--max-price=0.5" in search["argv"] and "--max-price=0.5" in start["argv"]
+    fake_gpu.offers(0.3, 0.4, 0.6)
+    with pytest.raises(ToolError, match="at or under \\$0.5/hr"):
+        call(tools, "run_job", **RUN, max_price=0.5)
+    assert len(starts(fake_gpu)) == 1
+
+
+def test_a_named_offer_reserves_at_that_offers_price(tools, fake_gpu):
+    started(fake_gpu, rate=0.12)
+    fake_gpu.offers(0.09, 0.12, ids=[5, 987])
+    call(tools, "run_job", **RUN, offer=987)
+    search, start = fake_gpu.calls()
+    assert search["argv"][1] == "offers" and "--limit=200" in search["argv"]
+    # Only the named offer's price: gpu does not retry a named offer.
+    [entry] = entries(tools)
+    assert entry["estimate"] == pytest.approx(0.12 * 2)
+    assert "--max-price=0.12" in start["argv"] and "--offer=987" in start["argv"]
+
+
+@pytest.mark.parametrize("offer", [None, 987])
+@pytest.mark.parametrize("code, message", [(10, "No matching Vast offers."),
+                                           (11, "No offer under --max-price 0.5.")])
+def test_no_matching_offer_is_refused_and_reserves_nothing(tools, fake_gpu, config, offer, code, message):
+    started(fake_gpu)
+    fake_gpu.reply("offers", {"provider": "vast"}, code=code, error=message)
+    with pytest.raises(ToolError, match=message):
+        call(tools, "run_job", **RUN, max_price=0.5, offer=offer)
+    assert [c["argv"][1] for c in fake_gpu.calls()] == ["offers"]
+    assert tools.ledger.spent("owner") == 0
+    assert audit_lines(config)[-1]["status"] == "refused"
+
+
+def test_a_named_offer_the_search_no_longer_lists_is_refused(tools, fake_gpu, config):
+    started(fake_gpu)
+    fake_gpu.offers(0.09, ids=[5])
+    with pytest.raises(ToolError, match="Offer 987 is not among the offers"):
+        call(tools, "run_job", **RUN, offer=987)
+    assert [c["argv"][1] for c in fake_gpu.calls()] == ["offers"]
+    assert tools.ledger.spent("owner") == 0
+    assert audit_lines(config)[-1]["status"] == "refused"
+
+
+@pytest.mark.parametrize("price", [0, -0.1, None, "0.1", True, math.inf, 1.5])
+def test_an_offer_price_that_is_not_usable_is_refused(tools, fake_gpu, price):
+    # gpu lists only offers at or under --max-price; one above the cap, or a
+    # price that is not a positive number, is refused rather than reserved.
+    started(fake_gpu)
+    fake_gpu.offers(price)
+    with pytest.raises(ToolError, match="price"):
+        call(tools, "run_job", **RUN)
+    assert [c["argv"][1] for c in fake_gpu.calls()] == ["offers"]
+    assert tools.ledger.spent("owner") == 0
+
+
+def test_cheap_launches_fit_under_a_daily_cap_the_price_cap_would_fill(tools, fake_gpu):
+    # $5 a day. Reserving the $1/hr cap for 2 h held $2.00 a launch, so the
+    # third was refused; at the card's $0.09/hr ten launches hold $1.80.
+    started(fake_gpu, rate=0.09)
+    for _ in range(10):
+        call(tools, "run_job", **RUN)
+    assert tools.ledger.spent("owner") == pytest.approx(10 * 0.09 * 2)
+
+
+def test_a_retried_launch_never_bills_past_its_reservation(tools, fake_gpu):
+    # Reserved $0.50/hr for 2 h. The first machine never booted and billed
+    # 10 minutes; the second rented at the same price under the same deadline,
+    # so it bills at most the 110 minutes left.
+    failed = {**FAILED_ATTEMPT, "price_per_hour": 0.5, "billed_seconds": 600, "cost": 0.5 * 600 / 3600}
+    final = {**failed, "machine_id": 12, "offer_id": 2, "id": "1002", "phase": "started", "error": None,
+             "billed_seconds": None, "cost": None, "job_id": "job-1"}
+    started(fake_gpu, rate=0.5)
+    fake_gpu.reply("job start", {**job("job-1"), "price_per_hour": 0.5, "phase": "started", "created": True,
+                                 "attempts": [failed, final]})
+    result = call(tools, "run_job", **RUN)
+    assert "warning" not in result
+    assert sum(e["estimate"] for e in entries(tools)) == pytest.approx(1.0)
+    # gpu's record once the instance is destroyed at the deadline.
+    tools.ledger.bill("owner", "job-1", 0.5 * 6600 / 3600)
+    assert tools.ledger.spent("owner") == pytest.approx(1.0)
+
+
+def test_an_attempt_dearer_than_the_reservation_is_counted_in_full(tools, fake_gpu):
+    # gpu should never rent above --max-price. If it reports that it did, the
+    # daily cap counts the most the launch can bill, not the reservation.
+    dear = {**FAILED_ATTEMPT, "price_per_hour": 0.8, "billed_seconds": 600, "cost": 0.8 * 600 / 3600}
+    final = {**dear, "machine_id": 12, "offer_id": 2, "id": "1002", "price_per_hour": 0.5, "phase": "started",
+             "error": None, "billed_seconds": None, "cost": None, "job_id": "job-1"}
+    started(fake_gpu, rate=0.5)
+    fake_gpu.reply("job start", {**job("job-1"), "price_per_hour": 0.5, "phase": "started", "created": True,
+                                 "attempts": [dear, final]})
+    result = call(tools, "run_job", **RUN)
+    most = 0.8 * 600 / 3600 + 0.5 * 6600 / 3600
+    assert "above the reserved $0.5/hr" in result["warning"]
+    assert tools.ledger.spent("owner") == pytest.approx(most)
 
 
 def test_login_without_valid_owner_label_is_refused(tmp_path, fake_gpu):
@@ -556,7 +801,7 @@ def test_unreadable_ledger_refuses_launches(tools, fake_gpu, config):
     started(fake_gpu)
     with pytest.raises(ToolError, match="unreadable"):
         call(tools, "run_job", **RUN)
-    assert fake_gpu.calls() == []
+    assert starts(fake_gpu) == []
 
 
 def test_ledger_window_drops_old_entries(tools):

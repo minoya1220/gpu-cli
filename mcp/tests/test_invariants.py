@@ -16,7 +16,7 @@ from gpu_mcp.audit import Audit
 from gpu_mcp.config import ConfigError
 from gpu_mcp.ledger import Ledger, LedgerError
 from gpu_mcp.tools import GpuTools, ToolError, _inline_files
-from hypothesis import given, settings
+from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from test_auth import CALLBACK, PUBLIC, client, github, login, register  # noqa: F401 (fixtures)
 from test_tools import RUN, call
@@ -76,19 +76,76 @@ def test_a_cap_or_estimate_that_is_not_a_number_refuses_the_reservation(tmp_path
 
 def test_a_failed_launch_that_created_an_instance_holds_its_rented_price(tools, fake_gpu):
     # gpu rented at $0.50/hr, then failed (setup error) and destroyed the
-    # instance. The reservation was the cap, $1.00/hr for 2 hours.
+    # instance. The reservation was that price for 2 hours.
+    fake_gpu.offers(0.5)
     fake_gpu.reply("job start", {"created": True, "price_per_hour": 0.5}, code=1, error="Setup failed")
     with pytest.raises(ToolError, match="Setup failed"):
         call(tools, "run_job", **RUN)
     assert tools.ledger.spent("owner") <= 0.5 * 2 + 1e-9
 
 
+# --- INV-M7: one launch's attempts bill at most its reservation -------------
+#
+# run_job reserves the offer's price times the lifetime and launches gpu with
+# that price as --max-price. gpu's retries run one after another under the
+# launch's one deadline (checked on the gpu side in
+# src/run/tests/retry_property.rs), so whatever its hosts do, the attempts'
+# bills fit in the reservation, and the ledger never counts more.
+
+attempt = st.tuples(st.floats(0.01, 1.0), st.integers(0, 3600))  # share of the rate, seconds billed
+
+
+@settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(rate=st.floats(0.05, 1.0), minutes=st.integers(11, 240), failed=st.lists(attempt, max_size=3),
+       final_share=st.floats(0.01, 1.0), ok=st.booleans())
+def test_a_retried_launch_never_counts_more_than_its_reservation(
+        fake_gpu, config, rate, minutes, failed, final_share, ok):
+    seconds = minutes * 60
+    failed = [(rate * share, billed) for share, billed in failed]
+    # Failed attempts run one after another inside the lifetime.
+    used, kept = 0, []
+    for price, billed in failed:
+        billed = min(billed, seconds - used)
+        kept.append((price, billed))
+        used += billed
+    attempts = [{"machine_id": n, "offer_id": n, "id": str(n), "price_per_hour": price, "phase": "booting",
+                 "error": "wait_timeout", "billed_seconds": billed, "cost": price * billed / 3600,
+                 "job_id": None} for n, (price, billed) in enumerate(kept)]
+    final_rate = rate * final_share
+    attempts.append({"machine_id": 99, "offer_id": 99, "id": "99", "price_per_hour": final_rate,
+                     "phase": "started" if ok else "uploading", "error": None if ok else "error",
+                     "billed_seconds": None, "cost": None, "job_id": "job-1" if ok else None})
+    fake_gpu.offers(rate)
+    if ok:
+        fake_gpu.reply("job start", {"job_id": "job-1", "id": "99", "created": True, "phase": "started",
+                                     "price_per_hour": final_rate, "attempts": attempts})
+    else:
+        # The last attempt's destroy is not confirmed: it may bill to the deadline.
+        fake_gpu.reply("job start", {"created": True, "price_per_hour": final_rate, "destroyed": False,
+                                     "attempts": attempts}, code=19, error="Cleanup unverified")
+    with tempfile.TemporaryDirectory() as tmp:
+        tools = GpuTools(config, Audit(Path(tmp) / "audit.jsonl"), Ledger(Path(tmp) / "spend.json"))
+        reserved = rate * seconds / 3600
+        try:
+            result = call(tools, "run_job", **{**RUN, "expire": f"{minutes}m"})
+            assert "warning" not in result
+        except ToolError as exc:
+            assert not ok and "Cleanup unverified" in str(exc) and "above the reserved" not in str(exc)
+        assert tools.ledger.spent("owner") <= reserved + 1e-9
+        if ok:
+            # The job's own bill, once destroyed at the deadline.
+            tools.ledger.bill("owner", "job-1", final_rate * (seconds - used) / 3600)
+            assert tools.ledger.spent("owner") <= reserved + 1e-9
+
+
 # --- INV-M4: a GPU RAM minimum can be asked for ------------------------------
 
 def test_run_job_passes_a_gpu_ram_minimum(tools, fake_gpu):
+    fake_gpu.offers(0.5)
     fake_gpu.reply("job start", {"created": True, "price_per_hour": 0.5, "job_id": "job-1"})
     call(tools, "run_job", **RUN, min_gpu_ram=16)
-    assert "--min-gpu-ram=16" in fake_gpu.calls()[0]["argv"]
+    # Both the price search and the launch.
+    assert all("--min-gpu-ram=16" in c["argv"] for c in fake_gpu.calls())
 
 
 def test_search_offers_passes_a_gpu_ram_minimum(tools, fake_gpu):

@@ -83,7 +83,7 @@ What the rental agent reported, checked against the code:
 | Result | Count | Invariants |
 |--------|-------|------------|
 | Proved | 4 | INV-ID (Kani), INV-G (Kani), INV-DC (from the code), INV-ENV (from the code) |
-| Held under random cases | 9 | INV-J1 (500), INV-J2 (500), INV-L1 (500), INV-P1 (1,000), INV-S1 one-token (2,000), INV-S2 (2,000), INV-M1 (1,000), INV-M6 read (1,000), INV-M6 inline (2,000) |
+| Held under random cases | 10 | INV-J1 (500), INV-J2 (500), INV-L1 (500), INV-P1 (1,000), INV-S1 one-token (2,000), INV-S2 (2,000), INV-M1 (1,000), INV-M6 read (1,000), INV-M6 inline (2,000), INV-M7 (64 gpu, 40 server) |
 | Fixed in the second round | 11 | INV-1, INV-2, INV-C, INV-9 (`67d1d0e`); INV-L2 (`d7179a7`); INV-O1 (`cddbe81`); INV-S1 (`aa1195d`); INV-M2, INV-M3, INV-M4, INV-M5 (`a019ba2`) |
 | Broken | 0 | |
 | Not well defined | 3 | INV-E (expiry), INV-SEC (printed output), INV-SUM (ledger total) |
@@ -676,6 +676,25 @@ at most the cap (plus the code's own 1e-9 slack), and a refused reserve
 changes nothing. It assumes a launch settles at or below its reservation,
 which holds because gpu keeps the rented price at or under `--max-price`
 (`src/vast/offers.rs:150`, `src/vast/offers.rs:226`).
+
+### INV-M7: one MCP launch's attempts bill at most its reservation
+
+**Held.** `run_job` reserves the price it will rent at (the cheapest offer
+matching its filters, or the named offer's) times the lifetime, and starts gpu
+with that price as `--max-price`. gpu's retries run one after another, each
+after the previous instance's destroy is confirmed, under the deadline set when
+the launch began, and every retry searches under the same `--max-price`. So the
+attempts' billed times add up to at most the lifetime, each at most the
+reserved price. `every_instance_ends_destroyed_or_owed_and_the_command_runs_at_most_once`
+(`src/run/tests/retry_property.rs`) checks over random hosts, retry counts and
+price caps that every created instance rented at most `--max-price` and that
+together they billed at most `--max-price` × lifetime, counting an instance
+still live as billing until the deadline. On the server,
+`test_a_retried_launch_never_counts_more_than_its_reservation` checks that the
+ledger never counts more than the reservation for such a launch, and
+`_check_reservation` (`mcp/src/gpu_mcp/tools.py`) checks every launch's
+reported attempts: if gpu reports a price above the reservation's, the most
+the launch can bill is counted in full and the result carries a warning.
 
 ### INV-S1: a secret assignment is always redacted
 

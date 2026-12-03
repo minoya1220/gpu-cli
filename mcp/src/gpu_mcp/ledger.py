@@ -1,8 +1,12 @@
 """Per-caller daily spend cap: estimated cost of each launch in the last 24 hours.
 
-Each launch reserves its worst case (the price cap times its lifetime) before
-the gpu process starts, then replaces it with the rented price times its
-lifetime once the job runs. When its instance is destroyed, wherever the
+Each launch reserves the hourly price it will rent at (the cheapest offer
+matching its filters, or the offer it names) times its lifetime before the gpu
+process starts. gpu launches with that price as its --max-price, so no
+attempt, retries included, rents dearer; and its attempts run one after
+another under one deadline, so together they bill at most the reservation.
+Once the job runs, the reservation becomes the rented price times its
+lifetime. When its instance is destroyed, wherever the
 server sees that, the launch is billed: the rented price times the time the
 instance billed. A launch that gpu reports as never created gives its
 reservation back. When gpu retried a launch on another machine, each failed
@@ -12,6 +16,9 @@ ledger that cannot be read refuses launches.
 An entry keeps the reservation that was checked against the cap as its
 `estimate` and counts the smaller of that and any later amount, so no
 settle can take a caller over the cap (as gpu's own spend ledger does).
+The one exception: if gpu reports renting above the reserved price, the
+most that launch can bill beyond its reservation is added as an entry of
+its own, so the cap never counts less than was spent.
 """
 
 from __future__ import annotations
@@ -109,6 +116,21 @@ class Ledger:
                     break
             entries.append({"id": secrets.token_hex(8), "at": now, "usd": usd, "estimate": usd,
                             "billed": usd, "launch": key})
+            data[caller] = entries
+            self._write(data)
+
+    def add(self, caller: str, key: str, usd: float) -> None:
+        """Count `usd` that launch `key` may bill beyond its reservation, as an
+        entry of its own. Never capped: the cap must not count less than was
+        spent."""
+        if not (math.isfinite(usd) and usd > 0):
+            return
+        with self.lock:
+            now = time.time()
+            data = self._read()
+            entries = self._window(data.get(caller, []), now)
+            entries.append({"id": secrets.token_hex(8), "at": now, "usd": usd, "estimate": usd,
+                            "launch": key, "over_reservation": True})
             data[caller] = entries
             self._write(data)
 

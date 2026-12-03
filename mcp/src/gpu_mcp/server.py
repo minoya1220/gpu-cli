@@ -109,7 +109,8 @@ def build(config: Config, http: httpx.AsyncClient | None = None) -> Starlette:
     ) -> dict[str, Any]:
         """Start a GPU job on Vast from a git commit. Returns a job_id once the job runs, or a
         launch_id to poll with job_status while the machine boots. The job writes results to
-        `outputs`; collect them with job_outputs before expires_at."""
+        `outputs`; collect them with job_outputs before expires_at. The daily spend cap counts the
+        offer's hourly price times expire, and the job never rents above that price, retries included."""
         caller = _caller()
         args = {"source_repo": source_repo, "ref": ref, "command": command, "gpu": gpu,
                 "expire": expire, "num_gpus": num_gpus, "max_price": max_price, "outputs": outputs,

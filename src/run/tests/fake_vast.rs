@@ -43,6 +43,9 @@ pub(crate) struct State {
     pub(crate) searches: usize,
     /// The most instances ever live at once.
     pub(crate) max_live: usize,
+    /// Seconds on the fake clock when each instance was created and destroyed.
+    pub(crate) created_at: BTreeMap<i64, f64>,
+    pub(crate) destroyed_at: BTreeMap<i64, f64>,
 }
 
 impl State {
@@ -127,6 +130,7 @@ impl Fake {
                         let offer: i64 = cmd.argv[3].parse().unwrap();
                         let id = 1000 + state.created.len() as i64 + 1;
                         state.created.insert(id, offer);
+                        state.created_at.insert(id, time.elapsed());
                         state.max_live = state.max_live.max(state.live().len());
                         testing::ok(&format!(r#"{{"success":true,"new_contract":{id}}}"#))
                     }
@@ -155,6 +159,7 @@ impl Fake {
                         }
                         if !state.destroyed.contains(&id) {
                             state.destroyed.push(id);
+                            state.destroyed_at.insert(id, time.elapsed());
                         }
                         testing::ok("")
                     }

@@ -227,6 +227,18 @@ def test_metadata_points_at_this_server(client):
     assert resource["resource"] == f"{PUBLIC}/mcp"
 
 
+def test_search_offers_and_run_job_publish_the_mode_choice(client, github):
+    tok, _ = tokens(client, github)
+    reply = client.post("/mcp", headers={**MCP_HEADERS, "authorization": f"Bearer {tok['access_token']}"},
+                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    assert reply.status_code == 200, reply.text
+    schemas = {t["name"]: t["inputSchema"] for t in reply.json()["result"]["tools"]}
+    for tool in ("search_offers", "run_job"):
+        mode = schemas[tool]["properties"]["mode"]
+        assert mode["enum"] == ["container", "vm"] and mode["default"] == "container", mode
+        assert "mode" not in schemas[tool].get("required", [])
+
+
 def test_unknown_host_header_is_refused(client, github, fake_gpu):
     fake_gpu.reply("job ls", {"jobs": []})
     tok, _ = tokens(client, github)

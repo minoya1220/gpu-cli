@@ -28,6 +28,16 @@ enum End {
     DownloadFailure,
     WaitTimeout,
     WaitTimeoutCleanupFailure,
+    /// Vast reports a definite launch error while the instance loads.
+    LaunchError,
+    /// The VM answers SSH before its GPU is usable, then the GPU appears.
+    GpuLate,
+    /// The VM answers SSH but never lists its GPU.
+    GpuNever,
+    /// The first SSH probe meets a host key that boot later replaces.
+    KeyChangeAtBoot,
+    /// The host key changes once more while the VM's GPU is awaited.
+    KeyChangeAtGpu,
 }
 
 fn flow(end: End) -> (i32, Value, String, Vec<Cmd>) {
@@ -50,6 +60,8 @@ fn flow_with_statuses(
     std::fs::write(cwd.join("requirements.txt"), "").unwrap();
     let destroyed = Arc::new(Mutex::new(false));
     let status_calls = Arc::new(Mutex::new(0));
+    let gpu_checks = Arc::new(Mutex::new(0));
+    let probes = Arc::new(Mutex::new(0));
     let holder = Arc::new(Mutex::new(None::<crate::ctx::Ctx>));
     let holder2 = holder.clone();
     let runner = FakeRunner::new(move |cmd| {
@@ -77,6 +89,10 @@ fn flow_with_statuses(
                         testing::ok("[]")
                     } else if matches!(end, End::WaitTimeout | End::WaitTimeoutCleanupFailure) {
                         testing::ok(r#"[{"id":123,"actual_status":"loading"}]"#)
+                    } else if matches!(end, End::LaunchError) {
+                        testing::ok(
+                            r#"[{"id":123,"actual_status":"loading","status_msg":"Error response from daemon: manifest for vastai/kvm:latest not found: manifest unknown: manifest unknown"}]"#,
+                        )
                     } else {
                         testing::ok(
                             r#"[{"id":123,"actual_status":"running","ssh_host":"fake","ssh_port":1234}]"#,
@@ -94,8 +110,41 @@ fn flow_with_statuses(
             },
             "ssh" => {
                 let remote = cmd.argv.last().unwrap();
+                let key_changed = || {
+                    Ok(crate::process::Output {
+                        code: 255,
+                        stdout: String::new(),
+                        stderr: "@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\nHost key verification failed.\n".into(),
+                    })
+                };
                 if remote == "true" {
+                    *probes.lock().unwrap() += 1;
+                    if matches!(end, End::KeyChangeAtBoot) && *probes.lock().unwrap() == 1 {
+                        return key_changed();
+                    }
                     return testing::ok("");
+                }
+                if remote == "nvidia-smi -L"
+                    && matches!(end, End::KeyChangeAtGpu)
+                    && *gpu_checks.lock().unwrap() == 0
+                {
+                    *gpu_checks.lock().unwrap() += 1;
+                    return key_changed();
+                }
+                if remote == "nvidia-smi -L" {
+                    *gpu_checks.lock().unwrap() += 1;
+                    let n = *gpu_checks.lock().unwrap();
+                    return if matches!(end, End::GpuNever)
+                        || (matches!(end, End::GpuLate) && n <= 2)
+                    {
+                        Ok(crate::process::Output {
+                            code: 6,
+                            stdout: "No devices were found\n".into(),
+                            stderr: String::new(),
+                        })
+                    } else {
+                        testing::ok("GPU 0: NVIDIA GeForce RTX 5060 Ti (UUID: GPU-0)\n")
+                    };
                 }
                 if matches!(&cmd.stdin, Input::Text(t) if t.starts_with("GPU_EXPIRE_SOURCE=")) {
                     return if matches!(end, End::ArmFailure) {
@@ -119,7 +168,8 @@ fn flow_with_statuses(
                         testing::ok("")
                     };
                 }
-                if matches!(&cmd.stdin, Input::Text(t) if t.starts_with("GPU_RUN_SOURCE=")) {
+                if matches!(&cmd.stdin, Input::Text(t) if t.contains("\nGPU_RUN_SOURCE=") || t.starts_with("GPU_RUN_SOURCE="))
+                {
                     let Input::Text(payload) = &cmd.stdin else {
                         unreachable!()
                     };
@@ -464,5 +514,218 @@ fn pre_start_failures_do_not_wait_for_a_supervisor() {
             End::UploadFailure => assert_eq!((status, stops, downloads), (0, 0, 0)),
             _ => assert_eq!((status, stops), (3, 1)),
         }
+    }
+}
+
+/// The word after `flag` in the create request.
+fn create_arg<'a>(calls: &'a [Cmd], flag: &str) -> &'a str {
+    let create = calls
+        .iter()
+        .find(|c| c.argv.starts_with(&["vastai".into(), "create".into()]))
+        .expect("a create request");
+    let at = create.argv.iter().position(|w| w == flag).expect(flag);
+    &create.argv[at + 1]
+}
+
+fn vm_flags(extra: &[&str]) -> RunFlags {
+    let mut options = vec!["--env", "TOKEN", "--mode", "vm", "--expire", "2h"];
+    options.extend_from_slice(extra);
+    flags(&options)
+}
+
+#[test]
+fn a_vm_run_rents_a_vm_offer_with_the_vm_image_and_disk_and_runs_the_same_job() {
+    let (code, result, _, calls) = flow_with_flags(End::Success, vm_flags(&[]));
+    assert_eq!(code, 0);
+    let search = calls
+        .iter()
+        .find(|c| c.argv.starts_with(&["vastai".into(), "search".into()]))
+        .unwrap();
+    assert!(search.argv[3].contains(" vms_enabled=true"), "{search:?}");
+    assert!(search.argv[3].contains(" disk_space>=130 "), "{search:?}");
+    assert_eq!(
+        create_arg(&calls, "--image"),
+        "docker.io/vastai/kvm:cuda-12.8.1-auto"
+    );
+    assert_eq!(create_arg(&calls, "--disk"), "130");
+    let deadline: jiff::Timestamp = "2026-11-07T14:00:00Z".parse().unwrap();
+    assert_eq!(
+        create_arg(&calls, "--onstart-cmd"),
+        crate::vast::startup::run_script(deadline, crate::vast::Mode::Vm).unwrap()
+    );
+    let create = calls.iter().find(|c| c.argv[1] == "create").unwrap();
+    assert!(!create.argv.iter().any(|w| w == "--env"), "{create:?}");
+    // The job's command finds the VM's profiler and CUDA compiler.
+    let payload = calls
+        .iter()
+        .find_map(|c| match &c.stdin {
+            Input::Text(t) if t.contains("GPU_RUN_SOURCE=") => Some(t.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        payload.starts_with(&format!(
+            "export PATH=\"$PATH:{}\"\n",
+            crate::vast::startup::VM_TOOL_PATH
+        )),
+        "{payload}"
+    );
+    let r = result.get("result").unwrap();
+    assert_eq!(r.get("mode"), Some(&Value::str("vm")));
+    assert_eq!(r.get("destroyed"), Some(&Value::Bool(true)));
+}
+
+#[test]
+fn a_container_run_reports_its_mode_and_keeps_its_request() {
+    let (code, result, _, calls) = flow_with_flags(End::Success, flags(&["--env", "TOKEN"]));
+    assert_eq!(code, 0);
+    assert_eq!(
+        result.get("result").unwrap().get("mode"),
+        Some(&Value::str("container"))
+    );
+    assert_eq!(
+        create_arg(&calls, "--image"),
+        "vastai/base-image:@vastai-automatic-tag"
+    );
+    assert_eq!(create_arg(&calls, "--disk"), "20");
+    assert_eq!(create_arg(&calls, "--env"), crate::config::CONTAINER_ENV);
+    let payload = calls
+        .iter()
+        .find_map(|c| match &c.stdin {
+            Input::Text(t) if t.contains("GPU_RUN_SOURCE=") => Some(t.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(payload.starts_with("GPU_RUN_SOURCE="), "{payload}");
+}
+
+#[test]
+fn a_vm_that_never_answers_gets_the_vm_boot_wait_then_is_destroyed() {
+    for (flags, waited) in [
+        (vm_flags(&[]), "1800s"),
+        (flags(&["--env", "TOKEN", "--expire", "2h"]), "600s"),
+    ] {
+        let (code, result, _, calls) = flow_with_flags(End::WaitTimeout, flags);
+        assert_eq!(code, 14);
+        let message = result
+            .get("error")
+            .unwrap()
+            .get("message")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(message.contains(&format!("after {waited}")), "{message}");
+        assert!(message.contains("Instance 123 was destroyed."), "{message}");
+        let r = result.get("result").unwrap();
+        assert_eq!(r.get("destroyed"), Some(&Value::Bool(true)));
+        assert!(matches!(r.get("billed_seconds"), Some(Value::Int(_))));
+        assert!(calls.iter().any(|c| c.argv.starts_with(&[
+            "vastai".into(),
+            "destroy".into(),
+            "instance".into()
+        ])));
+    }
+}
+
+#[test]
+fn an_explicit_timeout_overrides_the_vm_boot_wait() {
+    let (code, result, _, _) = flow_with_flags(End::WaitTimeout, vm_flags(&["--timeout", "2"]));
+    assert_eq!(code, 14);
+    let message = result.get("error").unwrap().get("message").unwrap();
+    assert!(
+        message.as_str().unwrap().contains("after 2s"),
+        "{message:?}"
+    );
+}
+
+#[test]
+fn a_definite_launch_error_stops_the_wait_at_once_and_destroys_the_instance() {
+    for flags in [vm_flags(&[]), flags(&["--env", "TOKEN", "--expire", "2h"])] {
+        let (code, result, _, calls) = flow_with_flags(End::LaunchError, flags);
+        assert_eq!(code, 21);
+        let error = result.get("error").unwrap();
+        assert_eq!(error.get("code"), Some(&Value::str("launch_failed")));
+        let message = error.get("message").unwrap().as_str().unwrap();
+        assert!(message.contains("Instance 123 was destroyed."), "{message}");
+        assert!(
+            message.contains("manifest for vastai/kvm:latest not found"),
+            "{message}"
+        );
+        let r = result.get("result").unwrap();
+        assert_eq!(r.get("destroyed"), Some(&Value::Bool(true)));
+        assert!(matches!(r.get("billed_seconds"), Some(Value::Int(_))));
+        // One inventory read saw the error: no polling until the boot wait ends.
+        let shows_before_destroy = calls
+            .iter()
+            .take_while(|c| c.argv.get(1).map(String::as_str) != Some("destroy"))
+            .filter(|c| c.argv.get(1).map(String::as_str) == Some("show"))
+            .count();
+        assert_eq!(shows_before_destroy, 1);
+        assert!(!calls.iter().any(|c| c.program() == "ssh"));
+    }
+}
+
+#[test]
+fn a_vm_job_starts_only_once_its_gpu_is_listed() {
+    let (code, _, _, calls) = flow_with_flags(End::GpuLate, vm_flags(&[]));
+    assert_eq!(code, 0);
+    let remote = |c: &Cmd| c.argv.last().cloned().unwrap_or_default();
+    let checks: Vec<usize> = (0..calls.len())
+        .filter(|&i| calls[i].program() == "ssh" && remote(&calls[i]) == "nvidia-smi -L")
+        .collect();
+    assert_eq!(checks.len(), 3);
+    let upload = calls
+        .iter()
+        .position(|c| matches!(c.stdin, Input::File(_)))
+        .unwrap();
+    assert!(
+        checks.iter().all(|&i| i < upload),
+        "GPU checked before upload"
+    );
+    // A container job does not ask.
+    let (_, _, _, calls) = flow_with_flags(End::Success, flags(&["--env", "TOKEN"]));
+    assert!(!calls.iter().any(|c| remote(c) == "nvidia-smi -L"));
+}
+
+#[test]
+fn a_vm_whose_gpu_never_appears_fails_the_launch_and_is_destroyed() {
+    // The default 1800s boot wait; the GPU gets 5 minutes once SSH answers.
+    let (code, result, _, calls) = flow_with_flags(End::GpuNever, vm_flags(&[]));
+    assert_eq!(code, 14);
+    let error = result.get("error").unwrap();
+    assert_eq!(error.get("code"), Some(&Value::str("wait_timeout")));
+    let message = error.get("message").unwrap().as_str().unwrap();
+    for part in [
+        "Instance 123 was destroyed.",
+        "answers SSH but its GPU is not usable after 300s",
+        "nvidia-smi -L listed 0 of 1 GPU(s)",
+        "No devices were found",
+    ] {
+        assert!(message.contains(part), "missing {part:?}: {message}");
+    }
+    let r = result.get("result").unwrap();
+    assert_eq!(r.get("destroyed"), Some(&Value::Bool(true)));
+    assert!(matches!(r.get("billed_seconds"), Some(Value::Int(_))));
+    // The job never started: nothing was uploaded or launched.
+    assert!(!calls.iter().any(|c| matches!(c.stdin, Input::File(_))));
+    assert!(!calls
+        .iter()
+        .any(|c| matches!(&c.stdin, Input::Text(t) if t.contains("GPU_RUN_SOURCE="))));
+}
+
+#[test]
+fn a_host_key_that_changes_while_the_instance_boots_is_recorded_again() {
+    for end in [End::KeyChangeAtBoot, End::KeyChangeAtGpu] {
+        let (code, result, logs, calls) = flow_with_flags(end, vm_flags(&[]));
+        assert_eq!(code, 0, "{logs}");
+        assert_eq!(
+            result.get("result").unwrap().get("destroyed"),
+            Some(&Value::Bool(true))
+        );
+        // The job ran after the new key was recorded.
+        assert!(calls
+            .iter()
+            .any(|c| matches!(&c.stdin, Input::Text(t) if t.contains("GPU_RUN_SOURCE="))));
+        assert!(logs.contains("host key changed while it boots"), "{logs}");
     }
 }

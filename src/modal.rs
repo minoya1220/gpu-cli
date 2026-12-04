@@ -605,6 +605,9 @@ impl RunBackend for ModalBackend {
     fn wait_for_startup(&self) -> bool {
         false
     }
+    fn readiness_timeout(&self) -> f64 {
+        READINESS_TIMEOUT
+    }
     fn destroy(&self, ctx: &Ctx, id: &str) -> Result<()> {
         // A Sandbox that may still be running keeps its Volume. A stopped
         // Sandbox is not proof that persistent storage was deleted.

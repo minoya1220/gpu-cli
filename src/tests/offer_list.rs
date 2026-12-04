@@ -132,7 +132,8 @@ fn every_launch_filter_reaches_the_vast_query() {
     assert_eq!(code, 0, "{}", err(&ctx));
     assert_eq!(
         queries(&runner),
-        ["external=false rentable=true verified=true num_gpus=2 reliability>=0.98 disk_space>=55 gpu_name=RTX_4090 gpu_ram>=20.0 dph<=0.7"]
+        // --max-price is checked by gpu on the price it reports, not sent to Vast.
+        ["external=false rentable=true verified=true num_gpus=2 reliability>=0.98 disk_space>=55 gpu_name=RTX_4090 gpu_ram>=20.0"]
     );
     let (result, offers) = listed(&ctx);
     assert_eq!(ids(&offers), [2]);
@@ -266,6 +267,35 @@ fn the_table_fits_a_terminal_and_names_the_launch() {
     assert_eq!(
         lines[3],
         "Next: gpu run --gpu 'RTX 5060 Ti' --offer 16 --min-gpu-ram 15.0 --expire 30m --yes -- COMMAND (gpu job start takes the same flags; gpu up adds --mode container)"
+    );
+}
+
+#[test]
+fn a_vm_offer_names_the_vm_job_launch() {
+    let t = TestEnv::new();
+    let runner = fake_vast();
+    let ctx = t.ctx().runner(&runner).build();
+    assert_eq!(
+        search(
+            &ctx,
+            &[
+                "--gpu",
+                "RTX 5060 Ti",
+                "--min-gpu-ram",
+                "15",
+                "--mode",
+                "vm"
+            ]
+        ),
+        0,
+        "{}",
+        err(&ctx)
+    );
+    let output = out(&ctx);
+    let next = output.lines().find(|l| l.starts_with("Next:")).unwrap();
+    assert_eq!(
+        next,
+        "Next: gpu run --gpu 'RTX 5060 Ti' --offer 16 --min-gpu-ram 15.0 --mode vm --expire 30m --yes -- COMMAND (gpu job start takes the same flags; gpu up adds --no-repo)"
     );
 }
 
@@ -531,4 +561,205 @@ fn a_listed_offer_is_found_on_its_machine_when_a_fresh_search_shows_another_id()
         "Offer 55 does not match the current search, and no recent gpu offers listing names it"
     ));
     assert!(runner.argvs().iter().all(|argv| argv[1] == "search"));
+}
+
+/// Vast prices an offer at the storage the search names (`--storage`, 5 GB
+/// when omitted): `dph_total = dph_base + storage_cost * GB / 720`. Live
+/// numbers from a VM offer: 0.1356/h at 5 GB, 0.1935/h at 130 GB.
+fn storage_priced_vast() -> Arc<FakeRunner> {
+    FakeRunner::new(|cmd| {
+        let argv = &cmd.argv;
+        if cmd.program() == "git" {
+            return status(128);
+        }
+        assert_eq!(&argv[..3], ["vastai", "search", "offers"], "{argv:?}");
+        let storage: f64 = argv
+            .iter()
+            .position(|a| a == "--storage")
+            .map_or(5.0, |i| argv[i + 1].parse().unwrap());
+        let total = 0.13333333333333333 + 0.3333333333333333 * storage / 720.0;
+        ok(&format!(
+            r#"[{{"id": 27722801, "machine_id": 47025, "gpu_name": "RTX 4070 Ti", "num_gpus": 1, "gpu_ram": 12282,
+            "dph_total": {total}, "dph_base": 0.13333333333333333, "storage_cost": 0.3333333333333333,
+            "reliability": 0.986, "disk_space": 286.8, "vms_enabled": true, "verification": "verified",
+            "geolocation": "New York, US"}}]"#
+        ))
+    })
+}
+
+#[test]
+fn offers_are_priced_at_the_disk_the_launch_rents() {
+    for (extra, gb) in [
+        (&["--mode", "vm"][..], 130.0),
+        (&[][..], 20.0),
+        (&["--mode", "vm", "--disk", "200"][..], 200.0),
+    ] {
+        let t = TestEnv::new();
+        let runner = storage_priced_vast();
+        let ctx = t.ctx().runner(&runner).build();
+        let mut args = vec!["--gpu", "RTX 4070 Ti", "--json"];
+        args.extend_from_slice(extra);
+        assert_eq!(search(&ctx, &args), 0, "{}", err(&ctx));
+        let (_, offers) = listed(&ctx);
+        let price = number(&offers[0], "price_per_hour");
+        let expected = 0.13333333333333333 + 0.3333333333333333 * gb / 720.0;
+        assert!(
+            (price - expected).abs() < 1e-9,
+            "{extra:?}: {price} != {expected}"
+        );
+        let argv = runner.argvs().pop().unwrap();
+        let at = argv
+            .iter()
+            .position(|a| a == "--storage")
+            .expect("--storage");
+        assert_eq!(argv[at + 1].parse::<f64>().unwrap(), gb, "{argv:?}");
+    }
+}
+
+#[test]
+fn a_vm_run_estimates_and_caps_at_the_real_hourly_price() {
+    let t = TestEnv::new();
+    let runner = storage_priced_vast();
+    let ctx = t.ctx().runner(&runner).build();
+    let project = t.root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("t.py"), "print(1)").unwrap();
+    let flags = crate::testing::run_flags(
+        &["--gpu", "RTX 4070 Ti", "--mode", "vm", "--dry-run"],
+        &["python", "t.py"],
+    );
+    crate::run::run(&ctx, &flags, &crate::config::defaults(), &project).unwrap();
+    let price = ctx.result_snapshot();
+    let price = match price.get("price_per_hour") {
+        Some(Value::Float(p)) => *p,
+        other => panic!("{other:?}"),
+    };
+    assert!((price - 0.19351851851851853).abs() < 1e-9, "{price}");
+    // A cap between the 5 GB and the 130 GB price refuses the VM: it would
+    // really bill above the cap.
+    let flags = crate::testing::run_flags(
+        &[
+            "--gpu",
+            "RTX 4070 Ti",
+            "--mode",
+            "vm",
+            "--dry-run",
+            "--max-price",
+            "0.15",
+        ],
+        &["python", "t.py"],
+    );
+    let error = crate::run::run(&ctx, &flags, &crate::config::defaults(), &project).unwrap_err();
+    assert_eq!(error.exit_code(), 11, "{}", error.text());
+}
+
+/// `storage_priced_vast` with Vast's server-side price filter: an offer whose
+/// price at the requested storage is above the query's `dph<=` is not listed.
+fn price_filtering_vast() -> Arc<FakeRunner> {
+    use crate::process::Runner as _;
+    let inner = storage_priced_vast();
+    FakeRunner::new(move |cmd| {
+        let reply = inner.run(cmd)?;
+        let Some(query) = cmd.argv.get(3) else {
+            return Ok(reply);
+        };
+        let Some(cap) = query
+            .split(' ')
+            .find_map(|term| term.strip_prefix("dph<="))
+            .map(|cap| cap.parse::<f64>().unwrap())
+        else {
+            return Ok(reply);
+        };
+        let offers = crate::pyjson::loads(&reply.stdout).unwrap();
+        let kept: Vec<Value> = offers
+            .as_list()
+            .unwrap()
+            .iter()
+            .filter(|o| number(o.as_dict().unwrap(), "dph_total") <= cap)
+            .cloned()
+            .collect();
+        ok(&crate::pyjson::dumps(&Value::List(kept), None))
+    })
+}
+
+#[test]
+fn job_start_accepts_the_price_gpu_offers_lists_as_its_cap() {
+    let t = TestEnv::new();
+    let runner = price_filtering_vast();
+    let ctx = t.ctx().runner(&runner).build();
+    let filters = ["--gpu", "RTX 4070 Ti", "--mode", "vm", "--max-price", "0.2"];
+    let mut args = filters.to_vec();
+    args.push("--json");
+    assert_eq!(search(&ctx, &args), 0, "{}", err(&ctx));
+    let (listed_result, offers) = listed(&ctx);
+    let price = number(&offers[0], "price_per_hour");
+    let cap = crate::pyfmt::float_repr(price);
+    let project = t.root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("t.py"), "print(1)").unwrap();
+    let flags = crate::testing::run_flags(
+        &[
+            "--yes",
+            "--gpu",
+            "RTX 4070 Ti",
+            "--mode",
+            "vm",
+            "--dry-run",
+            "--max-price",
+            &cap,
+        ],
+        &["nvidia-smi"],
+    );
+    let run_ctx = t.ctx().runner(&runner).build();
+    crate::run::start_job(&run_ctx, &flags, &crate::config::defaults(), &project)
+        .unwrap_or_else(|e| panic!("cap {cap}: {}", e.text()));
+    let result = run_ctx.result_snapshot();
+    assert_eq!(result.get("price_per_hour"), Some(&Value::Float(price)));
+    // The launch reports its query, and it is the listing's: no price term,
+    // since gpu itself checks the cap on the price it reports.
+    let listed_query = listed_result.get("query").and_then(Value::as_str).unwrap();
+    assert!(!listed_query.contains("dph"), "{listed_query}");
+    assert_eq!(
+        result.get("query").and_then(Value::as_str),
+        Some(listed_query)
+    );
+    // Both send the same search, whatever the cap: query, order and storage.
+    let searches: Vec<Vec<String>> = runner
+        .argvs()
+        .into_iter()
+        .filter(|a| a.get(1).map(String::as_str) == Some("search"))
+        .collect();
+    assert_eq!(searches.len(), 2, "{searches:?}");
+    assert_eq!(searches[0], searches[1]);
+}
+
+#[test]
+fn an_offer_reported_above_the_cap_is_never_rented() {
+    let t = TestEnv::new();
+    let runner = price_filtering_vast();
+    let ctx = t.ctx().runner(&runner).build();
+    let project = t.root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("t.py"), "print(1)").unwrap();
+    // The VM's real price is 0.1935.../h; a cap just under it is refused.
+    let flags = crate::testing::run_flags(
+        &[
+            "--yes",
+            "--gpu",
+            "RTX 4070 Ti",
+            "--mode",
+            "vm",
+            "--max-price",
+            "0.1935",
+        ],
+        &["nvidia-smi"],
+    );
+    let error =
+        crate::run::start_job(&ctx, &flags, &crate::config::defaults(), &project).unwrap_err();
+    assert_eq!(error.exit_code(), 11, "{}", error.text());
+    // Nothing but searches: no create request.
+    assert!(runner
+        .argvs()
+        .iter()
+        .all(|a| a[0] == "git" || a[1] == "search"));
 }

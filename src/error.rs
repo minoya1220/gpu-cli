@@ -20,6 +20,9 @@ pub enum ExitCode {
     InstanceLost = 18,
     CleanupUnverified = 19,
     CommandTimeout = 20,
+    /// The provider reported a definite launch error (an image it cannot
+    /// pull, a container or VM it cannot create): the instance never runs.
+    LaunchFailed = 21,
 }
 
 impl ExitCode {
@@ -36,6 +39,7 @@ impl ExitCode {
             Self::InstanceLost => "instance_lost",
             Self::CleanupUnverified => "cleanup_unverified",
             Self::CommandTimeout => "command_timeout",
+            Self::LaunchFailed => "launch_failed",
         }
     }
 }
@@ -55,6 +59,7 @@ pub(crate) fn help_codes(run: bool) -> String {
         InstanceLost,
         CleanupUnverified,
         CommandTimeout,
+        LaunchFailed,
     ];
     codes
         .into_iter()
@@ -73,6 +78,7 @@ pub(crate) fn help_codes(run: bool) -> String {
                 CleanupUnverified => "cleanup unverified",
                 CommandTimeout if run => "helper timeout",
                 CommandTimeout => "command timeout",
+                LaunchFailed => "launch failed",
             };
             format!("{} {label}", code as i32)
         })
@@ -90,11 +96,21 @@ pub struct Message {
     next: Option<String>,
     /// The provider refused the request outright, so nothing was created.
     rejected: bool,
+    /// The provider is limiting request rate (HTTP 429): retry more slowly.
+    throttled: bool,
+    /// The rented host failed before the job started; another machine may work.
+    host_failure: bool,
 }
 
 impl Message {
     pub fn as_str(&self) -> &str {
         &self.text
+    }
+
+    /// Put `prefix` before the text, keeping the next step and every flag.
+    pub fn prepend(&mut self, prefix: &str) {
+        self.text.insert_str(0, prefix);
+        self.summary += prefix.len();
     }
 }
 
@@ -105,6 +121,8 @@ impl From<String> for Message {
             text,
             next: None,
             rejected: false,
+            throttled: false,
+            host_failure: false,
         }
     }
 }
@@ -244,6 +262,31 @@ impl Error {
     /// The command this error recommends running next.
     pub fn next_step(&self) -> Option<&str> {
         self.message().and_then(|message| message.next.as_deref())
+    }
+
+    /// Mark a provider rate limit (HTTP 429): retryable, after a back-off.
+    pub fn throttled(mut self) -> Error {
+        if let Some(message) = self.message_mut() {
+            message.throttled = true;
+        }
+        self
+    }
+
+    /// Mark a failure of the rented host itself (it never started the
+    /// instance, or could not create it): a launch may retry elsewhere.
+    pub fn host_failure(mut self) -> Error {
+        if let Some(message) = self.message_mut() {
+            message.host_failure = true;
+        }
+        self
+    }
+
+    pub fn is_host_failure(&self) -> bool {
+        self.message().is_some_and(|message| message.host_failure)
+    }
+
+    pub fn is_throttled(&self) -> bool {
+        self.message().is_some_and(|message| message.throttled)
     }
 
     pub fn is_rejection(&self) -> bool {

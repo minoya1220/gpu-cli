@@ -13,12 +13,16 @@ use crate::pyjson::{Dict, Value};
 use crate::redact::redact_text;
 use crate::vast::expiry::{expiry_summary, manage_expiry};
 use crate::vast::run;
-use crate::vast::ssh_config::{has_host, remove_host, update_host, HostError};
+use crate::vast::ssh_config::{forget_host_key, has_host, remove_host, update_host, HostError};
+
+/// What ssh prints when a host's key differs from the one recorded for it.
+pub(crate) const HOST_KEY_CHANGED: &str = "Host key verification failed";
 use crate::vast::{find_instance, list_instances};
 
-/// Bounded provider read with typed retryability.
+/// Bounded provider read with typed retryability. `vastai show instances`
+/// can take tens of seconds; a read that runs out is retried by the caller.
 fn poll_instances(ctx: &Ctx, timeout: f64) -> Result<Vec<Dict>> {
-    list_instances(ctx, Some(timeout.min(15.0)))
+    list_instances(ctx, Some(timeout.min(45.0)))
 }
 
 /// Verify provider state, not just acceptance of a lifecycle request.
@@ -61,13 +65,95 @@ pub fn wait_for_lifecycle(ctx: &Ctx, instance_id: &str, action: &str, timeout: f
     }
 }
 
+/// Fragments of Vast's `status_msg` that mean the instance will never run.
+/// An image that cannot be pulled fails on every host; a container or VM the
+/// host cannot create is that host's fault. A slow pull, a plain "loading" or
+/// a rate limit Vast retries is not among them.
+const IMAGE_ERRORS: [&str; 5] = [
+    "manifest unknown",
+    "pull access denied",
+    "repository does not exist",
+    "invalid reference format",
+    "no such image",
+];
+const HOST_ERRORS: [&str; 3] = [
+    "oci runtime create failed",
+    "failed to create",
+    "creation failed",
+];
+
+/// Whose fault a definite launch error is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fault {
+    /// The image: every host would fail the same way.
+    Image,
+    /// This host: another machine may start the instance.
+    Host,
+}
+
+/// How long a VM may stay created or loading after Vast reported its image
+/// loaded. A live VM started 4 minutes after its image loaded; one host loaded
+/// the image and never started the VM, which only the boot timeout ended.
+const VM_START_LIMIT: f64 = 480.0;
+
+/// How long a VM may stay created or loading, from the start of the wait
+/// (its create), before Vast reports its image loaded. Live VM images
+/// loaded in 4 to 9 minutes; one host was still verifying the download
+/// after the whole 30-minute boot wait.
+const VM_PULL_LIMIT: f64 = 900.0;
+
+/// Fragments of Vast's `status_msg` saying the image is on the host.
+const IMAGE_LOADED: [&str; 4] = [
+    "successfully loaded",
+    "success, running",
+    "image is up to date",
+    "downloaded newer image",
+];
+
+/// Vast's message for a definite launch error, redacted and bounded, or
+/// `None` while the instance may still start.
+pub(crate) fn launch_error(instance: &Dict) -> Option<(String, Fault)> {
+    if instance.get("actual_status").and_then(Value::as_str) == Some("running") {
+        return None;
+    }
+    let message = instance.get("status_msg").and_then(Value::as_str)?.trim();
+    let lower = message.to_ascii_lowercase();
+    let fault = if IMAGE_ERRORS.iter().any(|error| lower.contains(error))
+        || (lower.contains("manifest for") && lower.contains("not found"))
+    {
+        Fault::Image
+    } else if HOST_ERRORS.iter().any(|error| lower.contains(error)) {
+        Fault::Host
+    } else {
+        return None;
+    };
+    Some((
+        redact_text(&message.chars().take(500).collect::<String>()),
+        fault,
+    ))
+}
+
+/// What a changed SSH host key means for a readiness wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostKeys {
+    /// The instance was just created and nothing has been uploaded or run:
+    /// a VM can answer with one key early in boot and another once its own
+    /// sshd starts, so a changed key replaces the recorded one.
+    Booting,
+    /// The instance passed readiness before (or is someone's existing
+    /// instance): its recorded key is trusted, and a change is fatal.
+    Pinned,
+}
+
 /// Poll Vast and SSH until ready; shared by all editor launchers and expiry.
+/// The instance already exists, so its host key is pinned.
 pub fn wait_for_ssh(ctx: &Ctx, instance_id: &str, timeout: f64) -> Result<(String, String)> {
     wait_for_ssh_with_hint(
         ctx,
         instance_id,
         timeout,
         &format!("Next: gpu wait {instance_id} --timeout 120"),
+        HostKeys::Pinned,
     )
 }
 
@@ -78,13 +164,21 @@ pub(crate) fn wait_for_ssh_with_hint(
     instance_id: &str,
     timeout: f64,
     hint: &str,
+    keys: HostKeys,
 ) -> Result<(String, String)> {
     let poll = ctx.polling(timeout, 3.0);
-    let mut reason = "instance not running".to_string();
-    let timed_out = |reason: &str| {
-        Error::status(crate::error::ExitCode::WaitTimeout, format!(
-            "Timed out waiting for instance {instance_id} to run and answer SSH after {}s ({reason}). {hint}", general(timeout)
-        ))
+    let waiting_since = ctx.clock.monotonic();
+    let mut seen = Seen::default();
+    let timed_out = |seen: &Seen| {
+        ctx.result("readiness", seen.value());
+        Error::status(
+            crate::error::ExitCode::WaitTimeout,
+            format!(
+                "Timed out waiting for instance {instance_id} to run and answer SSH after {}s ({}). {hint}",
+                general(timeout),
+                seen.describe()
+            ),
+        )
     };
     ctx.progress(&format!(
         "Waiting for instance {instance_id} and SSH (up to {}s)...",
@@ -94,12 +188,20 @@ pub(crate) fn wait_for_ssh_with_hint(
         poll.check_cancelled()?;
         let remaining = poll.remaining();
         if remaining <= 0.0 {
-            return Err(timed_out(&reason));
+            return Err(timed_out(&seen));
         }
         let live = match poll_instances(ctx, remaining) {
             Ok(live) => live,
+            Err(err) if err.is_throttled() => {
+                // Slow down instead of adding to the load: 5s doubling to 40s.
+                seen.rate_limited += 1;
+                let backoff = (5.0 * 2f64.powi(seen.rate_limited.min(4) as i32 - 1)).min(60.0);
+                poll.pause_for(backoff);
+                continue;
+            }
             Err(err) if err.retryable() => {
-                reason = err.text().into();
+                seen.read_failures += 1;
+                seen.read_error = Some(err.text().into());
                 poll.pause();
                 continue;
             }
@@ -107,8 +209,45 @@ pub(crate) fn wait_for_ssh_with_hint(
         };
         let instance =
             find_instance(&live, instance_id).ok_or_else(|| Error::not_found(instance_id))?;
+        if let Some((message, fault)) = launch_error(instance) {
+            let error = Error::status(
+                ExitCode::LaunchFailed,
+                format!("Vast could not start instance {instance_id}: {message}"),
+            );
+            return Err(match fault {
+                Fault::Host => error.host_failure(),
+                Fault::Image => error,
+            });
+        }
+        seen.status(ctx, instance_id, instance)?;
+        let loaded = seen.loaded_vm(ctx, instance);
+        if seen.pulling && ctx.clock.monotonic() - waiting_since >= VM_PULL_LIMIT {
+            return Err(Error::status(
+                ExitCode::LaunchFailed,
+                format!(
+                    "Vast did not finish loading the image for instance {instance_id} within {}s \
+                     (last provider status: {}); its host is treated as failed.",
+                    general(VM_PULL_LIMIT),
+                    seen.provider()
+                ),
+            )
+            .host_failure());
+        }
+        if let Some(since) = loaded {
+            if ctx.clock.monotonic() - since >= VM_START_LIMIT {
+                return Err(Error::status(
+                    ExitCode::LaunchFailed,
+                    format!(
+                        "Vast loaded the image but did not start instance {instance_id} within {}s \
+                         (last provider status: {}); its host is treated as failed.",
+                        general(VM_START_LIMIT),
+                        seen.provider()
+                    ),
+                )
+                .host_failure());
+            }
+        }
         if let Some(Value::Str(state)) = instance.get("actual_status") {
-            reason = format!("provider status: {}", redact_text(state));
             let stopping = matches!(
                 instance.get("intended_status"),
                 Some(Value::Str(intended)) if intended != "running"
@@ -122,15 +261,18 @@ pub(crate) fn wait_for_ssh_with_hint(
             }
         }
         if instance.get("actual_status") == Some(&Value::str("running")) {
+            let (endpoint, route) = crate::vast::ssh_config::describe_endpoint(instance);
             match update_host(&ctx.env, instance) {
                 // SSH endpoint not provisioned yet.
                 Err(HostError::NotReady(_)) => {
-                    reason = "SSH endpoint not provisioned".into();
+                    seen.ssh_error = Some(format!("no usable {route} SSH endpoint listed yet"));
                 }
                 Err(HostError::Failed(err)) => return Err(err),
                 Ok(alias) => {
                     let remaining = poll.remaining();
                     if remaining > 0.0 {
+                        seen.ssh_attempts += 1;
+                        seen.endpoint = Some((endpoint, route));
                         let probe = crate::ssh::command(&["ssh"], false, &alias, "true")
                             .timeout(Some(remaining.min(11.0)));
                         match ctx.run(&probe) {
@@ -147,11 +289,49 @@ pub(crate) fn wait_for_ssh_with_hint(
                                 }
                                 return Ok((alias, directory));
                             }
+                            Ok(output)
+                                if keys == HostKeys::Booting
+                                    && output.stderr.contains(HOST_KEY_CHANGED) =>
+                            {
+                                let (endpoint, _) = seen.endpoint.clone().unwrap_or_default();
+                                forget_host_key(&ctx.env, instance_id)?;
+                                ctx.eprintln(&format!(
+                                    "Instance {instance_id}: SSH host key changed while it boots \
+                                     ({endpoint}); recording the new key."
+                                ))?;
+                                seen.ssh_error = Some(
+                                    "host key changed while booting; recorded the new key".into(),
+                                );
+                            }
+                            Ok(output) if output.stderr.contains(HOST_KEY_CHANGED) => {
+                                // Not something a later probe fixes: the key
+                                // recorded for this instance no longer matches.
+                                seen.ssh_error = Some("Host key verification failed".into());
+                                ctx.result("readiness", seen.value());
+                                let (endpoint, route) = seen.endpoint.clone().unwrap_or_default();
+                                return Err(Error::status(
+                                    crate::error::ExitCode::WaitTimeout,
+                                    format!(
+                                        "SSH to instance {instance_id} at {endpoint} ({route}) failed: Host key \
+                                         verification failed: its key differs from the one recorded for this \
+                                         instance, so gpu stops probing. {hint}"
+                                    ),
+                                ));
+                            }
                             Ok(output) => {
-                                reason = format!("SSH probe exited with status {}", output.code);
+                                let detail = crate::process::failure_detail(&output);
+                                let last = detail.lines().rev().find(|l| !l.trim().is_empty());
+                                seen.ssh_error = Some(match last {
+                                    Some(line) => format!(
+                                        "exit status {}: {}",
+                                        output.code,
+                                        ctx.safe_diagnostic(line.trim())
+                                    ),
+                                    None => format!("exit status {}", output.code),
+                                });
                             }
                             Err(RunError::TimedOut) => {
-                                reason = "SSH probe timed out".into();
+                                seen.ssh_error = Some("SSH probe timed out".into());
                             }
                             Err(other) => return Err(Error::msg(other.describe("ssh"))),
                         }
@@ -161,19 +341,148 @@ pub(crate) fn wait_for_ssh_with_hint(
         }
         let remaining = poll.remaining();
         if remaining <= 0.0 {
-            return Err(timed_out(&reason));
+            return Err(timed_out(&seen));
         }
         poll.pause();
     }
 }
 
-pub fn expire_instance(
+/// What a readiness wait last saw, so a timeout says why without a rerun.
+#[derive(Default)]
+struct Seen {
+    actual_status: Option<String>,
+    status_msg: Option<String>,
+    /// The SSH endpoint last probed, and its route (`proxy` or `direct`).
+    endpoint: Option<(String, &'static str)>,
+    ssh_error: Option<String>,
+    ssh_attempts: i64,
+    read_failures: i64,
+    read_error: Option<String>,
+    /// Provider reads refused with HTTP 429, retried after a back-off.
+    rate_limited: i64,
+    /// When a VM was first seen created or loading with its image loaded.
+    loaded_since: Option<f64>,
+    /// A VM is created or loading and Vast has not reported its image loaded.
+    pulling: bool,
+}
+
+impl Seen {
+    /// Record the provider's status, and print it when it changes.
+    fn status(&mut self, ctx: &Ctx, instance_id: &str, instance: &Dict) -> Result<()> {
+        let text = |key: &str| match instance.get(key) {
+            Some(Value::Str(value)) if !value.trim().is_empty() => Some(redact_text(
+                &value.trim().chars().take(200).collect::<String>(),
+            )),
+            _ => None,
+        };
+        let (status, message) = (text("actual_status"), text("status_msg"));
+        if (&status, &message) != (&self.actual_status, &self.status_msg) {
+            self.actual_status = status;
+            self.status_msg = message;
+            ctx.progress(&format!("Instance {instance_id}: {}", self.provider()))?;
+        }
+        Ok(())
+    }
+
+    /// For a VM still created or loading after Vast reported its image
+    /// loaded, when that was first seen; `None` otherwise.
+    fn loaded_vm(&mut self, ctx: &Ctx, instance: &Dict) -> Option<f64> {
+        let waiting = matches!(
+            instance.get("actual_status").and_then(Value::as_str),
+            Some("created" | "loading")
+        );
+        if !waiting || !crate::vast::ssh_config::is_vm(instance) {
+            self.loaded_since = None;
+            self.pulling = false;
+            return None;
+        }
+        let message = instance
+            .get("status_msg")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if self.loaded_since.is_none() && IMAGE_LOADED.iter().any(|m| message.contains(m)) {
+            self.loaded_since = Some(ctx.clock.monotonic());
+        }
+        self.pulling = self.loaded_since.is_none();
+        self.loaded_since
+    }
+
+    fn provider(&self) -> String {
+        match (&self.actual_status, &self.status_msg) {
+            (Some(status), Some(message)) => format!("{status} ({message})"),
+            (Some(status), None) => status.clone(),
+            (None, Some(message)) => format!("no status ({message})"),
+            (None, None) => "no status".into(),
+        }
+    }
+
+    fn describe(&self) -> String {
+        let mut parts = vec![
+            if self.actual_status.is_some() || self.status_msg.is_some() {
+                format!("last provider status: {}", self.provider())
+            } else {
+                "no provider status seen".into()
+            },
+        ];
+        match (&self.endpoint, &self.ssh_error) {
+            (Some((endpoint, route)), Some(error)) => parts.push(format!(
+                "SSH to {endpoint} ({route}) failed: {error}, {} attempt(s)",
+                self.ssh_attempts
+            )),
+            (None, Some(error)) => parts.push(error.clone()),
+            _ => {}
+        }
+        if self.rate_limited > 0 {
+            parts.push(format!(
+                "{} provider reads were rate-limited (HTTP 429) and retried more slowly",
+                self.rate_limited
+            ));
+        }
+        if self.read_failures > 0 {
+            parts.push(format!(
+                "{} provider reads failed, last: {}",
+                self.read_failures,
+                self.read_error.as_deref().unwrap_or("unknown")
+            ));
+        }
+        parts.join("; ")
+    }
+
+    fn value(&self) -> Value {
+        let text = |value: &Option<String>| value.as_deref().map_or(Value::Null, Value::str);
+        let mut d = Dict::new();
+        d.insert("actual_status", text(&self.actual_status));
+        d.insert("status_msg", text(&self.status_msg));
+        let (endpoint, route) = match &self.endpoint {
+            Some((endpoint, route)) => (Value::str(endpoint), Value::str(*route)),
+            None => (Value::Null, Value::Null),
+        };
+        d.insert("ssh_endpoint", endpoint);
+        d.insert("ssh_route", route);
+        d.insert("ssh_error", text(&self.ssh_error));
+        d.insert("ssh_attempts", Value::Int(self.ssh_attempts));
+        d.insert("provider_read_failures", Value::Int(self.read_failures));
+        d.insert("provider_read_error", text(&self.read_error));
+        d.insert("provider_rate_limited", Value::Int(self.rate_limited));
+        Value::Dict(d)
+    }
+}
+
+pub(crate) fn expire_instance(
     ctx: &Ctx,
     instance_id: &str,
     action: &str,
     deadline: Option<Timestamp>,
+    keys: HostKeys,
 ) -> Result<String> {
-    let (alias, _) = wait_for_ssh(ctx, instance_id, ctx.ssh_timeout())?;
+    let (alias, _) = wait_for_ssh_with_hint(
+        ctx,
+        instance_id,
+        ctx.ssh_timeout(),
+        &format!("Next: gpu wait {instance_id} --timeout 120"),
+        keys,
+    )?;
     let result = manage_expiry(ctx, &alias, instance_id, action, deadline)?;
     let deadlines = match result.get("deadline") {
         Some(Value::Int(seconds)) => Timestamp::from_second(*seconds)
@@ -203,6 +512,22 @@ pub fn ssh(ctx: &Ctx, instance_id: &str, exec: bool) -> Result<()> {
         let words = shlex::split(&url).ok_or_else(|| Error::msg("No closing quotation"))?;
         let mut argv = vec!["ssh".to_string()];
         argv.extend(crate::ssh::connect_options());
+        // The instance's own host keys, as its managed alias uses: a reused
+        // host address must not meet a key from an earlier rental.
+        let known = crate::vast::ssh_config::known_hosts(&ctx.env, instance_id);
+        if let Some(directory) = known.parent() {
+            let _ = std::os::unix::fs::DirBuilderExt::mode(
+                std::fs::DirBuilder::new().recursive(true),
+                0o700,
+            )
+            .create(directory);
+        }
+        argv.extend([
+            "-o".into(),
+            "StrictHostKeyChecking=accept-new".into(),
+            "-o".into(),
+            format!("UserKnownHostsFile={}", known.display()),
+        ]);
         argv.extend(words);
         return Err(Error::msg(ctx.exec(&argv)));
     }

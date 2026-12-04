@@ -244,3 +244,113 @@ fn every_attempt_is_reported_in_the_envelope_and_on_stderr() {
         assert!(line.contains(part), "{line}");
     }
 }
+
+#[test]
+fn a_vm_host_that_loads_the_image_but_never_starts_it_is_replaced() {
+    let fake = Fake::new(&[
+        offer(1, 11, 0.3, Host::StuckAfterLoad),
+        offer(2, 12, 0.4, Host::Good),
+    ]);
+    let ctx = fake.ctx("{}");
+    let run = flags(&[
+        "--mode",
+        "vm",
+        "--disk",
+        "100",
+        "--expire",
+        "45m",
+        "--timeout",
+        "1200",
+    ]);
+    let (outcome, envelope) = fake.run(&ctx, &run, false);
+    outcome.unwrap();
+    assert_eq!(rented(&fake), [1, 2]);
+    let state = fake.state();
+    assert_eq!(state.started, [1002]);
+    assert!(state.live().is_empty());
+    // It gave up on the first host 8 minutes after the image loaded, not
+    // after the whole boot wait.
+    let first = state.destroyed_at[&1001] - state.created_at[&1001];
+    assert!((480.0..600.0).contains(&first), "{first}");
+    let attempts = result(&envelope)
+        .get("attempts")
+        .and_then(Value::as_list)
+        .unwrap();
+    let first = attempts[0].as_dict().unwrap();
+    assert_eq!(first.get("error"), Some(&Value::str("launch_failed")));
+    assert_eq!(first.get("billed_seconds"), Some(&Value::Int(480)));
+}
+
+#[test]
+fn an_image_vast_cannot_pull_is_not_retried_on_another_machine() {
+    let fake = Fake::new(&[
+        offer(1, 11, 0.3, Host::BadImage),
+        offer(2, 12, 0.4, Host::Good),
+    ]);
+    let ctx = fake.ctx("{}");
+    let (outcome, envelope) = fake.run(&ctx, &flags(&["--expire", "1h"]), false);
+    assert_eq!(outcome.unwrap_err().exit_code(), 21);
+    assert_eq!(rented(&fake), [1]);
+    assert!(fake.state().live().is_empty());
+    assert_eq!(result(&envelope).get("destroyed"), Some(&Value::Bool(true)));
+}
+
+#[test]
+fn a_vm_image_download_that_never_finishes_is_given_up_after_fifteen_minutes() {
+    let fake = Fake::new(&[
+        offer(1, 11, 0.3, Host::StuckPull),
+        offer(2, 12, 0.4, Host::Good),
+    ]);
+    let ctx = fake.ctx("{}");
+    let run = flags(&[
+        "--mode",
+        "vm",
+        "--disk",
+        "100",
+        "--expire",
+        "45m",
+        "--timeout",
+        "1800",
+    ]);
+    let (outcome, envelope) = fake.run(&ctx, &run, false);
+    outcome.unwrap();
+    assert_eq!(rented(&fake), [1, 2]);
+    let state = fake.state();
+    assert_eq!(state.started, [1002]);
+    assert!(state.live().is_empty());
+    let first = state.destroyed_at[&1001] - state.created_at[&1001];
+    assert!((900.0..1000.0).contains(&first), "{first}");
+    let attempts = result(&envelope)
+        .get("attempts")
+        .and_then(Value::as_list)
+        .unwrap();
+    let first = attempts[0].as_dict().unwrap();
+    assert_eq!(first.get("error"), Some(&Value::str("launch_failed")));
+}
+
+#[test]
+fn an_instance_that_vanishes_while_booting_is_a_host_failure_and_is_retried() {
+    let fake = Fake::new(&[
+        offer(1, 11, 0.3, Host::Vanishes),
+        offer(2, 12, 0.4, Host::Good),
+    ]);
+    let ctx = fake.ctx("{}");
+    let (outcome, envelope) = fake.run(&ctx, &flags(&["--expire", "1h"]), false);
+    outcome.unwrap();
+    assert_eq!(rented(&fake), [1, 2]);
+    assert_eq!(fake.state().started, [1002]);
+    assert!(fake.state().live().is_empty());
+    let attempts = result(&envelope)
+        .get("attempts")
+        .and_then(Value::as_list)
+        .unwrap();
+    let first = attempts[0].as_dict().unwrap();
+    assert_eq!(first.get("error"), Some(&Value::str("not_found")));
+    // Billed from create to the confirmed destroy on gpu's clock, never
+    // longer than the attempt lived.
+    let billed = first.get("billed_seconds").and_then(|v| match v {
+        Value::Int(n) => Some(*n),
+        _ => None,
+    });
+    assert!(billed.is_some_and(|n| (0..60).contains(&n)), "{first:?}");
+}

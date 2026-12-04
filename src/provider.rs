@@ -194,7 +194,14 @@ impl Instance for VastId {
         action: &str,
         deadline: Option<Timestamp>,
     ) -> Result<()> {
-        crate::vast::instance::expire_instance(ctx, &self.0, action, deadline).map(drop)
+        crate::vast::instance::expire_instance(
+            ctx,
+            &self.0,
+            action,
+            deadline,
+            crate::vast::instance::HostKeys::Pinned,
+        )
+        .map(drop)
     }
     fn expiry_armed(&self, ctx: &Ctx, _cfg: &Dict, alias: &str) -> Result<bool> {
         let reply = crate::vast::expiry::manage_expiry(ctx, alias, &self.0, "show", None)?;

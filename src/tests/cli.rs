@@ -173,7 +173,7 @@ fn test_launch_request_exact_image_env_script_and_offer() {
             "instance",
             "123",
             "--image",
-            "docker.io/vastai/kvm",
+            "docker.io/vastai/kvm:cuda-12.8.1-auto",
             "--disk",
             "130"
         ]
@@ -193,7 +193,7 @@ fn test_adapter_search_generates_exact_read_only_cli_call() {
     let runner = FakeRunner::new(|_| ok("[]"));
     let ctx = t.ctx().runner(&runner).build();
     assert_eq!(
-        Vast::new(&ctx).offers("rentable=true", true).unwrap(),
+        Vast::new(&ctx).offers("rentable=true", true, "20").unwrap(),
         Value::List(vec![])
     );
     assert_eq!(
@@ -208,6 +208,8 @@ fn test_adapter_search_generates_exact_read_only_cli_call() {
             "1000",
             "--order",
             "min_bid",
+            "--storage",
+            "20",
             "--interruptible",
             "--raw"
         ]]
@@ -331,7 +333,7 @@ fn test_dry_run_launch_path_uses_mocked_api_and_exact_request() {
     let searches: Vec<String> = runner.argvs().into_iter().map(|a| a[3].clone()).collect();
     assert_eq!(
         searches,
-        ["external=false rentable=true verified=true num_gpus=1 reliability>=0.95 disk_space>=20 gpu_name=RTX_4090 dph<=0.5"]
+        ["external=false rentable=true verified=true num_gpus=1 reliability>=0.95 disk_space>=20 gpu_name=RTX_4090"]
     );
     assert!(!runner.argvs()[0].contains(&"--interruptible".to_string()));
     let output = out(&ctx);

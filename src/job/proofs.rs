@@ -64,6 +64,11 @@ fn any_record() -> Record {
         local: PathBuf::new(),
         root: String::new(),
         jobdir: String::new(),
+        mode: if kani::any() {
+            crate::vast::Mode::Vm
+        } else {
+            crate::vast::Mode::Container
+        },
         job: any_job(),
         instance_state: any_instance(),
         collection: if kani::any() {

@@ -39,7 +39,8 @@ launch() {
     # shellcheck disable=SC2016
     GPU_RUN_HOOK=$(printf 'printf "%%s" "$1" >%q\n' "$TMP/hook-$token")
     # Feed a separate bash, just like SSH stdin; it exits immediately after start.
-    { printf 'GPU_RUN_SOURCE=%q\nGPU_RUN_CONFIG=%q\nGPU_RUN_HOOK=%q\nGPU_RUN_OUTPUTS_HOOK=%q\n' "$GPU_RUN_SOURCE" "$GPU_RUN_CONFIG" "$GPU_RUN_HOOK" "${GPU_RUN_OUTPUTS_HOOK:-}"; cat "$SOURCE"; } |
+    # PRELUDE is the backend's start prelude, run before the supervisor starts.
+    { printf '%s' "${PRELUDE:-}"; printf 'GPU_RUN_SOURCE=%q\nGPU_RUN_CONFIG=%q\nGPU_RUN_HOOK=%q\nGPU_RUN_OUTPUTS_HOOK=%q\n' "$GPU_RUN_SOURCE" "$GPU_RUN_CONFIG" "$GPU_RUN_HOOK" "${GPU_RUN_OUTPUTS_HOOK:-}"; cat "$SOURCE"; } |
         env GPU_RUN_LIBRARY=0 bash -s -- start "$TMP/state/$token" "$token" >/dev/null
 }
 wait_done() {
@@ -85,6 +86,31 @@ status=$(wait_done nogate)
 check test ! -e "$HOME/.works"
 check test "$(printf '%s' "$status" | cut -f2)" = 0
 check test "$(cat "$TMP/state/nogate/log")" = $'setup\nran'
+passed=$((passed+1))
+
+# A VM job's start prelude extends PATH for setup and the job's command
+# (Vast VMs install Nsight Compute outside the default PATH).
+# shellcheck disable=SC2016
+PRELUDE='export PATH="$PATH:/opt/vm-tools"'$'\n' launch vmpath 'printf "%s\n" "$PATH" >job-path' \
+    'printf "%s\n" "$PATH" >setup-path' 60 '' 0 0
+status=$(wait_done vmpath)
+check test "$(printf '%s' "$status" | cut -f2)" = 0
+check grep -q ':/opt/vm-tools$' "$TMP/work/vmpath/setup-path"
+check grep -q ':/opt/vm-tools$' "$TMP/work/vmpath/job-path"
+passed=$((passed+1))
+
+# A failed startup ends the job before its command, with the VM startup log.
+mkdir -p "$TMP/marker"
+printf 'failed\n' >"$TMP/marker/setup"
+printf 'gpu onstart failed at: apt-get install\n' >"$HOME/gpu-onstart.log"
+EXTRA_CONFIG="GPU_SETUP_MARKER=$TMP/marker/setup" launch badstart 'echo ran'
+status=$(wait_done badstart)
+check test "$(printf '%s' "$status" | cut -f2)" = 1
+check grep -Fxq 'Instance startup failed.' "$TMP/state/badstart/log"
+check grep -Fq 'gpu onstart failed at: apt-get install' "$TMP/state/badstart/log"
+check test "$(grep -c '^ran$' "$TMP/state/badstart/log")" = 0
+unset EXTRA_CONFIG
+rm -f "$HOME/gpu-onstart.log"
 passed=$((passed+1))
 
 # Setup waits for onstart (uv install) to finish, bounded by the job deadline.

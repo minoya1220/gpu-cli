@@ -812,3 +812,78 @@ def test_ledger_window_drops_old_entries(tools):
     assert tools.ledger.spent("owner") == 0
     tools.ledger.settle("owner", key, 1.0)
     tools.ledger.reserve("owner", 4.9, 5.0)
+
+
+def test_run_job_and_search_offers_pass_vm_mode_through(tools, fake_gpu):
+    started(fake_gpu, rate=0.35)
+    fake_gpu.offers(0.35, ids=[987])
+    fake_gpu.reply("job start", {**job("job-1", mode="vm"), "price_per_hour": 0.35, "phase": "started",
+                                 "created": True})
+    result = call(tools, "search_offers", gpu_name="RTX 4090", mode="vm", limit=1)
+    assert result["offers"][0]["offer_id"] == 987
+    result = call(tools, "run_job", **RUN, mode="vm", offer=987)
+    assert result["mode"] == "vm"
+    search, priced, start = fake_gpu.calls()
+    assert search["argv"] == ["--json", "offers", "--provider=vast", "--gpu=RTX 4090", "--num-gpus=1",
+                              "--max-price=1.0", "--mode=vm", "--sort=price", "--limit=1"]
+    # run_job prices the rental with the same VM search it then launches with.
+    assert priced["argv"][:8] == ["--json", "offers", "--provider=vast", "--gpu=RTX 4090", "--num-gpus=1",
+                                  "--max-price=1.0", "--mode=vm", "--sort=price"]
+    assert start["argv"][:8] == ["--json", "job", "start", "--yes", "--gpu=RTX 4090", "--num-gpus=1",
+                                 "--max-price=0.35", "--mode=vm"]
+    assert "--offer=987" in start["argv"] and start["argv"].index("--offer=987") < start["argv"].index("--")
+
+
+def test_container_mode_is_the_default_and_adds_no_flag(tools, fake_gpu):
+    fake_gpu.reply("offers", {"matched": 0, "offers": []})
+    call(tools, "search_offers", gpu_name="RTX 4090", mode="container")
+    started(fake_gpu)
+    call(tools, "run_job", **RUN, mode="container")
+    call(tools, "run_job", **RUN)
+    assert all(not any(a.startswith("--mode") for a in c["argv"]) for c in fake_gpu.calls())
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        ({"mode": "kvm"}, "mode must be container or vm"),
+        ({"mode": "--yes"}, "mode must be container or vm"),
+        ({"mode": None}, "mode must be container or vm"),
+        ({"mode": "vm", "image": "nvidia/cuda:12.8.0-devel-ubuntu22.04"}, "image applies to container jobs"),
+        ({"mode": "vm", "max_price": 1.5}, "over the server cap"),
+        ({"mode": "vm", "expire": "5h"}, "over the server cap"),
+    ],
+)
+def test_vm_jobs_keep_every_refusal(tools, fake_gpu, config, change, message):
+    started(fake_gpu)
+    with pytest.raises(ToolError, match=message):
+        call(tools, "run_job", **{**RUN, **change})
+    if "image" not in change:
+        with pytest.raises(ToolError, match=message):
+            call(tools, "search_offers", gpu_name="RTX 4090",
+                 **{k: v for k, v in change.items() if k in ("mode", "max_price", "expire")})
+    assert fake_gpu.calls() == []
+    assert tools.ledger.spent("owner") == 0
+
+
+def test_vm_jobs_count_against_the_daily_cap(tools, fake_gpu):
+    fake_gpu.offers(1.0)
+    tools.ledger.reserve("owner", 4.0, 5.0)
+    with pytest.raises(ToolError, match="daily spend cap"):
+        call(tools, "run_job", **{**RUN, "mode": "vm"})
+    # Only the VM pricing search ran; nothing was started.
+    [priced] = fake_gpu.calls()
+    assert priced["argv"][1] == "offers" and "--mode=vm" in priced["argv"]
+
+
+def test_a_vm_job_reserves_and_caps_at_exactly_the_price_gpu_offers_reports(tools, fake_gpu):
+    # gpu offers reports a VM's price at its rented 130 GB disk; gpu job start
+    # checks --max-price itself against that same price, so this exact cap is
+    # the price it rents at, and the reservation is that price over the lifetime.
+    rate = 0.1935185185185185
+    started(fake_gpu, rate=rate)
+    call(tools, "run_job", **RUN, mode="vm")
+    priced, start = fake_gpu.calls()
+    assert priced["argv"][1] == "offers" and "--mode=vm" in priced["argv"]
+    assert f"--max-price={rate!r}" in start["argv"] and "--mode=vm" in start["argv"]
+    assert tools.ledger.spent("owner") == pytest.approx(rate * 2)

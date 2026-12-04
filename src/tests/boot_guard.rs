@@ -731,3 +731,57 @@ fn test_back_from_the_resumed_offer_list_returns_to_the_local_directory() {
     let asked = titles.iter().filter(|t| t.starts_with("Keep ")).count();
     assert_eq!(asked, 1, "{titles:?}");
 }
+
+#[test]
+fn test_a_definite_launch_error_destroys_the_new_instance_and_settles_it() {
+    for (json, args) in [(false, UP.to_vec()), (true, UP.to_vec())] {
+        let t = TestEnv::new();
+        let destroyed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gone = destroyed.clone();
+        let runner = FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
+            ["vastai", "search", "offers", ..] => {
+                ok(r#"[{"id": 42, "gpu_name": "Tesla T4", "num_gpus": 1, "dph_total": 0.1}]"#)
+            }
+            ["vastai", "create", "instance", ..] => ok(CREATED),
+            ["vastai", "destroy", "instance", "123", ..] => {
+                gone.store(true, std::sync::atomic::Ordering::SeqCst);
+                ok("")
+            }
+            ["vastai", "show", "instances", "--raw"] => {
+                if gone.load(std::sync::atomic::Ordering::SeqCst) {
+                    ok("[]")
+                } else {
+                    ok(
+                        r#"[{"id": 123, "actual_status": "loading", "status_msg": "Error response from daemon: manifest for vastai/kvm:latest not found: manifest unknown"}]"#,
+                    )
+                }
+            }
+            _ => panic!("unexpected {:?}", cmd.argv),
+        });
+        let ctx = t.ctx().runner(&runner).build();
+        let mut args = args.clone();
+        if json {
+            args.push("--json");
+        }
+        assert_eq!(main(&ctx, &args), 21, "{}", err(&ctx));
+        assert!(destroyed.load(std::sync::atomic::Ordering::SeqCst));
+        let text = if json { out(&ctx) } else { err(&ctx) };
+        assert!(text.contains("Vast could not start instance 123"), "{text}");
+        assert!(
+            text.contains("manifest for vastai/kvm:latest not found"),
+            "{text}"
+        );
+        assert!(text.contains("Instance 123 was destroyed."), "{text}");
+        assert!(!text.contains("billing continues"), "{text}");
+        if json {
+            let object = crate::testing::dict(&text);
+            let result = object.get("result").unwrap().as_dict().unwrap();
+            assert_eq!(result.get("destroyed"), Some(&Value::Bool(true)));
+            assert!(matches!(result.get("billed_seconds"), Some(Value::Int(_))));
+            assert_eq!(
+                object.get("error").unwrap().as_dict().unwrap().get("code"),
+                Some(&Value::str("launch_failed"))
+            );
+        }
+    }
+}

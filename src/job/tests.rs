@@ -1,5 +1,6 @@
 use super::*;
 use crate::testing::TestEnv;
+use crate::vast::Mode;
 use record::{CANCELLED, DESTROYING};
 
 mod invariants;
@@ -21,6 +22,7 @@ fn record() -> Record {
         local: PathBuf::from("/tmp/project/gpu-runs/x"),
         root: "/root/.local/state/gpu-run/x".into(),
         jobdir: "/workspace/gpu-run-x".into(),
+        mode: Mode::Container,
         job: Job::Booting,
         instance_state: Instance::Up,
         collection: Outputs::Pending,
@@ -33,7 +35,7 @@ fn exited(code: i32, timed_out: bool) -> Job {
 
 fn live(phase: &str, exit: Option<i32>, timed: bool) -> Seen {
     Seen::Live(
-        Box::new(VastBackend::resumed("fake")),
+        Box::new(VastBackend::resumed("fake", Mode::Container)),
         Status {
             phase: phase.into(),
             exit,
@@ -344,10 +346,61 @@ fn a_record_from_a_newer_gpu_is_not_called_damaged() {
     let Value::Dict(mut d) = r.to_value() else {
         unreachable!()
     };
-    d.insert("version", Value::Int(3));
+    d.insert("version", Value::Int(4));
     let path = record_path(&ctx.env, &r.job_id);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, pyjson::dumps(&Value::Dict(d), None)).unwrap();
     let error = read(&path).unwrap_err();
     assert!(error.text().contains("newer gpu"), "{}", error.text());
+}
+
+#[test]
+fn the_instance_mode_is_saved_reported_and_read_back() {
+    let mut vm = record();
+    vm.mode = Mode::Vm;
+    let value = vm.to_value();
+    let saved = value.as_dict().unwrap();
+    assert_eq!(saved.get("version"), Some(&Value::Int(3)));
+    assert_eq!(saved.get("mode"), Some(&Value::str("vm")));
+    assert_eq!(Record::from_value(&value).unwrap(), vm);
+    assert_eq!(vm.entry(0).get("mode"), Some(&Value::str("vm")));
+    assert_eq!(
+        record().entry(0).get("mode"),
+        Some(&Value::str("container"))
+    );
+}
+
+/// The record as saved, without its `mode` key.
+fn without_mode(r: &Record) -> Dict {
+    let Value::Dict(d) = r.to_value() else {
+        unreachable!()
+    };
+    d.iter()
+        .filter(|(key, _)| *key != "mode")
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+#[test]
+fn records_from_before_the_mode_field_are_containers() {
+    for version in [1, 2] {
+        let mut d = without_mode(&record());
+        d.insert("version", Value::Int(version));
+        if version == 1 {
+            d.insert("state", Value::str("booting"));
+        }
+        let r = Record::from_value(&Value::Dict(d)).expect("older record");
+        assert_eq!(r.mode, Mode::Container);
+    }
+}
+
+#[test]
+fn a_version_3_record_without_a_known_mode_is_damaged() {
+    for mode in [None, Some(Value::str("kvm")), Some(Value::Int(1))] {
+        let mut d = without_mode(&record());
+        if let Some(mode) = mode {
+            d.insert("mode", mode);
+        }
+        assert!(Record::from_value(&Value::Dict(d)).is_none());
+    }
 }

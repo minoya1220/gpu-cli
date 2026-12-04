@@ -79,7 +79,7 @@ fn dry_run_with_flags_prints_the_exact_request() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("DRY RUN: no instance created\n[\n  \"vastai\",\n  \"create\",\n  \"instance\",\n  \"100\","));
-    assert!(stdout.contains("\"docker.io/vastai/kvm\""));
+    assert!(stdout.contains("\"docker.io/vastai/kvm:cuda-12.8.1-auto\""));
     assert!(stdout.contains("\"no-repo\""));
     let calls = sandbox.calls();
     assert_eq!(calls[0][..3], ["gh", "api", "user"]);

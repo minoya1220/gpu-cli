@@ -6,7 +6,9 @@
 //! - the attempt owned an instance and had not sent the start request
 //!   (`Stage::Booting` or `Stage::Uploading`), so the command never ran;
 //! - the failure came from the host: it never answered SSH, stayed loading,
-//!   vanished, or dropped the connection while arming expiry or uploading.
+//!   vanished, dropped the connection while arming expiry or uploading,
+//!   loaded the image but never started a VM, or could not create it. An
+//!   image Vast cannot pull fails on every host, so it is not retried.
 //!   Refusals, provider rejections, provider API trouble and cancellation
 //!   are never retried;
 //! - the failed instance's destroy was confirmed, so no two attempts ever
@@ -29,6 +31,7 @@ pub(crate) fn host_failed_before_start(stage: &Stage, error: &Error) -> bool {
         return false;
     }
     match error {
+        Error::Status(ExitCode::LaunchFailed, _) => error.is_host_failure(),
         Error::Status(code, _) => matches!(
             code,
             ExitCode::WaitTimeout | ExitCode::NotFound | ExitCode::InstanceLost

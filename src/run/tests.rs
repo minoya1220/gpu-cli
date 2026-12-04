@@ -342,6 +342,7 @@ fn persistent_transport_failure_stops_after_a_small_budget() {
 
 mod expiry_prompt;
 mod fake_vast;
+mod known_good;
 mod launch_log;
 mod launch_stages;
 mod lifecycle;

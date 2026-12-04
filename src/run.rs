@@ -294,6 +294,7 @@ fn choose(
     cfg: &Dict,
     args: &UpArgs,
     bad: &[String],
+    prefer: &crate::launches::Preference,
     mode: Mode,
 ) -> Result<Selection> {
     if ctx.interactive() {
@@ -360,7 +361,7 @@ fn choose(
             search.offers(mode.as_str(), picks.gpu.as_deref())?,
             bad,
         )?;
-        return crate::launch::select_offer(ctx, offers, args).map(Selection::Vast);
+        return crate::launch::select_offer(ctx, offers, args, prefer).map(Selection::Vast);
     }
     let search = OfferSearch::new(Vast::new(ctx), args, cfg)?;
     // The Vast query, as `gpu offers` reports it for the same flags.
@@ -373,7 +374,7 @@ fn choose(
         search.offers(mode.as_str(), flags.gpu.as_deref())?,
         bad,
     )?;
-    crate::launch::select_offer(ctx, offers, args).map(Selection::Vast)
+    crate::launch::select_offer(ctx, offers, args, prefer).map(Selection::Vast)
 }
 
 /// `cwd` is explicit so all file tests are isolated without process-wide chdir.
@@ -404,13 +405,24 @@ fn run_inner(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, cwd: &Path, detached: bool
     let phase = Phase::start(ctx, "launch");
     report_plan(ctx, flags, &job);
     let log = crate::launches::Log::new(ctx);
-    // A named offer is the user's choice, even on a machine that failed.
-    let bad = if flags.retry_bad_hosts || flags.offer.is_some() {
-        Vec::new()
+    // A named offer is the user's choice, even on a machine that failed:
+    // nothing is skipped or preferred.
+    let (bad, prefer) = if flags.offer.is_some() {
+        (Vec::new(), crate::launches::Preference::none())
     } else {
-        log.bad_machines(ctx)
+        let margin = crate::launches::margin(&job.cfg)?;
+        let hosts = log.hosts(ctx);
+        let bad = if flags.retry_bad_hosts {
+            Vec::new()
+        } else {
+            hosts.bad()
+        };
+        (
+            bad,
+            crate::launches::Preference::new(hosts.known_good(job.mode), margin),
+        )
     };
-    let (mut backend, selected, mut offer) = select_backend(ctx, flags, &job, &bad)?;
+    let (mut backend, selected, mut offer) = select_backend(ctx, flags, &job, &bad, &prefer)?;
     if detached && backend.provider() != Provider::Vast {
         return Err(crate::job::vast_only());
     }
@@ -431,6 +443,7 @@ fn run_inner(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, cwd: &Path, detached: bool
         cwd,
         started,
         bad: &bad,
+        prefer: &prefer,
     };
     loop {
         let (outcome, attempt) = launch.attempt(backend.as_mut(), &quote, offer.take());
@@ -449,6 +462,7 @@ fn run_inner(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, cwd: &Path, detached: bool
                 ctx,
                 crate::owner::from_cfg(&job.cfg),
                 backend.provider(),
+                job.mode,
                 &attempt,
                 host_failed,
             ),
@@ -517,6 +531,8 @@ struct Launch<'a> {
     started: f64,
     /// Machines that failed before their job started in the last 24 hours.
     bad: &'a [String],
+    /// How a retry picks among the machines left.
+    prefer: &'a crate::launches::Preference,
 }
 
 impl Launch<'_> {
@@ -645,10 +661,15 @@ impl Launch<'_> {
             search.offers(job.mode.as_str(), flags.gpu.as_deref())?,
             &excluded,
         );
-        let Some(offer) = offers.into_iter().next() else {
+        if offers.is_empty() {
             ctx.eprintln("No other machine matches the search; not retrying.")?;
             return Ok(None);
-        };
+        }
+        let index = self.prefer.choose(ctx, &offers)?;
+        let offer = offers
+            .into_iter()
+            .nth(index)
+            .expect("choose picks a listed offer");
         let backend = crate::vast::run::VastBackend::new(offer.clone(), job.mode);
         let plan = backend.plan(ctx, self.selected, &job.cfg, job.deadline, label(job))?;
         let earlier: f64 = attempts.iter().filter_map(Attempt::cost).sum();
@@ -999,6 +1020,7 @@ fn select_backend(
     flags: &RunFlags,
     job: &Prepared,
     bad: &[String],
+    prefer: &crate::launches::Preference,
 ) -> Result<(Box<dyn RunBackend>, RunFlags, Option<Dict>)> {
     let mut selected = flags.clone();
     let mut chosen = None;
@@ -1008,7 +1030,7 @@ fn select_backend(
     {
         Box::new(crate::modal::ModalBackend::new(None))
     } else {
-        match choose(ctx, flags, &job.cfg, &job.args, bad, job.mode)? {
+        match choose(ctx, flags, &job.cfg, &job.args, bad, prefer, job.mode)? {
             Selection::Vast(offer) => {
                 ctx.result("gpu_ram_gb", crate::vast::offers::gpu_ram_value(&offer));
                 ctx.result("mode", Value::str(job.mode.as_str()));

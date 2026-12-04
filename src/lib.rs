@@ -217,7 +217,10 @@ fn dispatch(ctx: &Ctx, mut command: Command) -> Result<()> {
             }
         },
         Command::Run(flags) => run::run(ctx, &flags, &cfg, &std::env::current_dir()?),
-        Command::Launches { limit } => launches::list(ctx, limit),
+        Command::Launches { limit, forget } => match forget {
+            Some(machine) => launches::forget(ctx, machine),
+            None => launches::list(ctx, limit),
+        },
         Command::Job(action) => match action {
             cli::JobCommand::Start(flags) => {
                 run::start_job(ctx, &flags, &cfg, &std::env::current_dir()?)

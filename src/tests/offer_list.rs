@@ -189,9 +189,11 @@ fn without_gpu_every_model_is_listed_cheapest_first_with_the_json_shape() {
             "price_per_hour",
             "reliability",
             "verification",
-            "location"
+            "location",
+            "known_good"
         ]
     );
+    assert_eq!(first.get("known_good"), Some(&Value::Bool(false)));
     assert_eq!(first.get("gpu"), Some(&Value::str("RTX 5060 Ti")));
     assert_eq!(first.get("num_gpus"), Some(&Value::Int(1)));
     assert_eq!(first.get("gpu_ram_gb"), Some(&Value::Float(8.151)));

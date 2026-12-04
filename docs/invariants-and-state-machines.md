@@ -275,6 +275,20 @@ in the last 24 hours. The log is advisory: a failure to read or write it is
 reported once and never changes the launch's outcome. Tested in
 `src/run/tests/launch_log.rs`.
 
+The log is also the only memory of each machine (`launches::Hosts`), folded
+in file order: a `host_failed` line marks the machine bad for 24 hours and
+ends its known-good starts in every mode; a start that ended `ok` makes it
+known-good in its mode for 7 days; a `forget` line (`gpu launches --forget`)
+resets it, so only later lines count. Pruning drops lines by age, so a
+`forget` line always outlives the older lines it cancels. A launch that
+picks its own offer (`launches::Preference`) applies every filter, the price
+cap and the bad-host skip first, then takes the cheapest known-good offer
+priced at most `known_good_margin` above the cheapest left, else the
+cheapest; an `--offer` is never replaced. The pick is never dearer than the
+cheapest offer times one plus the margin (held under 1,000 random cases in
+`src/launches.rs`); the launch flows are tested in
+`src/run/tests/known_good.rs` and `src/tests/known_good.rs`.
+
 ### Expiry (`src/vast/expiry.rs`, `remote/expiry_remote.sh`, `remote/expiry_guard.sh`)
 
 The deadline lives in three places: the record's `expires_at`, the remote

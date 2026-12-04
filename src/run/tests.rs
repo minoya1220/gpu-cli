@@ -22,6 +22,7 @@ fn cleanup_always_sends_destroy_before_any_inventory_and_retries_bad_reads() {
         let ctx = env.ctx().runner(&runner).build();
         crate::vast::ssh_config::update_host(
             &ctx.env,
+            &crate::testing::default_ssh_key(),
             &testing::dict(r#"{"id":123,"ssh_host":"fake","ssh_port":22}"#),
         )
         .unwrap();
@@ -49,6 +50,7 @@ fn unverified_cleanup_never_claims_success_and_still_removes_alias() {
     let ctx = env.ctx().runner(&runner).clock(&clock).build();
     crate::vast::ssh_config::update_host(
         &ctx.env,
+        &crate::testing::default_ssh_key(),
         &testing::dict(r#"{"id":123,"ssh_host":"fake","ssh_port":22}"#),
     )
     .unwrap();

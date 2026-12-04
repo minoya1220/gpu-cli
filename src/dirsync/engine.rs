@@ -17,6 +17,7 @@ use super::transport::{Listing, Manifest, Remote};
 use crate::ctx::Ctx;
 use crate::error::{os_error, Error, Result};
 use crate::run_files::{mtime_ns, secret_path};
+use crate::ssh_key::SshKey;
 
 /// Files above this are not pulled unless the caller raises the limit.
 pub(crate) const DEFAULT_MAX_FILE: u64 = 256 * 1024 * 1024;
@@ -150,10 +151,10 @@ struct Visible {
 
 /// A pull brings changed paths that are not secret-looking, and not ignored
 /// by git unless the link includes them.
-fn visible(ctx: &Ctx, link: &Link, changed: Vec<String>) -> Visible {
+fn visible(ctx: &Ctx, link: &Link, key: &SshKey, changed: Vec<String>) -> Visible {
     let (candidates, unpullable): (Vec<String>, Vec<String>) = changed
         .into_iter()
-        .partition(|p| store::safe_relative(p) && !secret_path(Path::new(p)));
+        .partition(|p| store::safe_relative(p) && !secret_path(Path::new(p), key));
     let included = |p: &String| link.include.iter().any(|inc| under(p, inc));
     let to_check: Vec<&String> = candidates.iter().filter(|p| !included(p)).collect();
     let ignored = git_ignored(ctx, &link.local, &to_check);
@@ -180,10 +181,13 @@ pub(crate) fn changed_paths(base: &Base, files: &Manifest) -> Vec<String> {
 }
 
 /// How many visible files on the instance a pull would bring.
-pub(crate) fn behind(ctx: &Ctx, link: &Link, base: &Base, listing: &Listing) -> usize {
-    visible(ctx, link, changed_paths(base, &listing.files))
-        .wanted
-        .len()
+pub(crate) fn behind(ctx: &Ctx, link: &Link, base: &Base, listing: &Listing) -> Result<usize> {
+    let key = SshKey::load(&ctx.env)?;
+    Ok(
+        visible(ctx, link, &key, changed_paths(base, &listing.files))
+            .wanted
+            .len(),
+    )
 }
 
 /// The short tag naming an instance in saved-copy file names.
@@ -367,11 +371,12 @@ pub(crate) fn pull(
     options: &PullOptions,
 ) -> Result<Outcome> {
     let mut outcome = Outcome::default();
+    let key = SshKey::load(&ctx.env)?;
     let Visible {
         wanted,
         ignored,
         unpullable,
-    } = visible(ctx, link, changed_paths(base, &listing.files));
+    } = visible(ctx, link, &key, changed_paths(base, &listing.files));
     outcome.ignored = ignored;
     outcome.unpullable = unpullable;
     let mut to_pull = Vec::new();

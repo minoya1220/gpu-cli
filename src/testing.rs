@@ -43,6 +43,11 @@ pub fn run_flags(options: &[&str], command: &[&str]) -> crate::cli::RunFlags {
     }
 }
 
+/// The key gpu uses when `ssh_key` is unset.
+pub fn default_ssh_key() -> crate::ssh_key::SshKey {
+    crate::ssh_key::SshKey::from_config(&Dict::new(), &Env::default()).unwrap()
+}
+
 /// Write the complete configuration fixture with isolated directory setup.
 pub fn write_config(env: &TestEnv, config: &Dict) {
     let path = crate::config::config_path(&env.env());

@@ -530,6 +530,10 @@ fn launch_offer(
     offer: Dict,
     tty_confirmed: bool,
 ) -> Result<Attempt> {
+    // The alias names this key once the instance boots; refuse a missing
+    // one before anything is rented.
+    let key = crate::ssh_key::SshKey::from_config(cfg, &ctx.env)?;
+    key.check()?;
     let repo = picks.repo.clone().unwrap_or(Repo::NoRepo);
     let mode = picks.mode.clone().unwrap_or_default();
     let gpu = picks.gpu.clone().unwrap_or_default();
@@ -556,8 +560,10 @@ fn launch_offer(
     if args.dry_run {
         crate::guardrails::dry_run_budget(ctx, cfg)?;
         ctx.result("request", Value::List(request.clone()));
+        ctx.result("ssh_key", Value::str(key.text()));
         ctx.println("DRY RUN: no instance created")?;
         ctx.println(&pyjson::dumps(&Value::List(request), Some(2)))?;
+        ctx.println(&format!("SSH alias IdentityFile: {}", key.identity_file()))?;
         if let Some(expire) = args.expire() {
             ctx.println(&format!(
                 "Auto-destroy requested after {expire}; no timer installed (dry run)."

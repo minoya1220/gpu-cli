@@ -191,8 +191,18 @@ fn test_down_selection_still_confirms_and_cancel_is_safe() {
     assert_eq!(runner.calls().len(), 2);
     assert!(!t.home.join(".ssh").exists());
     let managed = t.home.join(".ssh").join("vst_config");
-    update_host(&t.env(), &instances()[0]).unwrap();
-    update_host(&t.env(), &instances()[1]).unwrap();
+    update_host(
+        &t.env(),
+        &crate::testing::default_ssh_key(),
+        &instances()[0],
+    )
+    .unwrap();
+    update_host(
+        &t.env(),
+        &crate::testing::default_ssh_key(),
+        &instances()[1],
+    )
+    .unwrap();
     let ctx = t
         .ctx()
         .runner(&runner)
@@ -226,9 +236,18 @@ fn test_managed_ssh_config_preserves_user_bytes() {
     let original =
         b"# user header\r\nHost *\r\n  User alice\r\nHost personal\r\n  HostName example.com\r\n";
     std::fs::write(ssh.join("config"), original).unwrap();
-    assert_eq!(update_host(&env, &instances()[0]).unwrap(), "vast-12");
-    assert_eq!(update_host(&env, &instances()[0]).unwrap(), "vast-12");
-    assert_eq!(update_host(&env, &instances()[1]).unwrap(), "vast-34");
+    assert_eq!(
+        update_host(&env, &crate::testing::default_ssh_key(), &instances()[0]).unwrap(),
+        "vast-12"
+    );
+    assert_eq!(
+        update_host(&env, &crate::testing::default_ssh_key(), &instances()[0]).unwrap(),
+        "vast-12"
+    );
+    assert_eq!(
+        update_host(&env, &crate::testing::default_ssh_key(), &instances()[1]).unwrap(),
+        "vast-34"
+    );
     let mut expected = b"Include ~/.ssh/vst_config\n".to_vec();
     expected.extend_from_slice(original);
     assert_eq!(std::fs::read(ssh.join("config")).unwrap(), expected);
@@ -261,7 +280,10 @@ fn test_managed_ssh_config_with_crlf_replaces_stale_alias() {
         ConnectTimeout 10\n",
         known.display()
     );
-    assert_eq!(update_host(&env, &instances()[0]).unwrap(), "vast-12");
+    assert_eq!(
+        update_host(&env, &crate::testing::default_ssh_key(), &instances()[0]).unwrap(),
+        "vast-12"
+    );
     assert_eq!(
         read(&managed),
         format!("Host vast-34\n  HostName ssh7.vast.ai\n  Port 2222\n{entry}")
@@ -402,7 +424,12 @@ fn test_a_vm_alias_uses_the_direct_endpoint_vast_ssh_url_names() {
         let t = TestEnv::new();
         let env = t.env();
         assert_eq!(
-            update_host(&env, &listed(image, DIRECT_22)).unwrap(),
+            update_host(
+                &env,
+                &crate::testing::default_ssh_key(),
+                &listed(image, DIRECT_22)
+            )
+            .unwrap(),
             "vast-63823488"
         );
         assert_eq!(
@@ -422,7 +449,12 @@ fn test_a_container_alias_keeps_the_proxy_even_with_a_direct_port() {
     ] {
         let t = TestEnv::new();
         let env = t.env();
-        update_host(&env, &listed(image, DIRECT_22)).unwrap();
+        update_host(
+            &env,
+            &crate::testing::default_ssh_key(),
+            &listed(image, DIRECT_22),
+        )
+        .unwrap();
         assert_eq!(
             alias_endpoint(&env),
             ("ssh2.vast.ai".into(), "18736".into()),
@@ -445,7 +477,7 @@ fn test_a_vm_without_a_usable_direct_endpoint_is_not_ready_yet() {
     ] {
         assert!(
             matches!(
-                update_host(&env, &listed(vm, ports)),
+                update_host(&env, &crate::testing::default_ssh_key(), &listed(vm, ports)),
                 Err(crate::vast::ssh_config::HostError::NotReady(_))
             ),
             "{ports}"
@@ -457,7 +489,7 @@ fn test_a_vm_without_a_usable_direct_endpoint_is_not_ready_yet() {
         Value::str("203.0.113.67\nProxyCommand evil"),
     );
     assert!(matches!(
-        update_host(&env, &bad_ip),
+        update_host(&env, &crate::testing::default_ssh_key(), &bad_ip),
         Err(crate::vast::ssh_config::HostError::NotReady(_))
     ));
     assert!(!env.home().join(".ssh/vst_config").exists());
@@ -469,7 +501,7 @@ fn test_each_alias_keeps_its_own_host_keys_outside_the_users_known_hosts() {
     let t = TestEnv::new();
     let env = t.env();
     let vm = listed("docker.io/vastai/kvm:cuda-12.8.1-auto", DIRECT_22);
-    update_host(&env, &vm).unwrap();
+    update_host(&env, &crate::testing::default_ssh_key(), &vm).unwrap();
     let file = crate::vast::ssh_config::known_hosts(&env, "63823488");
     assert!(file.starts_with(&t.state), "{file:?}");
     let config = read(&env.home().join(".ssh/vst_config"));
@@ -489,12 +521,12 @@ fn test_each_alias_keeps_its_own_host_keys_outside_the_users_known_hosts() {
     );
     std::fs::write(&file, "[203.0.113.67]:40055 ssh-ed25519 AAAA-old\n").unwrap();
     // The same endpoint again keeps the key ssh recorded for this instance.
-    update_host(&env, &vm).unwrap();
+    update_host(&env, &crate::testing::default_ssh_key(), &vm).unwrap();
     assert!(file.exists());
     // A new endpoint for the instance starts without the old key.
     let mut moved = vm.clone();
     moved.insert("public_ipaddr", Value::str("198.51.100.4"));
-    update_host(&env, &moved).unwrap();
+    update_host(&env, &crate::testing::default_ssh_key(), &moved).unwrap();
     assert!(!file.exists());
     std::fs::write(&file, "x").unwrap();
     // Destroying the alias removes its host keys too.

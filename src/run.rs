@@ -833,10 +833,11 @@ fn prepare(
             None,
         ),
     };
+    let key = crate::ssh_key::SshKey::from_config(cfg, &ctx.env)?;
     let secrets: Vec<_> = upload
         .files
         .iter()
-        .filter(|path| run_files::secret_path(path))
+        .filter(|path| run_files::secret_path(path, &key))
         .collect();
     if !secrets.is_empty() {
         let names = secrets

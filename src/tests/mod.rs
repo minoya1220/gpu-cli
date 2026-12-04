@@ -21,6 +21,7 @@ mod properties;
 mod repo_cache;
 mod repos;
 mod setup;
+mod ssh_key;
 mod uptime;
 mod wizard;
 

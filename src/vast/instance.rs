@@ -166,6 +166,7 @@ pub(crate) fn wait_for_ssh_with_hint(
     hint: &str,
     keys: HostKeys,
 ) -> Result<(String, String)> {
+    let key = crate::ssh_key::SshKey::load(&ctx.env)?;
     let poll = ctx.polling(timeout, 3.0);
     let waiting_since = ctx.clock.monotonic();
     let mut seen = Seen::default();
@@ -262,7 +263,7 @@ pub(crate) fn wait_for_ssh_with_hint(
         }
         if instance.get("actual_status") == Some(&Value::str("running")) {
             let (endpoint, route) = crate::vast::ssh_config::describe_endpoint(instance);
-            match update_host(&ctx.env, instance) {
+            match update_host(&ctx.env, &key, instance) {
                 // SSH endpoint not provisioned yet.
                 Err(HostError::NotReady(_)) => {
                     seen.ssh_error = Some(format!("no usable {route} SSH endpoint listed yet"));

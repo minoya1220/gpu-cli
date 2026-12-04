@@ -32,7 +32,7 @@ While a Sandbox runs, `gpu exec`, `gpu cp` and `gpu ssh --exec` work on its `mod
 
 Runpod Secure Cloud containers and DigitalOcean VMs support **one MI300X only**. Both backends are **untested against real rentals**; stock, image/SSH/copy and profiler hardware counters remain unverified. No automatic fallback.
 
-Install `runpodctl >= 3.1.1` or `doctl >= 2.4.0`; authenticate with that CLI, never gpu config. Register `~/.ssh/id_ed25519.pub` with the provider. Add provider settings to `~/.config/gpu/config.json` (no secrets):
+Install `runpodctl >= 3.1.1` or `doctl >= 2.4.0`; authenticate with that CLI, never gpu config. Register your SSH public key with the provider: `~/.ssh/id_ed25519.pub`, or the `.pub` of the key the `ssh_key` setting names ([usage.md](usage.md#ssh-key-ssh_key)), for example `runpodctl ssh add-key --key-file ~/.ssh/id_rsa_gpu.pub` or `doctl compute ssh-key import gpu-rsa --public-key-file ~/.ssh/id_rsa_gpu.pub`. `gpu setup --provider runpod|do` checks that the provider lists that exact key; `do.ssh_keys` must name its ID or fingerprint. Add provider settings to `~/.config/gpu/config.json` (no secrets):
 
 ```json
 {

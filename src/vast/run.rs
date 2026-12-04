@@ -142,12 +142,14 @@ impl RunBackend for VastBackend {
 
     fn plan(
         &self,
-        _ctx: &Ctx,
+        ctx: &Ctx,
         flags: &RunFlags,
         cfg: &Dict,
         deadline: Timestamp,
         label: String,
     ) -> Result<RunPlan> {
+        // The alias names this key once the instance boots.
+        crate::ssh_key::SshKey::from_config(cfg, &ctx.env)?.check()?;
         let offer = self
             .offer
             .clone()

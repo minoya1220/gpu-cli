@@ -595,11 +595,10 @@ fn connect(
     match attempt() {
         Ok((alias, listing)) => {
             let base = store::load_base(&ctx.env, link);
-            let behind = engine::behind(ctx, link, &base, &listing);
-            let state = if behind == 0 {
-                "in sync".into()
-            } else {
-                format!("behind by {}", plural(behind, "file"))
+            let state = match engine::behind(ctx, link, &base, &listing) {
+                Ok(0) => "in sync".into(),
+                Ok(behind) => format!("behind by {}", plural(behind, "file")),
+                Err(_) => "unknown (check ssh_key in config.json)".into(),
             };
             (Some(alias), Some(listing), state)
         }

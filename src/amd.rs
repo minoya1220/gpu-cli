@@ -18,6 +18,7 @@ use crate::process::Cmd;
 use crate::provider::{Instance, Provider};
 use crate::pyjson::{Dict, Value};
 use crate::run::{RunBackend, RunPlan};
+use crate::ssh_key::SshKey;
 
 pub const EXPIRY: &str = "AMD provider expiry is not validated. Live attached runs and --expire are disabled; no resource created. Use a manual workspace and explicitly destroy it with gpu down ID --yes. Billing continues until deletion.";
 
@@ -155,7 +156,7 @@ pub fn configured(ctx: &Ctx, provider: Provider) -> bool {
     }
 }
 
-fn preflight(ctx: &Ctx, provider: Provider) -> Result<Vec<Value>> {
+fn preflight(ctx: &Ctx, provider: Provider, key: &SshKey) -> Result<Vec<Value>> {
     let binary = if provider == Provider::Runpod {
         "runpodctl"
     } else {
@@ -195,9 +196,8 @@ fn preflight(ctx: &Ctx, provider: Provider) -> Result<Vec<Value>> {
         ));
     }
     list(ctx, provider)?;
-    if !ctx.env.home().join(".ssh/id_ed25519.pub").is_file() {
-        return Err(Error::status(ExitCode::NotSetup, "Create ~/.ssh/id_ed25519 and register its public key using the provider CLI; gpu never reads private keys."));
-    }
+    key.check()?;
+    key.check_public()?;
     let keys = call(
         ctx,
         &cli(
@@ -209,7 +209,8 @@ fn preflight(ctx: &Ctx, provider: Provider) -> Result<Vec<Value>> {
             },
         ),
     )?;
-    let public = std::fs::read_to_string(ctx.env.home().join(".ssh/id_ed25519.pub"))?;
+    let public = std::fs::read_to_string(key.public())
+        .map_err(|e| crate::error::os_error(&e, &key.public()))?;
     let canonical = |s: &str| s.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
     let expected = canonical(&public);
     let keys = if provider == Provider::Runpod {
@@ -234,14 +235,17 @@ fn preflight(ctx: &Ctx, provider: Provider) -> Result<Vec<Value>> {
     if expected.is_empty() || matched.is_empty() {
         return Err(Error::status(
             ExitCode::NotSetup,
-            "Register ~/.ssh/id_ed25519.pub using the provider CLI before launching.",
+            format!(
+                "Register {} using the provider CLI before launching.",
+                key.public_text()
+            ),
         ));
     }
     Ok(matched)
 }
 
 pub fn check(ctx: &Ctx, provider: Provider) -> Result<()> {
-    preflight(ctx, provider)?;
+    preflight(ctx, provider, &SshKey::load(&ctx.env)?)?;
     ctx.result("ready", Value::Bool(true));
     ctx.result("expiry_supported", Value::Bool(false));
     ctx.println(&format!(
@@ -398,8 +402,10 @@ fn request(plan: &Plan) -> Value {
 pub fn up(ctx: &Ctx, flags: &UpFlags, cfg: &Dict) -> Result<crate::launch::Launched> {
     validate_up(flags)?;
     let provider = flags.target();
+    let key = SshKey::from_config(cfg, &ctx.env)?;
+    key.check()?;
     if !flags.dry_run {
-        let matched = preflight(ctx, provider)?;
+        let matched = preflight(ctx, provider, &key)?;
         if provider == Provider::DigitalOcean {
             let selected = setting(cfg, provider, "ssh_keys")
                 .unwrap_or("")
@@ -415,7 +421,10 @@ pub fn up(ctx: &Ctx, flags: &UpFlags, cfg: &Dict) -> Result<crate::launch::Launc
             }) {
                 return Err(Error::status(
                     ExitCode::NotSetup,
-                    "do.ssh_keys must include the registered key for ~/.ssh/id_ed25519.pub.",
+                    format!(
+                        "do.ssh_keys must include the registered key for {}.",
+                        key.public_text()
+                    ),
                 ));
             }
         }
@@ -784,7 +793,8 @@ fn write_alias(ctx: &Ctx, id: &Id, host: &str, port: u16) -> Result<()> {
         }
         Ok([include.as_slice(), old].concat())
     })?;
-    let entry = format!("Host {}\n  HostName {host}\n  Port {port}\n  User root\n  IdentityFile ~/.ssh/id_ed25519\n  StrictHostKeyChecking accept-new\n  BatchMode yes\n{}", id.alias(), crate::ssh::config_timeout());
+    let identity = SshKey::load(&ctx.env)?.identity_file();
+    let entry = format!("Host {}\n  HostName {host}\n  Port {port}\n  User root\n  IdentityFile {identity}\n  StrictHostKeyChecking accept-new\n  BatchMode yes\n{}", id.alias(), crate::ssh::config_timeout());
     crate::atomic_file::update(&ssh.join("gpu_amd").join(id.alias()), |_| {
         Ok(entry.as_bytes().to_vec())
     })

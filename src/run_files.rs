@@ -51,14 +51,26 @@ pub(crate) fn size_bytes(text: &str, flag: &str) -> Result<u64> {
         })
 }
 
-pub(crate) fn secret_path(path: &Path) -> bool {
+/// Whether an upload or pull path looks like a secret: environment files,
+/// credentials, SSH keys under their common names (`id_rsa`, `id_ecdsa`,
+/// `id_ed25519`, `id_dsa`, with `.pub` and `_sk` variants), and the key the
+/// `ssh_key` setting names, with its `.pub`.
+pub(crate) fn secret_path(path: &Path, key: &crate::ssh_key::SshKey) -> bool {
+    let key_name = key.file_name().to_string_lossy().to_ascii_lowercase();
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase());
+    if file_name.is_some_and(|name| name.strip_suffix(".pub").unwrap_or(&name) == key_name) {
+        return true;
+    }
     path.components().any(|component| {
         let name = component.as_os_str().to_string_lossy().to_ascii_lowercase();
         (name.starts_with(".env")
             && ![".env.example", ".env.sample", ".env.template", ".env.dist"]
                 .contains(&name.as_str()))
-            || name.starts_with("id_rsa")
-            || name.starts_with("id_ed25519")
+            || ["id_rsa", "id_ecdsa", "id_ed25519", "id_dsa"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
             || name.ends_with(".pem")
             || name == ".netrc"
             || name == ".aws"
@@ -254,7 +266,9 @@ pub(crate) fn prepare_including(
     files.extend(included(&root, include)?);
     let mut skipped_secrets = Vec::new();
     if drop_secrets {
-        let (secret, rest): (Vec<_>, Vec<_>) = files.into_iter().partition(|p| secret_path(p));
+        let key = crate::ssh_key::SshKey::load(&ctx.env)?;
+        let (secret, rest): (Vec<_>, Vec<_>) =
+            files.into_iter().partition(|p| secret_path(p, &key));
         files = rest;
         skipped_secrets = secret;
     }

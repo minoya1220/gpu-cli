@@ -319,3 +319,114 @@ fn dispatcher_routes_new_ids_and_rejects_configured_expiry_before_calls() {
     }
     assert!(runner.calls().is_empty());
 }
+
+/// An RSA key named by the `ssh_key` setting, with no Ed25519 key at all.
+fn configured_key(t: &TestEnv, private: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let ssh = t.home.join(".ssh");
+    std::fs::create_dir_all(&ssh).unwrap();
+    if private {
+        std::fs::write(ssh.join("id_rsa_gpu"), "never read by gpu\n").unwrap();
+        std::fs::set_permissions(
+            ssh.join("id_rsa_gpu"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    std::fs::write(ssh.join("id_rsa_gpu.pub"), "ssh-rsa UlNBZml4dHVyZQ== gpu\n").unwrap();
+    let mut config = cfg();
+    config.insert("ssh_key", Value::str("~/.ssh/id_rsa_gpu"));
+    testing::write_config(t, &config);
+}
+
+fn rsa_registered(cmd: &Cmd) -> std::result::Result<Output, crate::process::RunError> {
+    if cmd.argv.contains(&"list-keys".into()) {
+        return testing::ok(r#"{"keys":[{"name":"rsa","key":"ssh-rsa UlNBZml4dHVyZQ==\n"}]}"#);
+    }
+    if cmd.argv.get(2).map(String::as_str) == Some("ssh-key") {
+        return testing::ok(
+            r#"[{"id":123,"public_key":"ssh-rsa UlNBZml4dHVyZQ== x","fingerprint":"ab:cd"}]"#,
+        );
+    }
+    ready(cmd)
+}
+
+#[test]
+fn setup_checks_the_configured_key_instead_of_ed25519() {
+    for provider in [Provider::Runpod, Provider::DigitalOcean] {
+        let t = TestEnv::new();
+        configured_key(&t, true);
+        let runner = FakeRunner::new(rsa_registered);
+        let ctx = t.ctx().runner(&runner).build().for_command(true);
+        check(&ctx, provider).unwrap();
+
+        // Registered under the provider, but the old Ed25519 key is what
+        // the provider lists: the configured key is not registered.
+        let runner = FakeRunner::new(ready);
+        let ctx = t.ctx().runner(&runner).build();
+        let error = check(&ctx, provider).unwrap_err();
+        assert_eq!(error.exit_code(), 12);
+        assert!(
+            error.text().contains("~/.ssh/id_rsa_gpu.pub"),
+            "{}",
+            error.text()
+        );
+        assert!(!error.text().contains("id_ed25519"), "{}", error.text());
+    }
+}
+
+#[test]
+fn a_configured_key_without_its_private_key_fails_setup_and_launch_before_create() {
+    for provider in [Provider::Runpod, Provider::DigitalOcean] {
+        let t = TestEnv::new();
+        configured_key(&t, false);
+        let runner = FakeRunner::new(rsa_registered);
+        let ctx = t.ctx().runner(&runner).build();
+        let error = check(&ctx, provider).unwrap_err();
+        assert_eq!(error.exit_code(), 12);
+        assert!(
+            error.text().contains("SSH key ~/.ssh/id_rsa_gpu "),
+            "{}",
+            error.text()
+        );
+        for dry_run in [true, false] {
+            let mut f = flags(provider.key(), &[]);
+            f.dry_run = dry_run;
+            f.yes = true;
+            let mut config = cfg();
+            config.insert("ssh_key", Value::str("~/.ssh/id_rsa_gpu"));
+            assert_eq!(up(&ctx, &f, &config).unwrap_err().exit_code(), 12);
+        }
+        assert!(!runner
+            .calls()
+            .iter()
+            .any(|c| c.argv.contains(&"create".into())));
+    }
+}
+
+#[test]
+fn do_key_hints_name_the_configured_public_key() {
+    let t = TestEnv::new();
+    configured_key(&t, true);
+    let runner = FakeRunner::new(rsa_registered);
+    let ctx = t.ctx().runner(&runner).build();
+    let mut config = testing::dict(r#"{"do":{"ssh_keys":"999"}}"#);
+    config.insert("ssh_key", Value::str("~/.ssh/id_rsa_gpu"));
+    let mut f = flags("do", &[]);
+    f.dry_run = false;
+    f.yes = true;
+    let error = up(&ctx, &f, &config).unwrap_err();
+    assert_eq!(error.exit_code(), 12);
+    assert!(
+        error.text().contains("~/.ssh/id_rsa_gpu.pub"),
+        "{}",
+        error.text()
+    );
+    config.insert("do", Value::Dict(Dict::new()));
+    let error = up(&ctx, &flags("do", &[]), &config).unwrap_err();
+    assert!(
+        error.text().contains("~/.ssh/id_rsa_gpu.pub"),
+        "{}",
+        error.text()
+    );
+}

@@ -142,10 +142,15 @@ pub fn run(ctx: &Ctx, cfg: &Dict, flags: &SetupFlags) -> Result<()> {
             )
             .next("vastai login"),
         })?;
+        let key = crate::ssh_key::SshKey::from_config(cfg, &ctx.env)?;
+        key.check()?;
         ctx.result("ready", Value::Bool(true));
+        ctx.result("ssh_key", Value::str(key.text()));
         return ctx.println(&format!(
-            "{}  {READY}\nNext: gpu up",
-            Provider::Vast.label()
+            "{}  {READY}\nSSH key: {} (Vast must have {} registered)\nNext: gpu up",
+            Provider::Vast.label(),
+            key.text(),
+            key.public_text()
         ));
     }
     // No status probe, hardware screen, or other command receives this capability.

@@ -45,9 +45,13 @@ pub(super) fn plan(
 ) -> Result<Plan> {
     let location = setting(cfg, Provider::DigitalOcean, "region").unwrap_or("atl1");
     let keys = setting(cfg, Provider::DigitalOcean, "ssh_keys").ok_or_else(|| {
-        Error::usage(
-            "Set do.ssh_keys to registered SSH key IDs/fingerprints for ~/.ssh/id_ed25519.pub.",
-        )
+        match crate::ssh_key::SshKey::from_config(cfg, &ctx.env) {
+            Ok(key) => Error::usage(format!(
+                "Set do.ssh_keys to registered SSH key IDs/fingerprints for {}.",
+                key.public_text()
+            )),
+            Err(error) => error,
+        }
     })?;
     if !keys
         .chars()

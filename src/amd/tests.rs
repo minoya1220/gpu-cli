@@ -299,6 +299,7 @@ fn copy_exec_and_editor_use_direct_safe_ssh_alias() {
         .contains(&"runpod-pod-test:/workspace/hello".into()));
     assert!(scp.argv.contains(&"-s".into()));
     let config = std::fs::read_to_string(t.home.join(".ssh/gpu_amd/runpod-pod-test")).unwrap();
+    assert!(config.contains("IdentityFile ~/.ssh/id_ed25519\n"));
     assert!(config.contains("HostName 203.0.113.4"));
     assert!(config.contains("Port 22022"));
     assert!(!config.contains("malicious"));
@@ -315,6 +316,26 @@ fn copy_exec_and_editor_use_direct_safe_ssh_alias() {
         .unwrap()
         .argv
         .contains(&"printf 'a b;$(no)'".into()));
+}
+
+#[test]
+fn the_alias_names_the_configured_key() {
+    let t = TestEnv::new();
+    let mut config = cfg();
+    config.insert("ssh_key", Value::str("~/keys/gpu rsa"));
+    testing::write_config(&t, &config);
+    let runner = FakeRunner::new(fixture);
+    let ctx = t.ctx().runner(&runner).build();
+    Id::parse("runpod:pod-test")
+        .unwrap()
+        .wait_ssh(&ctx, 3.0)
+        .unwrap();
+    let alias = std::fs::read_to_string(t.home.join(".ssh/gpu_amd/runpod-pod-test")).unwrap();
+    assert!(
+        alias.contains("  IdentityFile \"~/keys/gpu rsa\"\n"),
+        "{alias}"
+    );
+    assert!(!alias.contains("id_ed25519"));
 }
 
 #[test]

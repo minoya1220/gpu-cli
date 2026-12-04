@@ -40,6 +40,7 @@ pub(crate) mod setup;
 mod source;
 mod spend;
 mod ssh;
+pub(crate) mod ssh_key;
 mod sync;
 mod table;
 mod url;

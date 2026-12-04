@@ -21,6 +21,7 @@ fn unknown_vast_ids_fail_consistently_without_mutating_or_connecting() {
             if args[0] != "down" {
                 crate::vast::ssh_config::update_host(
                     &t.env(),
+                    &crate::testing::default_ssh_key(),
                     &dict(r#"{"id":99999999,"ssh_host":"ssh1.vast.ai","ssh_port":22}"#),
                 )
                 .unwrap();
@@ -86,11 +87,13 @@ fn down_of_a_recorded_but_absent_vast_instance_cleans_up_idempotently() {
     let t = TestEnv::new();
     crate::vast::ssh_config::update_host(
         &t.env(),
+        &crate::testing::default_ssh_key(),
         &dict(r#"{"id":99999999,"ssh_host":"ssh1.vast.ai","ssh_port":22}"#),
     )
     .unwrap();
     crate::vast::ssh_config::update_host(
         &t.env(),
+        &crate::testing::default_ssh_key(),
         &dict(r#"{"id":123,"ssh_host":"ssh1.vast.ai","ssh_port":22}"#),
     )
     .unwrap();

@@ -10,6 +10,7 @@ use crate::ctx::Env;
 use crate::error::{os_error, Error, Result};
 use crate::pyfmt::{is_digits, py_str};
 use crate::pyjson::{Dict, Value};
+use crate::ssh_key::SshKey;
 
 const INCLUDE: &[u8] = b"Include ~/.ssh/vst_config\n";
 static HOST_BLOCK: LazyLock<Regex> =
@@ -169,8 +170,12 @@ pub(crate) fn describe_endpoint(instance: &Dict) -> (String, &'static str) {
     (format!("{}:{port}", host.unwrap_or_default()), route)
 }
 
-/// Write the instance's managed alias.
-pub fn update_host(env: &Env, instance: &Dict) -> std::result::Result<String, HostError> {
+/// Write the instance's managed alias, naming `key` as its identity.
+pub fn update_host(
+    env: &Env,
+    key: &SshKey,
+    instance: &Dict,
+) -> std::result::Result<String, HostError> {
     let instance_id = py_str(instance.get("id").ok_or_else(|| Error::key("id"))?);
     if !is_digits(&instance_id) {
         return Err(Error::msg("Invalid instance ID for SSH host").into());
@@ -205,12 +210,14 @@ pub fn update_host(env: &Env, instance: &Dict) -> std::result::Result<String, Ho
             .mode(0o700)
             .create(directory);
     }
+    let identity = key.identity_file();
     let entry = format!(
         "Host vast-{instance_id}\n  HostName {host}\n  Port {port}\n  User root\n  IdentityFile \
-            ~/.ssh/id_ed25519\n  StrictHostKeyChecking accept-new\n  UserKnownHostsFile \"{known_text}\"\n  \
+            {identity}\n  StrictHostKeyChecking accept-new\n  UserKnownHostsFile \"{known_text}\"\n  \
             ServerAliveInterval 15\n  ServerAliveCountMax 4\n{timeout}"
     );
-    let rewritten = std::cell::Cell::new(false);
+    let endpoint = format!("Host vast-{instance_id}\n  HostName {host}\n  Port {port}\n");
+    let moved = std::cell::Cell::new(false);
     crate::atomic_file::update(&path, |original| {
         let current = String::from_utf8_lossy(original)
             .replace("\r\n", "\n")
@@ -222,7 +229,13 @@ pub fn update_host(env: &Env, instance: &Dict) -> std::result::Result<String, Ho
         {
             return Ok(original.to_vec());
         }
-        rewritten.set(true);
+        // Only a new or moved endpoint is another host; a changed identity
+        // or option keeps the key ssh pinned for this one.
+        moved.set(
+            !HOST_BLOCK
+                .captures_iter(&current)
+                .any(|caps| caps[1] == instance_id && caps[0].starts_with(&endpoint)),
+        );
         let rest = without_entry(&current, &instance_id);
         Ok(if rest.trim_end_matches('\n').is_empty() {
             entry.clone()
@@ -232,7 +245,7 @@ pub fn update_host(env: &Env, instance: &Dict) -> std::result::Result<String, Ho
         .into_bytes())
     })?;
     // A new or moved endpoint starts without host keys recorded for the old one.
-    if rewritten.get() {
+    if moved.get() {
         remove_known_hosts(&known)?;
     }
     Ok(format!("vast-{instance_id}"))

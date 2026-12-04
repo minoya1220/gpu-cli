@@ -252,7 +252,12 @@ fn concurrent_ssh_updates_are_lossless_and_unchanged_updates_do_not_replace_file
             let vars = &vars;
             scope.spawn(move || {
                 let item = dict(&format!(r#"{{"id":{id},"ssh_host":"fake","ssh_port":22}}"#));
-                crate::vast::ssh_config::update_host(vars, &item).unwrap();
+                crate::vast::ssh_config::update_host(
+                    vars,
+                    &crate::testing::default_ssh_key(),
+                    &item,
+                )
+                .unwrap();
             });
         }
     });
@@ -263,6 +268,7 @@ fn concurrent_ssh_updates_are_lossless_and_unchanged_updates_do_not_replace_file
     let inode = std::fs::metadata(&path).unwrap().ino();
     crate::vast::ssh_config::update_host(
         &vars,
+        &crate::testing::default_ssh_key(),
         &dict(r#"{"id":1,"ssh_host":"fake","ssh_port":22}"#),
     )
     .unwrap();

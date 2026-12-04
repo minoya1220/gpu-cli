@@ -52,6 +52,7 @@ fn test_lifecycle_verifies_before_reporting() {
             // A managed alias that only a verified destroy may remove.
             update_host(
                 &t.env(),
+                &crate::testing::default_ssh_key(),
                 &dict(r#"{"id": 12, "ssh_host": "ssh6.vast.ai", "ssh_port": 2222}"#),
             )
             .unwrap();

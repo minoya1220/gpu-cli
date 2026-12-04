@@ -44,7 +44,7 @@ gpu run --gpu 'RTX 4090' --expire 30m --yes --env HF_TOKEN -- python train.py
 
 `gpu run` rents a Vast container (or a VM with `--mode vm`), uploads your files, runs setup and the command, downloads results, then destroys the instance.
 
-- Upload: the current folder and below, nothing above it; the job starts in that folder. In a git repo, every non-ignored file there including uncommitted edits; elsewhere, all files minus `.venv`, `node_modules` and caches. `--dry-run` lists them. Secret-looking files (`.env*`, SSH keys, `*.pem`, `.netrc`, `.aws/`, `credentials*.json`) are refused unless you pass `--allow-secrets`. The cap is `--max-upload` (default 1G).
+- Upload: the current folder and below, nothing above it; the job starts in that folder. In a git repo, every non-ignored file there including uncommitted edits; elsewhere, all files minus `.venv`, `node_modules` and caches. `--dry-run` lists them. Secret-looking files (`.env*`, SSH keys including the [`ssh_key`](#ssh-key-ssh_key) one, `*.pem`, `.netrc`, `.aws/`, `credentials*.json`) are refused unless you pass `--allow-secrets`. The cap is `--max-upload` (default 1G).
 - `--include PATH` (repeatable) also uploads a file that git ignores or does not track, such as a job script you just wrote: `gpu run --gpu 'RTX 4090' --expire 30m --include gpu-runs/job.sh --yes -- sh gpu-runs/job.sh`. The path must stay inside the current folder (no absolute paths, `..`, directories or escaping symlinks) and goes through the same secret check, `--max-upload` and `--dry-run` listing.
 - `--source-repo REPO --ref REF` (both required together, on `gpu run` and `gpu job start`) upload a git commit instead of the current folder, for a caller that cannot share its files, such as a cloud session that pushed a branch: `gpu job start --gpu 'RTX 4090' --expire 30m --source-repo acme/widgets --ref my-branch --yes -- python train.py`. `REPO` is resolved like `gpu up --repo` (`owner/name`, a bare name under your configured owner, or an HTTPS/`git@` URL). Your machine clones it with your local git credentials into a temporary folder, resolves `REF` (commit, branch or tag) to a full commit SHA, uploads that tree (committed files only) and deletes the clone, including on failure; no credential is sent to the rented machine. Secret refusal, `--max-upload`, `--include` (still read from the current folder) and `--dry-run` apply to the fetched files, and `--dry-run` shows the resolved commit. With `--json`, `gpu run`, `gpu job start` and `gpu job status` add `source_repo`, `source_ref` and `source_commit` (and the job record keeps them); without the flags nothing changes. Unknown repositories, unknown refs and refused credentials are reported as separate errors.
 - Setup: `uv.lock`, `pyproject.toml` or `requirements.txt` is installed with uv. On a CUDA/torch `--image`, pass `--no-setup` or your own `--setup CMD` so uv does not reinstall torch.
@@ -143,6 +143,34 @@ Omit the ID to pick an instance.
 
 - Cursor and VS Code need the Remote SSH extension and the `cursor` or `code` shell command; Zed needs `cli: install`.
 - Neovim runs over SSH. `gpu` installs it on Linux hosts that lack it. `--nvim-config` takes a folder or git URL; it can run code, so use only configs you trust.
+
+### SSH key: `ssh_key`
+
+The Vast (`vast-ID`), Runpod and DigitalOcean (`~/.ssh/gpu_amd/`) aliases log in with `~/.ssh/id_ed25519`. To use another key, such as RSA-4096 or ECDSA P-384, set `ssh_key` in `~/.config/gpu/config.json` to its private key; the public key must be the same path plus `.pub`:
+
+```json
+{"ssh_key": "~/.ssh/id_rsa_gpu"}
+```
+
+Make the key, register its public half with Vast, and check it:
+
+```sh
+ssh-keygen -t rsa -b 4096 -f ~/.ssh/id_rsa_gpu       # RSA-4096
+ssh-keygen -t ecdsa -b 384 -f ~/.ssh/id_ecdsa_p384   # or ECDSA P-384
+vastai create ssh-key "$(cat ~/.ssh/id_rsa_gpu.pub)"
+gpu setup --provider vast                            # checks the key files
+gpu up --no-repo --mode container --gpu 'RTX 4090' --expire 2h --yes --dry-run
+                                                     # prints SSH alias IdentityFile: ~/.ssh/id_rsa_gpu
+```
+
+For Runpod and DigitalOcean, register the `.pub` with their CLI as in [providers.md](providers.md#amd-instinct-experimental).
+
+- The path starts with `~/` or `/`, names the private key (not the `.pub`), and contains no `"`, `\`, `%`, `$` or control characters, which ssh would expand or misread. A path with spaces is quoted in the alias.
+- When `ssh_key` is set, `gpu setup --provider vast|runpod|do`, `gpu up` (also with `--dry-run`) on Vast, Runpod and DigitalOcean, and `gpu run`/`gpu job start` on Vast stop with exit 12 before anything is rented unless both files are readable regular files and the private key is not readable by other users (`chmod 600`, as ssh requires). gpu checks the files' type and permissions without opening the private key; it reads only the `.pub`, to match the keys registered on Runpod and DigitalOcean. A dry run also reports the key as `ssh_key` with `--json`.
+- Unset, gpu uses `~/.ssh/id_ed25519` and checks it only where it always did (the Runpod and DigitalOcean `.pub` registration check).
+- Vast adds account keys to an instance when it is created. An instance created before you registered the new key does not accept it: attach it with `vastai attach ssh ID "$(cat ~/.ssh/id_rsa_gpu.pub)"` or launch a new one. gpu rewrites each `vast-ID` alias with the current setting the next time it waits for that instance (`gpu ssh`, `gpu exec`, `gpu wait`), keeping the host key it recorded for it, and each Runpod/DigitalOcean alias on its next connection.
+- Uploads and pulls refuse files named like the configured key or its `.pub`, like `id_rsa*`, `id_ecdsa*`, `id_ed25519*` and `id_dsa*`.
+- Google Cloud TPUs use their own `~/.ssh/google_compute_engine`, not this setting.
 
 ## Attach a GPU to a local directory
 

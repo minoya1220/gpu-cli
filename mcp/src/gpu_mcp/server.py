@@ -83,9 +83,11 @@ def build(config: Config, http: httpx.AsyncClient | None = None) -> Starlette:
         mode: Mode = "container",
     ) -> dict[str, Any]:
         """List the Vast offers run_job could rent now with these filters, cheapest first: offer_id,
-        GPU, count, GPU RAM, hourly price, estimated cost for `expire`, reliability and location,
-        plus the server caps and the caller's remaining daily budget. Pass an offer_id to run_job as
-        `offer` with the same filters. Rents nothing."""
+        GPU, count, GPU RAM, hourly price, estimated cost for `expire`, reliability, location and
+        known_good (a job started on that machine in this mode in the last 7 days; run_job without
+        `offer` prefers such a machine when it costs little more than the cheapest), plus the server
+        caps and the caller's remaining daily budget. Pass an offer_id to run_job as `offer` with the
+        same filters. Rents nothing."""
         caller = _caller()
         args = {"gpu": gpu, "num_gpus": num_gpus, "max_price": max_price, "expire": expire, "disk": disk,
                 "min_gpu_ram": min_gpu_ram, "limit": limit, "mode": mode}

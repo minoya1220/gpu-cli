@@ -278,8 +278,14 @@ fn github_repos_for_prompt(ctx: &Ctx, owner: &str) -> Result<Vec<String>> {
     }
 }
 
-/// Offer chosen by `--offer`, `--yes` (cheapest), or a line-based prompt.
-pub fn select_offer(ctx: &Ctx, offers: Vec<Dict>, args: &UpArgs) -> Result<Dict> {
+/// Offer chosen by `--offer`, `--yes` (the cheapest, or a known-good
+/// machine `prefer` takes within its margin), or a line-based prompt.
+pub(crate) fn select_offer(
+    ctx: &Ctx,
+    offers: Vec<Dict>,
+    args: &UpArgs,
+    prefer: &crate::launches::Preference,
+) -> Result<Dict> {
     if offers.is_empty() {
         return Err(Error::status(crate::error::ExitCode::NoCapacity, NO_OFFERS));
     }
@@ -310,7 +316,8 @@ pub fn select_offer(ctx: &Ctx, offers: Vec<Dict>, args: &UpArgs) -> Result<Dict>
         };
     }
     if args.yes {
-        return Ok(displayed[0].clone());
+        let index = prefer.choose(ctx, &offers)?;
+        return Ok(offers[index].clone());
     }
     let choices = Choices {
         options: displayed,
@@ -402,7 +409,12 @@ fn confirmation(
                 Some(offer) => offer.clone(),
                 None if args.offer.is_some() => {
                     let search = OfferSearch::new(Vast::new(&worker), &args, &cfg)?;
-                    select_offer(&worker, search.offers(mode, picks.gpu.as_deref())?, &args)?
+                    select_offer(
+                        &worker,
+                        search.offers(mode, picks.gpu.as_deref())?,
+                        &args,
+                        &crate::launches::Preference::none(),
+                    )?
                 }
                 None => return Err(Error::msg("Choose an offer before confirming")),
             };
@@ -619,6 +631,9 @@ fn launch_offer(
         armed => armed?,
     };
     announced?;
+    if let (Some(id), Some(_)) = (&instance_id, &ready_alias) {
+        record_start(ctx, cfg, &mode, &offer, rate, id);
+    }
     record_picks(ctx, &[("mode", &mode), ("gpu", &gpu)]);
     if let Some(id) = &instance_id {
         crate::editors::offer_after_launch(ctx, cfg, &crate::provider::VastId(id.clone()))?;
@@ -627,6 +642,35 @@ fn launch_offer(
         id: instance_id,
         ready_alias,
     }))
+}
+
+/// A `gpu up` instance that answered SSH started on its machine: one launch
+/// log line, as `gpu run` writes for an attempt that started its job.
+fn record_start(ctx: &Ctx, cfg: &Dict, mode: &str, offer: &Dict, rate: Option<f64>, id: &str) {
+    let Ok(mode) = crate::vast::Mode::try_from(mode) else {
+        return;
+    };
+    let attempt = crate::run::retry::Attempt {
+        offer: Some(offer.clone()),
+        rate: rate.or_else(|| offer_price(offer).ok()).unwrap_or(0.0),
+        stage: crate::run::stage::Stage::Started(id.to_string()),
+        error: None,
+        billed_seconds: None,
+        job_id: None,
+        results: None,
+    };
+    let log = crate::launches::Log::new(ctx);
+    log.record(
+        ctx,
+        &crate::launches::line(
+            ctx,
+            crate::owner::from_cfg(cfg),
+            crate::provider::Provider::Vast,
+            mode,
+            &attempt,
+            false,
+        ),
+    );
 }
 
 /// What `gpu up` launches: a Vast offer (`confirmed` when the TTY
@@ -661,7 +705,8 @@ fn pick(
     };
     if !ctx.interactive() {
         let (picks, offers) = prompt_for_picks(ctx, picks, search, owner)?;
-        let offer = select_offer(ctx, offers, args)?;
+        let prefer = preference(ctx, args, cfg, picks.mode.as_deref())?;
+        let offer = select_offer(ctx, offers, args, &prefer)?;
         return Ok(Picked::Vast {
             picks: Box::new(picks),
             offer,
@@ -718,7 +763,13 @@ fn pick(
         Some(offer) => offer.clone(),
         None => {
             let mode = picks.mode.clone().unwrap_or_default();
-            select_offer(ctx, search.offers(&mode, picks.gpu.as_deref())?, args)?
+            let prefer = preference(ctx, args, cfg, Some(&mode))?;
+            select_offer(
+                ctx,
+                search.offers(&mode, picks.gpu.as_deref())?,
+                args,
+                &prefer,
+            )?
         }
     };
     Ok(Picked::Vast {
@@ -726,6 +777,22 @@ fn pick(
         offer,
         confirmed: false,
     })
+}
+
+/// How `gpu up` picks its own offer in `mode`: known-good machines from the
+/// launch log, only when `--yes` picks and no `--offer` names one.
+fn preference(
+    ctx: &Ctx,
+    args: &UpArgs,
+    cfg: &Dict,
+    mode: Option<&str>,
+) -> Result<crate::launches::Preference> {
+    match mode.map(crate::vast::Mode::try_from) {
+        Some(Ok(mode)) if args.yes && args.offer.is_none() => {
+            crate::launches::Preference::load(ctx, cfg, mode)
+        }
+        _ => Ok(crate::launches::Preference::none()),
+    }
 }
 
 /// A directory chosen in the picker continues as `gpu up --dir PATH` does:

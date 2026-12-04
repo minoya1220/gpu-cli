@@ -531,16 +531,17 @@ def test_list_jobs_is_the_callers_own(tools, fake_gpu):
     assert result["server_caps"]["daily_spend_per_caller"] == 5.0
 
 
-def offer(offer_id, price, gpu_ram=24.0, location="Sweden, SE"):
+def offer(offer_id, price, gpu_ram=24.0, location="Sweden, SE", known_good=False):
     """One row of gpu offers --provider vast --json."""
     return {"id": offer_id, "machine_id": 5000 + offer_id, "gpu": "RTX 4090", "num_gpus": 1,
             "gpu_ram_gb": gpu_ram, "price_per_hour": price, "reliability": 0.995,
-            "verification": "verified", "location": location}
+            "verification": "verified", "location": location, "known_good": known_good}
 
 
 def test_search_offers_lists_matching_offers_cheapest_first(tools, fake_gpu, config):
     fake_gpu.reply("offers", {"provider": "vast", "mode": "container", "query": "gpu_name=RTX_4090",
-                              "matched": 7, "offers": [offer(987, 0.35), offer(988, 0.42, location=None)]})
+                              "matched": 7, "offers": [offer(987, 0.35),
+                                                         offer(988, 0.42, location=None, known_good=True)]})
     result = call(tools, "search_offers", gpu_name="RTX 4090", max_price=0.5, expire="2h",
                   min_gpu_ram=20, disk=40, limit=2)
     [c] = fake_gpu.calls()
@@ -549,8 +550,9 @@ def test_search_offers_lists_matching_offers_cheapest_first(tools, fake_gpu, con
     assert [o["offer_id"] for o in result["offers"]] == [987, 988]
     assert result["offers"][0] == {"offer_id": 987, "gpu": "RTX 4090", "num_gpus": 1, "gpu_ram_gb": 24.0,
                                    "price_per_hour": 0.35, "estimated_spend": 0.7, "reliability": 0.995,
-                                   "location": "Sweden, SE"}
+                                   "location": "Sweden, SE", "known_good": False}
     assert result["offers"][1]["location"] is None
+    assert result["offers"][1]["known_good"] is True
     assert result["matched"] == 7 and result["daily_remaining"] == 5.0
     assert "query" not in result and "machine_id" not in result["offers"][0]
 

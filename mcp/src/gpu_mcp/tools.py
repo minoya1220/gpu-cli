@@ -800,6 +800,7 @@ def _offer_view(offer: dict[str, Any], seconds: int) -> dict[str, Any]:
         "estimated_spend": round(price * seconds / 3600, 4) if _price(price) else None,
         "reliability": offer.get("reliability"),
         "location": offer.get("location"),
+        "known_good": offer.get("known_good") is True,
     }
 
 

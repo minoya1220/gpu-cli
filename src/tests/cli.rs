@@ -406,7 +406,7 @@ fn test_interactive_offer_selection_does_not_print_second_list() {
     let search =
         crate::vast::offers::OfferSearch::new(Vast::new(&ctx), &args, &defaults()).unwrap();
     let offers = search.offers("container", Some("Tesla T4")).unwrap();
-    crate::launch::select_offer(&ctx, offers, &args).unwrap();
+    crate::launch::select_offer(&ctx, offers, &args, &crate::launches::Preference::none()).unwrap();
     let output = out(&ctx);
     assert_eq!(output.matches("1. id=42").count(), 1);
     assert!(!output.contains("\n1. 42\n"));
@@ -542,7 +542,9 @@ fn test_interactive_gpu_stats_and_offers_share_unverified_filter() {
         "sampleuser",
     )
     .unwrap();
-    let selected = crate::launch::select_offer(&ctx, offers, &args).unwrap();
+    let selected =
+        crate::launch::select_offer(&ctx, offers, &args, &crate::launches::Preference::none())
+            .unwrap();
     let output = out(&ctx);
     assert!(!runner.argvs()[0][3].contains("verified=true"));
     assert!(output.contains("$0.095/hr") && output.contains("2 offers"));

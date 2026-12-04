@@ -30,6 +30,9 @@ struct Row {
     reliability: f64,
     verification: String,
     location: Option<String>,
+    /// A job or instance started on the machine in this mode in the last
+    /// 7 days, with no host failure since (see `gpu launches`).
+    known_good: bool,
 }
 
 /// The launch arguments these flags search with: a non-interactive `--yes`
@@ -55,7 +58,7 @@ fn mode(flags: &OffersFlags) -> &str {
     flags.mode.as_deref().unwrap_or("container")
 }
 
-fn row(offer: &Dict, interruptible: bool) -> Result<Row> {
+fn row(offer: &Dict, interruptible: bool, known_good: bool) -> Result<Row> {
     let price = if interruptible {
         match offer.get("min_bid") {
             Some(value) => offer_number("min_bid", value)?,
@@ -80,6 +83,7 @@ fn row(offer: &Dict, interruptible: bool) -> Result<Row> {
             .map(py_str)
             .unwrap_or_else(|| "unknown".into()),
         location: offer.get("geolocation").map(py_str),
+        known_good,
     })
 }
 
@@ -104,6 +108,7 @@ impl Row {
             "location",
             self.location.as_deref().map_or(Value::Null, Value::str),
         );
+        dict.insert("known_good", Value::Bool(self.known_good));
         Value::Dict(dict)
     }
 
@@ -112,6 +117,7 @@ impl Row {
             py_str(&self.id),
             match &self.machine_id {
                 Value::Null => "?".into(),
+                machine if self.known_good => format!("{}*", py_str(machine)),
                 machine => py_str(machine),
             },
             self.gpu.clone(),
@@ -127,7 +133,8 @@ impl Row {
     }
 }
 
-/// Reorder by `--sort`; without it, keep the order `--yes` picks from.
+/// Reorder by `--sort`; without it, keep the order `--yes` measures its
+/// known-good margin from, cheapest first.
 fn sort(rows: &mut [Row], by: Option<&str>) {
     match by {
         Some("price") => stable_sort_by_key(rows, |r| r.price_per_hour.unwrap_or(f64::INFINITY)),
@@ -198,9 +205,11 @@ pub fn list(ctx: &Ctx, flags: &OffersFlags, cfg: &Dict) -> Result<()> {
     if offers.is_empty() {
         return Err(Error::status(ExitCode::NoCapacity, NO_OFFERS));
     }
+    let typed_mode = crate::vast::Mode::try_from(mode)?;
+    let prefer = crate::launches::Preference::load(ctx, cfg, typed_mode)?;
     let mut rows = offers
         .iter()
-        .map(|offer| row(offer, flags.interruptible))
+        .map(|offer| row(offer, flags.interruptible, prefer.is_known_good(offer)))
         .collect::<Result<Vec<_>>>()?;
     sort(&mut rows, flags.sort.as_deref());
     let matched = rows.len();
@@ -250,5 +259,11 @@ pub fn list(ctx: &Ctx, flags: &OffersFlags, cfg: &Dict) -> Result<()> {
         matched,
         crate::table::noun(matched, "offer")
     ))?;
+    if rows.iter().any(|row| row.known_good) {
+        ctx.println(&format!(
+            "* known good: a job or instance started on the machine in {mode} mode in the last 7 days. gpu up, run and job start with --yes and no --offer take the cheapest known-good offer priced within {} of the cheapest.",
+            crate::launches::margin_text(crate::launches::margin(cfg)?)
+        ))?;
+    }
     ctx.println(&format!("Next: {}", next_launch(flags, &rows[0])))
 }

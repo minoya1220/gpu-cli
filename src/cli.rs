@@ -63,11 +63,14 @@ pub enum Command {
     /// Search Vast offers with launch filters, or list AMD MI300X catalog prices; rents nothing
     #[command(after_help = offers_help())]
     Offers(OffersFlags),
-    /// List recent launch attempts of gpu run and gpu job start from the launch log
+    /// List recent launch attempts from the launch log, or forget a machine with --forget
     Launches {
         /// Show at most this many attempts, newest first
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Stop skipping or preferring this Vast machine for its earlier attempts (appends a forget line; nothing is removed)
+        #[arg(long, value_name = "MACHINE_ID", conflicts_with = "limit")]
+        forget: Option<i64>,
     },
     /// List rented instances
     Ls {
@@ -389,7 +392,7 @@ fn offers_help() -> &'static str {
     "Vast: search first, then launch the offer you want with the same filter flags plus --offer ID:\n  \
     gpu offers --provider vast --gpu 'RTX 5060 Ti' --min-gpu-ram 15 --json\n  \
     gpu run --gpu 'RTX 5060 Ti' --min-gpu-ram 15 --offer ID --expire 30m --yes --json -- python train.py\n\
-    Without --sort, rows are in the order gpu up/run/job start --yes choose from, so the first row is what --yes rents.\n\
+    Without --sort, rows are cheapest first; --yes rents the first row unless a known-good machine (*) is within known_good_margin of its price.\n\
     No matching offer exits 10 (no capacity) or, without a terminal, 11 (all over --max-price), as a launch with the same flags would.\n\
     AMD: gpu offers --provider runpod|do lists single-MI300X catalog prices and stock hints (not a capacity guarantee)."
 }
@@ -431,7 +434,7 @@ pub struct OffersFlags {
     /// Vast: show at most this many offers (at least 1) [default: 20]
     #[arg(long, allow_negative_numbers = true)]
     pub limit: Option<i64>,
-    /// Vast: order rows by price (cheapest first), gpu-ram or reliability (highest first) [default: the order --yes picks from, cheapest first]
+    /// Vast: order rows by price (cheapest first), gpu-ram or reliability (highest first) [default: cheapest first; * marks known-good machines]
     #[arg(long, value_parser = ["price", "gpu-ram", "reliability"])]
     pub sort: Option<String>,
 }
@@ -520,7 +523,7 @@ pub struct UpFlags {
     /// Instance disk size in GB (at least 1; otherwise config default)
     #[arg(long, allow_negative_numbers = true)]
     pub disk: Option<i64>,
-    /// Approve renting and choose the cheapest matching offer
+    /// Approve renting and choose the cheapest matching offer, or a known-good machine within known_good_margin of it (see gpu launches)
     #[arg(long)]
     pub yes: bool,
     /// Show the exact create request without renting (offer search still runs)
@@ -611,7 +614,7 @@ pub struct RunFlags {
     /// Vast: rent a VM instead of a container. Slower to boot; exposes GPU performance counters (Nsight Compute ncu) [default: container]
     #[arg(long, value_parser = crate::vast::Mode::parser())]
     pub mode: Option<crate::vast::Mode>,
-    /// Approve renting and choose the cheapest matching offer
+    /// Approve renting and choose the cheapest matching offer, or a known-good machine within known_good_margin of it (see gpu launches)
     #[arg(long)]
     pub yes: bool,
     /// Inspect the upload and exact create request without renting

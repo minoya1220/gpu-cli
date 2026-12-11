@@ -20,9 +20,12 @@ Every launch rents a paid machine. Use `--expire` where supported, and check `gp
 ```sh
 gpu up                                        # pick repo, mode, GPU and offer
 gpu run --gpu 'RTX 4090' --expire 30m --yes -- python train.py   # one-shot job
+gpu offers --provider vast --gpu 'RTX 3090' --min-gpu-power 300  # compare offers; filters below
 gpu ssh 12345678                              # connect
 gpu down 12345678                             # destroy instance and disk
 ```
+
+Vast searches and launches (`gpu offers`, `gpu up`, `gpu run`, `gpu job start`) share the offer filters `--gpu`, `--num-gpus`, `--min-gpu-ram` (GB per GPU), `--min-gpu-power` and `--max-gpu-power` (the GPU's power limit, whole watts per GPU), `--max-price`, `--disk`, `--reliability`, `--unverified` and `--mode`; see [Usage](docs/usage.md#compare-vast-offers-gpu-offers---provider-vast).
 
 `gpu setup` writes the config to `~/.config/gpu/config.json`.
 

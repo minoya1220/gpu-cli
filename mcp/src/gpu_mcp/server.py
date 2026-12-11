@@ -34,6 +34,10 @@ Mode = Annotated[Literal["container", "vm"], Field(
     description="container (default), or vm: a Vast VM with GPU performance counters for profiling "
                 "(Nsight Compute ncu and CUDA 12.8 nvcc on PATH); boots slower. Use the same mode in "
                 "search_offers and run_job.")]
+POWER_MIN = ("Minimum GPU power limit in whole watts per GPU (Vast's gpu_max_power). An offer that "
+             "lists no power limit never matches a power bound.")
+POWER_MAX = ("Maximum GPU power limit in whole watts per GPU (Vast's gpu_max_power). An offer that "
+             "lists no power limit never matches a power bound.")
 
 
 def _caller() -> str:
@@ -81,18 +85,22 @@ def build(config: Config, http: httpx.AsyncClient | None = None) -> Starlette:
         min_gpu_ram: Annotated[float | None, Field(description="Minimum GPU RAM in GB per GPU.")] = None,
         limit: Annotated[int, Field(description="At most this many offers (1 to 25).")] = 10,
         mode: Mode = "container",
+        min_gpu_power: Annotated[int | None, Field(description=POWER_MIN)] = None,
+        max_gpu_power: Annotated[int | None, Field(description=POWER_MAX)] = None,
     ) -> dict[str, Any]:
         """List the Vast offers run_job could rent now with these filters, cheapest first: offer_id,
-        GPU, count, GPU RAM, hourly price, estimated cost for `expire`, reliability, location and
+        GPU, count, GPU RAM, GPU power limit in watts (gpu_max_power_w), hourly price, estimated cost for `expire`, reliability, location and
         known_good (a job started on that machine in this mode in the last 7 days; run_job without
         `offer` prefers such a machine when it costs little more than the cheapest), plus the server
         caps and the caller's remaining daily budget. Pass an offer_id to run_job as `offer` with the
         same filters. Rents nothing."""
         caller = _caller()
         args = {"gpu": gpu, "num_gpus": num_gpus, "max_price": max_price, "expire": expire, "disk": disk,
-                "min_gpu_ram": min_gpu_ram, "limit": limit, "mode": mode}
+                "min_gpu_ram": min_gpu_ram, "limit": limit, "mode": mode,
+                "min_gpu_power": min_gpu_power, "max_gpu_power": max_gpu_power}
         return await tools.call("search_offers", caller, args, lambda: tools.search_offers(
-            caller, gpu, num_gpus, max_price, expire, disk, min_gpu_ram, limit, mode))
+            caller, gpu, num_gpus, max_price, expire, disk, min_gpu_ram, limit, mode,
+            min_gpu_power, max_gpu_power))
 
     @server.tool()
     async def run_job(
@@ -117,6 +125,8 @@ def build(config: Config, http: httpx.AsyncClient | None = None) -> Starlette:
         offer: Annotated[int | None, Field(description="An offer_id from search_offers, searched with the "
                                            "same filters; default the cheapest matching offer.")] = None,
         mode: Mode = "container",
+        min_gpu_power: Annotated[int | None, Field(description=POWER_MIN)] = None,
+        max_gpu_power: Annotated[int | None, Field(description=POWER_MAX)] = None,
     ) -> dict[str, Any]:
         """Start a GPU job on Vast from a git commit. Returns a job_id once the job runs, or a
         launch_id to poll with job_status while the machine boots. The job writes results to
@@ -127,10 +137,11 @@ def build(config: Config, http: httpx.AsyncClient | None = None) -> Starlette:
         args = {"source_repo": source_repo, "ref": ref, "command": command, "gpu": gpu,
                 "expire": expire, "num_gpus": num_gpus, "max_price": max_price, "outputs": outputs,
                 "files": files, "setup": setup, "no_setup": no_setup, "image": image, "disk": disk,
-                "min_gpu_ram": min_gpu_ram, "offer": offer, "mode": mode}
+                "min_gpu_ram": min_gpu_ram, "offer": offer, "mode": mode,
+                "min_gpu_power": min_gpu_power, "max_gpu_power": max_gpu_power}
         return await tools.call("run_job", caller, args, lambda: tools.run_job(
             caller, source_repo, ref, command, gpu, expire, num_gpus, max_price, outputs, files,
-            setup, no_setup, image, disk, min_gpu_ram, offer, mode))
+            setup, no_setup, image, disk, min_gpu_ram, offer, mode, min_gpu_power, max_gpu_power))
 
     @server.tool()
     async def job_status(

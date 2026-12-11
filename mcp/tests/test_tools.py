@@ -549,7 +549,7 @@ def test_search_offers_lists_matching_offers_cheapest_first(tools, fake_gpu, con
                          "--max-price=0.5", "--disk=40", "--min-gpu-ram=20", "--sort=price", "--limit=2"]
     assert [o["offer_id"] for o in result["offers"]] == [987, 988]
     assert result["offers"][0] == {"offer_id": 987, "gpu": "RTX 4090", "num_gpus": 1, "gpu_ram_gb": 24.0,
-                                   "price_per_hour": 0.35, "estimated_spend": 0.7, "reliability": 0.995,
+                                   "gpu_max_power_w": None, "price_per_hour": 0.35, "estimated_spend": 0.7, "reliability": 0.995,
                                    "location": "Sweden, SE", "known_good": False}
     assert result["offers"][1]["location"] is None
     assert result["offers"][1]["known_good"] is True

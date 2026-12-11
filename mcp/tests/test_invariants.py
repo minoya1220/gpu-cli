@@ -238,3 +238,49 @@ def test_inline_files_land_inside_the_launch_folder(path):
         target = work / name
         assert target.resolve().is_relative_to(work)
         assert Path(name).parts[0] not in ("gpu-runs", ".git")
+
+
+# --- GPU power bounds pass straight through to gpu --------------------------
+
+def test_run_job_passes_power_bounds_to_the_price_search_and_the_launch(tools, fake_gpu):
+    fake_gpu.offers(0.5)
+    fake_gpu.reply("job start", {"created": True, "price_per_hour": 0.5, "job_id": "job-1"})
+    call(tools, "run_job", **RUN, min_gpu_power=300, max_gpu_power=400)
+    calls = fake_gpu.calls()
+    assert len(calls) == 2
+    assert all("--min-gpu-power=300" in c["argv"] and "--max-gpu-power=400" in c["argv"] for c in calls)
+
+
+def test_search_offers_passes_power_bounds_and_shows_each_power_limit(tools, fake_gpu):
+    fake_gpu.reply("offers", {"matched": 1, "offers": [
+        {"id": 35, "gpu": "RTX 3090", "num_gpus": 1, "gpu_ram_gb": 24.6, "gpu_max_power_w": 350.0,
+         "price_per_hour": 0.09, "reliability": 0.99, "location": None, "known_good": False}]})
+    result = call(tools, "search_offers", gpu_name="RTX 3090", min_gpu_power=300)
+    argv = fake_gpu.calls()[0]["argv"]
+    assert "--min-gpu-power=300" in argv
+    assert not any(a.startswith("--max-gpu-power") for a in argv)
+    assert result["offers"][0]["gpu_max_power_w"] == 350.0
+    fake_gpu.reply("offers", {"matched": 0, "offers": []})
+    call(tools, "search_offers", gpu_name="RTX 3090", max_gpu_power=250)
+    argv = fake_gpu.calls()[1]["argv"]
+    assert "--max-gpu-power=250" in argv
+    assert not any(a.startswith("--min-gpu-power") for a in argv)
+
+
+@pytest.mark.parametrize("name", ["min_gpu_power", "max_gpu_power"])
+@pytest.mark.parametrize("value", [0, -300, 300.5, math.nan, True, "300"])
+def test_a_power_bound_that_is_not_a_positive_whole_number_of_watts_is_refused(tools, fake_gpu, name, value):
+    with pytest.raises(ToolError, match=name):
+        call(tools, "run_job", **RUN, **{name: value})
+    with pytest.raises(ToolError, match=name):
+        call(tools, "search_offers", gpu_name="RTX 3090", **{name: value})
+    assert fake_gpu.calls() == []
+
+
+def test_a_minimum_above_the_maximum_is_refused_by_gpu_before_any_launch(tools, fake_gpu):
+    fake_gpu.reply("offers", {}, code=2, error="--min-gpu-power 400 is above --max-gpu-power 300")
+    with pytest.raises(ToolError, match="is above --max-gpu-power"):
+        call(tools, "run_job", **RUN, min_gpu_power=400, max_gpu_power=300)
+    [search] = fake_gpu.calls()
+    assert search["argv"][1] == "offers"
+    assert "--min-gpu-power=400" in search["argv"] and "--max-gpu-power=300" in search["argv"]

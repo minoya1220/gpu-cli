@@ -65,6 +65,8 @@ pub struct UpArgs {
     pub num_gpus: i64,
     /// Minimum memory per GPU in GB (Vast's `gpu_ram`).
     pub min_gpu_ram: Option<f64>,
+    /// Bounds on each GPU's power limit (Vast's `gpu_max_power`).
+    pub gpu_power: PowerBounds,
     pub max_price: Option<f64>,
     pub interruptible: bool,
     pub offer: Option<i64>,
@@ -90,6 +92,10 @@ impl From<&crate::cli::UpFlags> for UpArgs {
             gpu: flags.gpu.clone(),
             num_gpus: flags.num_gpus,
             min_gpu_ram: flags.min_gpu_ram,
+            gpu_power: PowerBounds {
+                min: flags.min_gpu_power,
+                max: flags.max_gpu_power,
+            },
             max_price: flags.max_price,
             interruptible: flags.interruptible,
             offer: flags.offer,
@@ -101,6 +107,78 @@ impl From<&crate::cli::UpFlags> for UpArgs {
             unverified: flags.unverified,
             max_upload: flags.max_upload.clone(),
         }
+    }
+}
+
+/// `--min-gpu-power` and `--max-gpu-power`: inclusive bounds on each GPU's
+/// power limit, Vast's `gpu_max_power`, in whole watts. Unset bounds admit
+/// any offer; a set bound admits only offers whose limit Vast reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PowerBounds {
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+}
+
+impl PowerBounds {
+    pub fn is_set(&self) -> bool {
+        self.min.is_some() || self.max.is_some()
+    }
+
+    /// Each bound is a positive whole number of watts, and min <= max.
+    pub fn check(&self) -> Result<()> {
+        for (flag, watts) in [("--min-gpu-power", self.min), ("--max-gpu-power", self.max)] {
+            if watts.is_some_and(|w| w < 1) {
+                return Err(Error::usage(format!(
+                    "{flag} must be a whole number of watts greater than 0"
+                )));
+            }
+        }
+        if let (Some(min), Some(max)) = (self.min, self.max) {
+            if min > max {
+                return Err(Error::usage(format!(
+                    "--min-gpu-power {min} is above --max-gpu-power {max}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a GPU with this power limit is inside the bounds. An unknown
+    /// limit is never inside a set bound: gpu cannot check it, so it does
+    /// not trust it.
+    pub fn admits(&self, watts: Option<f64>) -> bool {
+        if !self.is_set() {
+            return true;
+        }
+        let Some(watts) = watts.filter(|w| w.is_finite()) else {
+            return false;
+        };
+        self.min.is_none_or(|min| watts >= min as f64)
+            && self.max.is_none_or(|max| watts <= max as f64)
+    }
+
+    /// The Vast query terms, e.g. `gpu_max_power>=300 gpu_max_power<=400`.
+    pub fn query_terms(&self) -> Vec<String> {
+        let mut terms = Vec::new();
+        if let Some(min) = self.min {
+            terms.push(format!("gpu_max_power>={min}"));
+        }
+        if let Some(max) = self.max {
+            terms.push(format!("gpu_max_power<={max}"));
+        }
+        terms
+    }
+
+    /// The flags as given, e.g. `--min-gpu-power 300 --max-gpu-power 400`.
+    pub fn flags(&self) -> String {
+        let mut flags = Vec::new();
+        if let Some(min) = self.min {
+            flags.push(format!("--min-gpu-power {min}"));
+        }
+        if let Some(max) = self.max {
+            flags.push(format!("--max-gpu-power {max}"));
+        }
+        flags.join(" ")
     }
 }
 
@@ -133,6 +211,7 @@ pub fn validate_launch_args(args: &UpArgs) -> Result<()> {
     {
         return Err(Error::usage("--min-gpu-ram must be greater than 0 (GB)"));
     }
+    args.gpu_power.check()?;
     if args.reliability.is_some_and(|r| !(0.0..=1.0).contains(&r)) {
         return Err(Error::usage("--reliability must be between 0 and 1"));
     }

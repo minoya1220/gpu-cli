@@ -413,6 +413,12 @@ pub struct OffersFlags {
     /// Vast: minimum memory per GPU in GB, e.g. 15 to skip 8 GB cards of a model
     #[arg(long, value_name = "GB", allow_negative_numbers = true)]
     pub min_gpu_ram: Option<f64>,
+    /// Vast: minimum GPU power limit in whole watts per GPU (Vast's gpu_max_power)
+    #[arg(long, value_name = "W", allow_negative_numbers = true)]
+    pub min_gpu_power: Option<i64>,
+    /// Vast: maximum GPU power limit in whole watts per GPU (Vast's gpu_max_power)
+    #[arg(long, value_name = "W", allow_negative_numbers = true)]
+    pub max_gpu_power: Option<i64>,
     /// Vast: maximum total compute price in USD per hour
     #[arg(long, allow_negative_numbers = true)]
     pub max_price: Option<f64>,
@@ -446,6 +452,8 @@ impl OffersFlags {
             (self.gpu.is_some(), "--gpu"),
             (self.num_gpus.is_some(), "--num-gpus"),
             (self.min_gpu_ram.is_some(), "--min-gpu-ram"),
+            (self.min_gpu_power.is_some(), "--min-gpu-power"),
+            (self.max_gpu_power.is_some(), "--max-gpu-power"),
             (self.max_price.is_some(), "--max-price"),
             (self.interruptible, "--interruptible"),
             (self.disk.is_some(), "--disk"),
@@ -511,6 +519,12 @@ pub struct UpFlags {
     /// Vast: minimum memory per GPU in GB, e.g. 15 to skip 8 GB cards of a model
     #[arg(long, value_name = "GB", allow_negative_numbers = true)]
     pub min_gpu_ram: Option<f64>,
+    /// Vast: minimum GPU power limit in whole watts per GPU (Vast's gpu_max_power)
+    #[arg(long, value_name = "W", allow_negative_numbers = true)]
+    pub min_gpu_power: Option<i64>,
+    /// Vast: maximum GPU power limit in whole watts per GPU (Vast's gpu_max_power)
+    #[arg(long, value_name = "W", allow_negative_numbers = true)]
+    pub max_gpu_power: Option<i64>,
     /// Maximum total compute price in USD per hour
     #[arg(long, allow_negative_numbers = true)]
     pub max_price: Option<f64>,
@@ -593,6 +607,12 @@ pub struct RunFlags {
     /// Vast: minimum memory per GPU in GB, e.g. 15 to skip 8 GB cards of a model
     #[arg(long, value_name = "GB", allow_negative_numbers = true)]
     pub min_gpu_ram: Option<f64>,
+    /// Vast: minimum GPU power limit in whole watts per GPU (Vast's gpu_max_power)
+    #[arg(long, value_name = "W", allow_negative_numbers = true)]
+    pub min_gpu_power: Option<i64>,
+    /// Vast: maximum GPU power limit in whole watts per GPU (Vast's gpu_max_power)
+    #[arg(long, value_name = "W", allow_negative_numbers = true)]
+    pub max_gpu_power: Option<i64>,
     /// Maximum total compute price in USD per hour
     #[arg(long, allow_negative_numbers = true)]
     pub max_price: Option<f64>,

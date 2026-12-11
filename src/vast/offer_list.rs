@@ -44,6 +44,10 @@ fn launch_args(flags: &OffersFlags) -> UpArgs {
         gpu: flags.gpu.clone(),
         num_gpus: flags.num_gpus.unwrap_or(1),
         min_gpu_ram: flags.min_gpu_ram,
+        gpu_power: crate::launch::PowerBounds {
+            min: flags.min_gpu_power,
+            max: flags.max_gpu_power,
+        },
         max_price: flags.max_price,
         interruptible: flags.interruptible,
         disk: flags.disk,

@@ -11,7 +11,7 @@ use crate::config;
 use crate::ctx::Env;
 use crate::error::{Error, Result};
 use crate::history::stable_sort_by_key;
-use crate::launch::UpArgs;
+use crate::launch::{PowerBounds, UpArgs};
 use crate::pyfmt::{fixed, float_repr, percent, py_float, py_str};
 use crate::pyjson::{Dict, Value};
 use crate::vast::Vast;
@@ -42,6 +42,8 @@ pub struct OfferSearch {
     max_price: Option<f64>,
     /// `--min-gpu-ram` in GB, as Vast's `gpu_ram` query takes it.
     min_gpu_ram: Option<f64>,
+    /// `--min-gpu-power` / `--max-gpu-power`, Vast's `gpu_max_power` in watts.
+    gpu_power: PowerBounds,
     /// `--offer`. Vast's offer IDs are not stable between two searches, so
     /// one missing from a fresh search is looked for on its machine.
     offer: Option<i64>,
@@ -87,6 +89,7 @@ impl OfferSearch {
             bid: args.interruptible,
             max_price: args.max_price,
             min_gpu_ram: args.min_gpu_ram,
+            gpu_power: args.gpu_power,
             offer: args.offer,
             // An interactive offer choice shows unverified hosts but never deverified ones.
             hide_deverified: choosing_offer && !args.unverified,
@@ -117,6 +120,9 @@ impl OfferSearch {
         }
         if let Some(gb) = self.min_gpu_ram {
             query.push_str(&format!(" gpu_ram>={}", float_repr(gb)));
+        }
+        for term in self.gpu_power.query_terms() {
+            query.push_str(&format!(" {term}"));
         }
         // An on-demand cap is gpu's own check on the price it reports and
         // bills (`dph_total` at the rented disk). Vast's `dph<=` filter
@@ -281,11 +287,12 @@ impl OfferSearch {
     }
 
     /// Refuse an offer gpu has no recent machine record for: name the filter
-    /// it fails when a search without the GPU RAM and price limits still
+    /// it fails when a search without the GPU RAM, power and price limits still
     /// shows it. Blocks on the Vast CLI.
     fn refuse_unknown(&self, mode: &str, gpu: Option<&str>, wanted: i64) -> Result<Error> {
         let mut relaxed = self.clone();
         relaxed.min_gpu_ram = None;
+        relaxed.gpu_power = PowerBounds::default();
         relaxed.max_price = None;
         let all = self.search(mode, &relaxed.query(mode, gpu))?;
         match all.iter().find(|o| is_offer(o, wanted)) {
@@ -423,6 +430,10 @@ impl OfferSearch {
                 failed.push(Failed::GpuRam(gb));
             }
         }
+        let watts = gpu_power_w(offer);
+        if !self.gpu_power.admits(watts) {
+            failed.push(Failed::Power(watts));
+        }
         if let Some(max_price) = self.max_price {
             let price = if self.bid {
                 number("min_bid").unwrap_or(f64::INFINITY)
@@ -518,6 +529,8 @@ fn known_machine(ctx: &crate::ctx::Ctx, offer: i64) -> Option<String> {
 /// A filter an `--offer` offer fails.
 enum Failed {
     GpuRam(Option<f64>),
+    /// The offer's power limit in watts, when Vast lists one.
+    Power(Option<f64>),
     Price(String),
     Text(String),
 }
@@ -530,9 +543,44 @@ impl Failed {
                 gb.map_or_else(|| "an unknown amount".into(), gb_text),
                 float_repr(search.min_gpu_ram.unwrap_or_default())
             ),
+            Failed::Power(watts) => power_text(&search.gpu_power, *watts),
             Failed::Price(text) => format!("it {text}"),
             Failed::Text(text) => text.clone(),
         }
+    }
+}
+
+/// Why an offer with this power limit is outside `bounds`.
+fn power_text(bounds: &PowerBounds, watts: Option<f64>) -> String {
+    let Some(watts) = watts else {
+        return format!(
+            "its GPU power limit is not listed, so it cannot meet {}",
+            bounds.flags()
+        );
+    };
+    let limit = format!("it has a {} W GPU power limit", watts_text(watts));
+    match (bounds.min, bounds.max) {
+        (Some(min), _) if watts < min as f64 => format!("{limit}, below --min-gpu-power {min}"),
+        (_, Some(max)) if watts > max as f64 => format!("{limit}, above --max-gpu-power {max}"),
+        _ => format!("{limit}, outside {}", bounds.flags()),
+    }
+}
+
+/// Watts as Vast lists them: whole watts without a decimal point.
+pub fn watts_text(watts: f64) -> String {
+    if watts.fract() == 0.0 && watts.abs() < 1e15 {
+        format!("{}", watts as i64)
+    } else {
+        float_repr(watts)
+    }
+}
+
+/// The offer's GPU power limit in watts (`gpu_max_power`); `None` when Vast
+/// lists none, lists null, or lists something that is not a finite number.
+pub fn gpu_power_w(offer: &Dict) -> Option<f64> {
+    match offer.get("gpu_max_power")? {
+        Value::Bool(_) => None,
+        value => py_float(value).ok().filter(|watts| watts.is_finite()),
     }
 }
 

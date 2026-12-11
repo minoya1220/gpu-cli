@@ -63,6 +63,31 @@ fn when_every_attempt_fails_nothing_is_left_running_and_the_last_failure_is_repo
 }
 
 #[test]
+fn a_retry_keeps_the_power_bounds() {
+    // The cheaper second machine is outside the bound or has no known limit;
+    // the retry passes over them for the one inside.
+    let fake = Fake::new(&[
+        offer(1, 11, 0.3, Host::NeverBoots).power(Some(350.0)),
+        offer(2, 12, 0.31, Host::Good).power(Some(250.0)),
+        offer(3, 13, 0.32, Host::Good).power(None),
+        offer(4, 14, 0.4, Host::Good).power(Some(350.0)),
+    ]);
+    let ctx = fake.ctx("{}");
+    let bounds = [
+        "--expire",
+        "1h",
+        "--min-gpu-power",
+        "300",
+        "--max-gpu-power",
+        "400",
+    ];
+    let (outcome, _) = fake.run(&ctx, &flags(&bounds), false);
+    outcome.unwrap();
+    assert_eq!(rented(&fake), [1, 4]);
+    assert_eq!(fake.state().started, [1002]);
+}
+
+#[test]
 fn a_retry_skips_every_offer_on_a_machine_that_already_failed() {
     let fake = Fake::new(&[
         offer(1, 11, 0.3, Host::NeverBoots),

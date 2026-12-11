@@ -697,6 +697,58 @@ esac
 }
 
 #[test]
+fn start_and_run_search_with_the_power_bounds_and_launch_only_inside_them() {
+    let s = sandbox();
+    // This stub records each query and ignores the bounds, as if Vast did
+    // not filter: the cheaper 250 W card must still be passed over.
+    s.stub(
+        "vastai",
+        r#"#!/bin/sh
+case "$1 $2" in
+ 'search offers') printf '%s\n' "$3" >>"$HOME/queries"
+   printf '[{"id":25,"gpu_name":"RTX 3090","gpu_ram":24576,"gpu_max_power":250.0,"dph_total":0.05,"num_gpus":1,"reliability":0.99},{"id":35,"gpu_name":"RTX 3090","gpu_ram":24576,"gpu_max_power":350.0,"dph_total":0.09,"num_gpus":1,"reliability":0.99}]\n';;
+ *) exit 97;;
+esac
+"#,
+    );
+    for command in [&["job", "start"][..], &["run"]] {
+        let mut args = command.to_vec();
+        args.extend_from_slice(&[
+            "--gpu",
+            "RTX 3090",
+            "--min-gpu-power",
+            "300",
+            "--max-gpu-power",
+            "400",
+            "--expire",
+            "30m",
+            "--dry-run",
+            "--json",
+            "--",
+            "true",
+        ]);
+        let out = gpu(&s, &args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let request = result(&out)
+            .get("request")
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .clone();
+        assert_eq!(request[3], Value::str("35"));
+    }
+    let queries = std::fs::read_to_string(s.home.join("queries")).unwrap();
+    assert_eq!(queries.lines().count(), 2, "{queries}");
+    assert!(queries
+        .lines()
+        .all(|q| q.ends_with(" gpu_name=RTX_3090 gpu_max_power>=300 gpu_max_power<=400")));
+}
+
+#[test]
 fn an_offer_listed_by_gpu_offers_is_accepted_by_run_and_job_start_with_the_same_flags() {
     let s = sandbox();
     // Vast filters `gpu_ram>=GB` itself; this stub records each query.

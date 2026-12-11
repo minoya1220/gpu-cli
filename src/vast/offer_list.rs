@@ -11,7 +11,9 @@ use crate::launch::{validate_launch_args, UpArgs};
 use crate::pyfmt::{fixed, float_repr, percent, py_str, shell_quote};
 use crate::pyjson::{Dict, Value};
 use crate::table::{aligned_rows, Column};
-use crate::vast::offers::{field, gpu_ram_gb, offer_number, offer_price, OfferSearch, NO_OFFERS};
+use crate::vast::offers::{
+    field, gpu_power_w, gpu_ram_gb, offer_number, offer_price, watts_text, OfferSearch, NO_OFFERS,
+};
 use crate::vast::Vast;
 
 pub const DEFAULT_LIMIT: i64 = 20;
@@ -24,6 +26,8 @@ struct Row {
     gpu: String,
     num_gpus: Value,
     gpu_ram_gb: Option<f64>,
+    /// Each GPU's power limit in watts (Vast's `gpu_max_power`), when listed.
+    gpu_max_power_w: Option<f64>,
     /// What a launch reports as `price_per_hour`: `min_bid` with
     /// `--interruptible`, otherwise the total hourly price.
     price_per_hour: Option<f64>,
@@ -77,6 +81,7 @@ fn row(offer: &Dict, interruptible: bool, known_good: bool) -> Result<Row> {
         gpu: py_str(field(offer, "gpu_name")?),
         num_gpus: offer.get("num_gpus").cloned().unwrap_or(Value::Null),
         gpu_ram_gb: gpu_ram_gb(offer),
+        gpu_max_power_w: gpu_power_w(offer),
         price_per_hour: price.is_finite().then_some(price),
         reliability: offer_number(
             "reliability",
@@ -103,6 +108,10 @@ impl Row {
             self.gpu_ram_gb.map_or(Value::Null, Value::Float),
         );
         dict.insert(
+            "gpu_max_power_w",
+            self.gpu_max_power_w.map_or(Value::Null, Value::Float),
+        );
+        dict.insert(
             "price_per_hour",
             self.price_per_hour.map_or(Value::Null, Value::Float),
         );
@@ -116,7 +125,7 @@ impl Row {
         Value::Dict(dict)
     }
 
-    fn cells(&self) -> [String; 9] {
+    fn cells(&self) -> [String; 10] {
         [
             py_str(&self.id),
             match &self.machine_id {
@@ -128,6 +137,8 @@ impl Row {
             format!("x{}", py_str(&self.num_gpus)),
             self.gpu_ram_gb
                 .map_or_else(|| "? GB".into(), |gb| format!("{} GB", fixed(gb, 1))),
+            self.gpu_max_power_w
+                .map_or_else(|| "?".into(), |w| format!("{}W", watts_text(w))),
             self.price_per_hour
                 .map_or_else(|| "?".into(), |price| format!("${}", fixed(price, 3))),
             percent(self.reliability, 1),
@@ -167,6 +178,15 @@ fn next_launch(flags: &OffersFlags, row: &Row) -> String {
     for (flag, value) in numbers {
         if let Some(value) = value {
             args.extend([flag.into(), float_repr(value)]);
+        }
+    }
+    let power = [
+        ("--min-gpu-power", flags.min_gpu_power),
+        ("--max-gpu-power", flags.max_gpu_power),
+    ];
+    for (flag, watts) in power {
+        if let Some(watts) = watts {
+            args.extend([flag.into(), watts.to_string()]);
         }
     }
     if let Some(disk) = flags.disk {
@@ -227,13 +247,14 @@ pub fn list(ctx: &Ctx, flags: &OffersFlags, cfg: &Dict) -> Result<()> {
         "GPU",
         "N",
         "GPU RAM",
+        "Pwr",
         if flags.interruptible {
             "Bid/hr"
         } else {
             "$/hr"
         },
         "Rel.",
-        "Verification",
+        "Host",
         "Location",
     ]
     .map(String::from);
@@ -246,6 +267,7 @@ pub fn list(ctx: &Ctx, flags: &OffersFlags, cfg: &Dict) -> Result<()> {
             Column::Left,
             Column::Left,
             Column::Left,
+            Column::Right,
             Column::Right,
             Column::Right,
             Column::Right,

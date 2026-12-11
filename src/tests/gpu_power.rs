@@ -2,6 +2,7 @@
 //! power limit, Vast's `gpu_max_power` in whole watts per GPU. The fake
 //! `vastai` ignores the bounds, so every check here is gpu's own, as if Vast
 //! did not filter; nothing can rent.
+use crate::pyjson::Value;
 use crate::testing::*;
 use std::sync::Arc;
 
@@ -302,4 +303,72 @@ fn a_bound_is_kept_in_the_typed_launch_arguments() {
         args.gpu_power.query_terms(),
         ["gpu_max_power>=300", "gpu_max_power<=400"]
     );
+}
+
+#[test]
+fn gpu_offers_shows_the_power_limit_and_json_rows_carry_it() {
+    let t = TestEnv::new();
+    let runner = fake_vast();
+    let ctx = t.ctx().runner(&runner).build();
+    let offers = |extra: &[&str]| {
+        let mut args = vec!["offers", "--provider", "vast", "--gpu", "RTX 3090"];
+        args.extend_from_slice(extra);
+        main(&ctx, &args)
+    };
+    let rows = |ctx: &crate::ctx::Ctx| -> Vec<crate::pyjson::Dict> {
+        let object = dict(&out(ctx));
+        let result = object.get("result").unwrap().as_dict().unwrap().clone();
+        assert!(result.get("query").unwrap().as_str().is_some());
+        result
+            .get("offers")
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .map(|o| o.as_dict().unwrap().clone())
+            .collect()
+    };
+    let power = |row: &crate::pyjson::Dict| row.get("gpu_max_power_w").cloned();
+
+    // Without a bound every offer is listed; an unknown limit is null.
+    assert_eq!(offers(&["--json"]), 0, "{}", err(&ctx));
+    let all = rows(&ctx);
+    let listed: Vec<_> = all.iter().map(power).collect();
+    assert_eq!(
+        listed,
+        [
+            Some(Value::Null),
+            Some(Value::Float(250.0)),
+            Some(Value::Null),
+            Some(Value::Float(350.0)),
+        ]
+    );
+
+    // Every row is inside the bound.
+    assert_eq!(offers(&["--min-gpu-power", "300", "--json"]), 0);
+    let inside = rows(&ctx);
+    assert_eq!(inside.len(), 1);
+    assert_eq!(power(&inside[0]), Some(Value::Float(350.0)));
+    assert_eq!(offers(&["--max-gpu-power", "300", "--json"]), 0);
+    let inside = rows(&ctx);
+    assert_eq!(inside.len(), 1);
+    assert_eq!(power(&inside[0]), Some(Value::Float(250.0)));
+
+    // The table has a power column, and the launch hint keeps the bound.
+    assert_eq!(offers(&["--max-gpu-power", "300"]), 0);
+    let text = out(&ctx);
+    assert!(text.contains(" Pwr "), "{text}");
+    assert!(text.contains(" 250W "), "{text}");
+    assert!(text.contains("--offer 25 --max-gpu-power 300"), "{text}");
+    assert_eq!(offers(&[]), 0);
+    let text = out(&ctx);
+    assert!(text.contains(" 350W "), "{text}");
+    // An unknown limit shows as "?" in the power column.
+    let unknown: Vec<&str> = text
+        .lines()
+        .find(|l| l.starts_with("41 "))
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    assert_eq!(unknown[7], "?", "{text}");
 }

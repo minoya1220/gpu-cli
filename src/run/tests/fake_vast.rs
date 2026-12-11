@@ -76,6 +76,17 @@ pub(crate) struct Offer {
     pub(crate) machine: i64,
     pub(crate) price: f64,
     pub(crate) host: Host,
+    /// The GPU's power limit in watts (`gpu_max_power`); `None` omits it.
+    pub(crate) power: Option<f64>,
+}
+
+impl Offer {
+    pub(crate) fn power(self, watts: Option<f64>) -> Offer {
+        Offer {
+            power: watts,
+            ..self
+        }
+    }
 }
 
 pub(crate) fn offer(id: i64, machine: i64, price: f64, host: Host) -> Offer {
@@ -84,6 +95,7 @@ pub(crate) fn offer(id: i64, machine: i64, price: f64, host: Host) -> Offer {
         machine,
         price,
         host,
+        power: Some(450.0),
     }
 }
 
@@ -96,8 +108,12 @@ pub(crate) struct Fake {
 }
 
 fn offer_json(o: &Offer) -> String {
+    let power = o
+        .power
+        .map(|w| format!(r#","gpu_max_power":{}"#, crate::pyfmt::float_repr(w)))
+        .unwrap_or_default();
     format!(
-        r#"{{"id":{},"machine_id":{},"gpu_name":"RTX 4090","dph_total":{},"num_gpus":1,"gpu_ram":24564,"reliability":0.99,"geolocation":"Region {}, ZZ","verification":"verified","disk_space":100}}"#,
+        r#"{{"id":{},"machine_id":{},"gpu_name":"RTX 4090","dph_total":{},"num_gpus":1,"gpu_ram":24564{power},"reliability":0.99,"geolocation":"Region {}, ZZ","verification":"verified","disk_space":100}}"#,
         o.id,
         o.machine,
         crate::pyfmt::float_repr(o.price),

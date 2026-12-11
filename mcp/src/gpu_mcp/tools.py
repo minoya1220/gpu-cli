@@ -198,10 +198,12 @@ class GpuTools:
     async def search_offers(self, caller: str, gpu_name: str, num_gpus: int = 1,
                             max_price: float | None = None, expire: str = "1h",
                             disk: int | None = None, min_gpu_ram: float | None = None,
-                            limit: int = OFFERS_DEFAULT, mode: str = "container") -> dict[str, Any]:
+                            limit: int = OFFERS_DEFAULT, mode: str = "container",
+                            min_gpu_power: int | None = None,
+                            max_gpu_power: int | None = None) -> dict[str, Any]:
         self._owner(caller)
         price, seconds = self._caps(max_price, expire)
-        filters = _filters(gpu_name, num_gpus, price, disk, min_gpu_ram, mode)
+        filters = _filters(gpu_name, num_gpus, price, disk, min_gpu_ram, mode, min_gpu_power, max_gpu_power)
         count = _int(limit, "limit", 1, OFFERS_MAX)
         # The same search run_job's gpu job start --yes picks from, so a listed
         # offer passes its --offer check with these filters.
@@ -218,7 +220,8 @@ class GpuTools:
             "offers": offers,
             "matched": matched,
             "note": note or ("Cheapest first. Pass an offer_id to run_job as offer, with the same gpu, "
-                             "num_gpus, max_price, disk, min_gpu_ram and mode; offers change quickly."),
+                             "num_gpus, max_price, disk, min_gpu_ram, min_gpu_power, max_gpu_power and mode; "
+                             "offers change quickly."),
             "expire_seconds": seconds,
             "max_price_per_hour": price,
             "server_caps": self._cap_view(),
@@ -270,7 +273,9 @@ class GpuTools:
                       files: dict[str, str] | None = None, setup: str | None = None,
                       no_setup: bool = False, image: str | None = None,
                       disk: int | None = None, min_gpu_ram: float | None = None,
-                      offer: int | None = None, mode: str = "container") -> dict[str, Any]:
+                      offer: int | None = None, mode: str = "container",
+                      min_gpu_power: int | None = None,
+                      max_gpu_power: int | None = None) -> dict[str, Any]:
         owner = self._owner(caller)
         price, seconds = self._caps(max_price, expire)
         if (not isinstance(source_repo, str) or not REPO.fullmatch(source_repo)
@@ -308,12 +313,15 @@ class GpuTools:
         for path in inline:
             rest.append(f"--include={path}")
 
-        rate = await self._rental_price(_filters(gpu_name, num_gpus, price, disk, min_gpu_ram, mode), price, offer_id)
+        power = (min_gpu_power, max_gpu_power)
+        rate = await self._rental_price(
+            _filters(gpu_name, num_gpus, price, disk, min_gpu_ram, mode, *power), price, offer_id)
         # gpu rents at most the reserved price on every attempt, retries included,
         # and that price is never above the caller's or the server's cap.
         if not 0 < rate <= price <= self.config.caps.max_price_per_hour:
             raise ToolError(f"Internal error: the rental price {rate!r}/hr is not under the caps.")
-        args = ["job", "start", "--yes", *_filters(gpu_name, num_gpus, rate, disk, min_gpu_ram, mode), *rest]
+        args = ["job", "start", "--yes", *_filters(gpu_name, num_gpus, rate, disk, min_gpu_ram, mode, *power),
+                *rest]
         await self.sweep_work()
         try:
             key = self.ledger.reserve(caller, rate * seconds / 3600, self.config.caps.daily_spend_per_caller)
@@ -772,7 +780,7 @@ def _price(value: Any) -> bool:
 
 
 def _filters(gpu_name: Any, num_gpus: Any, price: float, disk: Any, min_gpu_ram: Any,
-             mode: Any) -> list[str]:
+             mode: Any, min_gpu_power: Any = None, max_gpu_power: Any = None) -> list[str]:
     """The offer filters search_offers and run_job both pass, so they match the same offers."""
     if not isinstance(mode, str) or mode not in MODES:
         raise refuse("mode must be container or vm.")
@@ -782,6 +790,11 @@ def _filters(gpu_name: Any, num_gpus: Any, price: float, disk: Any, min_gpu_ram:
         args.append(f"--disk={_int(disk, 'disk', 1, 2000)}")
     if min_gpu_ram is not None:
         args.append(f"--min-gpu-ram={_gpu_ram(min_gpu_ram)}")
+    # Whole watts per GPU; gpu itself refuses min above max before any search.
+    if min_gpu_power is not None:
+        args.append(f"--min-gpu-power={_watts(min_gpu_power, 'min_gpu_power')}")
+    if max_gpu_power is not None:
+        args.append(f"--max-gpu-power={_watts(max_gpu_power, 'max_gpu_power')}")
     # gpu's default is a container; a VM exposes the GPU's performance counters.
     if mode == "vm":
         args.append("--mode=vm")
@@ -796,6 +809,7 @@ def _offer_view(offer: dict[str, Any], seconds: int) -> dict[str, Any]:
         "gpu": offer.get("gpu"),
         "num_gpus": offer.get("num_gpus"),
         "gpu_ram_gb": offer.get("gpu_ram_gb"),
+        "gpu_max_power_w": offer.get("gpu_max_power_w"),
         "price_per_hour": price,
         "estimated_spend": round(price * seconds / 3600, 4) if _price(price) else None,
         "reliability": offer.get("reliability"),
@@ -815,6 +829,13 @@ def _gpu_ram(value: Any) -> str:
             or not math.isfinite(value) or not 0 < value <= 1024):
         raise refuse("min_gpu_ram must be a number of GB per GPU from above 0 to 1024.")
     return format(value, "g")
+
+
+def _watts(value: Any, name: str) -> int:
+    """A power bound as gpu's --min-gpu-power and --max-gpu-power take it: whole watts per GPU."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise refuse(f"{name} must be a whole number of watts per GPU, greater than 0.")
+    return value
 
 
 def _int(value: Any, name: str, low: int, high: int) -> int:

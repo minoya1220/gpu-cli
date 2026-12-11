@@ -249,6 +249,10 @@ impl From<&RunFlags> for UpArgs {
             gpu: flags.gpu.clone(),
             num_gpus: flags.num_gpus,
             min_gpu_ram: flags.min_gpu_ram,
+            gpu_power: crate::launch::PowerBounds {
+                min: flags.min_gpu_power,
+                max: flags.max_gpu_power,
+            },
             max_price: flags.max_price,
             offer: flags.offer,
             disk: flags.disk,

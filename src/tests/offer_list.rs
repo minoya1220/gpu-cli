@@ -186,6 +186,7 @@ fn without_gpu_every_model_is_listed_cheapest_first_with_the_json_shape() {
             "gpu",
             "num_gpus",
             "gpu_ram_gb",
+            "gpu_max_power_w",
             "price_per_hour",
             "reliability",
             "verification",
@@ -258,8 +259,8 @@ fn the_table_fits_a_terminal_and_names_the_launch() {
     assert_eq!(
         lines[..3],
         [
-            "ID  Machine  GPU           N  GPU RAM    $/hr   Rel.  Verification  Location",
-            "16  2        RTX 5060 Ti  x1  16.3 GB  $0.090  99.5%  verified      Quebec, CA",
+            "ID  Machine  GPU           N  GPU RAM  Pwr    $/hr   Rel.  Host      Location",
+            "16  2        RTX 5060 Ti  x1  16.3 GB    ?  $0.090  99.5%  verified  Quebec, CA",
             "1 of 1 matching offer.",
         ]
     );

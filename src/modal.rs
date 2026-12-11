@@ -107,6 +107,8 @@ pub fn validate(flags: &RunFlags, seconds: i64) -> Result<()> {
     for (present, flag) in [
         (flags.offer.is_some(), "--offer"),
         (flags.min_gpu_ram.is_some(), "--min-gpu-ram"),
+        (flags.min_gpu_power.is_some(), "--min-gpu-power"),
+        (flags.max_gpu_power.is_some(), "--max-gpu-power"),
         (flags.disk.is_some(), "--disk"),
         (flags.reliability.is_some(), "--reliability"),
         (flags.unverified, "--unverified"),

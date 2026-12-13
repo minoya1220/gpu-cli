@@ -179,9 +179,11 @@ impl Instance {
             ),
         );
         // The instance is Linux, which has sha256sum; a macOS test host has
-        // only shasum, which takes the same check arguments.
+        // only shasum, which takes the same check arguments. Look on the
+        // starter's own PATH below, not this process's.
         let has_sha256sum = Command::new("sh")
             .args(["-c", "command -v sha256sum"])
+            .env("PATH", "/usr/bin:/bin")
             .output()
             .is_ok_and(|out| out.status.success());
         if !has_sha256sum {

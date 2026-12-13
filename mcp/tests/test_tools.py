@@ -289,10 +289,10 @@ def test_launch_that_dies_without_an_envelope_keeps_its_reservation(tools, fake_
     fake_gpu.offers(0.5)
     search = gpu.run
 
-    async def died(binary, args, cwd, timeout):
+    async def died(binary, args, cwd, timeout, extra_env=None):
         if args[:2] == ["job", "start"]:
             return gpu.GpuResult(-9, None, "")
-        return await search(binary, args, cwd, timeout)
+        return await search(binary, args, cwd, timeout, extra_env)
 
     monkeypatch.setattr(gpu, "run", died)
     with pytest.raises(ToolError):

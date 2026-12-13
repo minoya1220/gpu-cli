@@ -321,4 +321,40 @@ if { printf 'GPU_RUN_SOURCE=%q\nGPU_RUN_CONFIG=%q\nGPU_RUN_HOOK=%q\n' "$GPU_RUN_
     echo 'duplicate start accepted' >&2; exit 1
 fi
 passed=$((passed+1))
+# The boot path: the CLI's `boot` check sends the start payload and reads
+# `waiting`, `started` or `failed`. A boot-script failure before the command
+# (its reason in ROOT.failed) becomes a failed setup in the usual layout, so
+# status, logs and outputs read as on the SSH path.
+boot_check() {
+    local token=$1 dir="$TMP/work/$1"
+    GPU_RUN_CONFIG=$(printf 'JOBDIR=%q\nOUTPUTS=outputs\nSETUP=\nCOMMAND=true\nDEADLINE=%s\nJOB_DEADLINE=%s\nLINGER=0\nFORWARDED=\nDETACHED=1\n' "$dir" "$(( $(date +%s) + 120 ))" "$(( $(date +%s) + 60 ))")
+    # shellcheck disable=SC2016
+    GPU_RUN_HOOK=$(printf 'printf "%%s" "$1" >%q\n' "$TMP/hook-$token")
+    { printf 'GPU_RUN_SOURCE=%q\nGPU_RUN_CONFIG=%q\nGPU_RUN_HOOK=%q\nGPU_RUN_OUTPUTS_HOOK=\n' "$GPU_RUN_SOURCE" "$GPU_RUN_CONFIG" "$GPU_RUN_HOOK"; cat "$SOURCE"; } |
+        env GPU_RUN_LIBRARY=0 bash -s -- boot "$TMP/state/$token" "$token"
+}
+check test "$(boot_check boot-waiting)" = waiting
+check test ! -e "$TMP/state/boot-waiting"
+mkdir -p "$TMP/state"
+printf 'the job kit download failed\n' >"$TMP/state/boot-failed.failed"
+check test "$(boot_check boot-failed)" = failed
+check test "$(status_of boot-failed)" = "$(printf 'setup\t1\t0\t%s' "$(wc -c <"$TMP/state/boot-failed/log")")"
+check grep -Fxq 'gpu: the job did not start: the job kit download failed' "$TMP/state/boot-failed/log"
+# No process ran, so the pid file holds one empty line that every reader can read.
+check read -r _ <"$TMP/state/boot-failed/pid"
+check test -d "$TMP/work/boot-failed/outputs"
+check test "$(env GPU_RUN_LIBRARY=0 bash "$TMP/state/boot-failed/runner.sh" stop "$TMP/state/boot-failed" boot-failed; echo $?)" = 0
+# Asked again, it reports the same failure once.
+check test "$(boot_check boot-failed)" = failed
+check test "$(grep -c 'did not start' "$TMP/state/boot-failed/log")" = 1
+# A job the boot script started: the check installs this instance's expiry hook.
+EXTRA_CONFIG='DETACHED=1' launch boot-started 'echo boot-done'
+printf '' >"$TMP/state/boot-started/expiry-hook.sh"
+check test "$(boot_check boot-started)" = started
+check grep -Fq "$TMP/hook-boot-started" "$TMP/state/boot-started/expiry-hook.sh"
+status=$(wait_done boot-started)
+check test "$(printf '%s' "$status" | cut -f2)" = 0
+unset EXTRA_CONFIG
+passed=$((passed+1))
+
 printf '%s passed, 0 failed\n' "$passed"

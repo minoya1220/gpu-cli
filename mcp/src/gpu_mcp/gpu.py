@@ -45,13 +45,14 @@ def child_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k not in SECRET_ENV and k != "GPU_OWNER"}
 
 
-async def run(binary: str, args: list[str], cwd: Path, timeout: float | None) -> GpuResult:
+async def run(binary: str, args: list[str], cwd: Path, timeout: float | None,
+              extra_env: dict[str, str] | None = None) -> GpuResult:
     proc = await asyncio.create_subprocess_exec(
         binary,
         "--json",
         *args,
         cwd=cwd,
-        env=child_env(),
+        env={**child_env(), **(extra_env or {})},
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,

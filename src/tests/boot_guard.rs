@@ -2,8 +2,7 @@
 //! `--cancel-unavail` refusals, and what an interrupted launch reports. All
 //! provider calls are fakes; nothing rents an instance.
 
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 
 use jiff::Timestamp;
@@ -51,52 +50,40 @@ fn script(mode: &str) -> String {
         &defaults(),
         Some(deadline()),
     )
-    .map(|script| unpack(&script))
+    .map(|script| unpack_onstart(&script))
     .unwrap()
 }
 
-fn unpack(script: &str) -> String {
-    if let Some(rest) = script
-        .lines()
-        .nth(1)
-        .and_then(|l| l.strip_prefix("bash -c \"$(echo "))
+/// The guard in an unpacked onstart script: its code (gzip+base64 on the
+/// guard line in a plain script, a here-document in one packed whole), the
+/// deadline its `boot` word starts it with, and the lines after it.
+fn guard(script: &str) -> (String, String, Vec<&str>) {
+    let lines: Vec<&str> = script.lines().collect();
+    let line = lines[2];
+    let deadline = line
+        .split_once(" boot ")
+        .unwrap()
+        .1
+        .split(' ')
+        .next()
+        .unwrap();
+    let start = format!(
+        r#"(setsid bash "$GPU_EXPIRE/guard.sh" boot {deadline} </dev/null >/dev/null 2>&1 &)"#
+    );
+    let install = line
+        .strip_prefix(r#"mkdir -p "$GPU_EXPIRE" && chmod 700 "$GPU_EXPIRE" && "#)
+        .and_then(|rest| rest.strip_suffix(&format!(" && {start}")))
+        .unwrap();
+    if let Some(packed) = install
+        .strip_prefix("echo ")
+        .and_then(|rest| rest.strip_suffix(r#" | base64 -d | gunzip >"$GPU_EXPIRE/guard.sh""#))
     {
-        let packed = rest.split(" | ").next().unwrap();
-        decode(packed)
-    } else {
-        script.into()
+        return (decode_packed(packed), deadline.into(), lines[3..].to_vec());
     }
-}
-
-/// The gzip+base64 payload in the guard line and its `boot DEADLINE` word.
-fn guard_payload(script: &str) -> (String, String) {
-    let line = script.lines().nth(2).unwrap();
-    let packed = line
-        .split_once("echo ")
-        .and_then(|(_, rest)| rest.split_once(" | base64 -d | gunzip"))
-        .unwrap()
-        .0;
-    let boot = line.split_once(" boot ").unwrap().1;
-    (packed.into(), boot.split(' ').next().unwrap().into())
-}
-
-/// Decode with the same tools the instance uses.
-fn decode(packed: &str) -> String {
-    let mut child = Command::new("sh")
-        .args(["-c", "base64 -d | gunzip"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("{packed}\n").as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    String::from_utf8(output.stdout).unwrap()
+    assert_eq!(install, r#"cat >"$GPU_EXPIRE/guard.sh" <<'GPU_GUARD_END'"#);
+    let end = lines.iter().position(|l| *l == "GPU_GUARD_END").unwrap();
+    let code = lines[3..end].iter().map(|l| format!("{l}\n")).collect();
+    (code, deadline.into(), lines[end + 1..].to_vec())
 }
 
 #[test]
@@ -109,21 +96,14 @@ fn test_expire_script_starts_guard_first_with_absolute_deadline() {
             lines[1],
             "GPU_EXPIRE=${HOME:-/root}/.local/state/gpu-expire"
         );
-        assert!(
-            lines[2].starts_with(r#"mkdir -p "$GPU_EXPIRE" && chmod 700 "$GPU_EXPIRE" && echo "#)
-        );
-        assert!(lines[2].ends_with(&format!(
-            r#" | base64 -d | gunzip >"$GPU_EXPIRE/guard.sh" && (setsid bash "$GPU_EXPIRE/guard.sh" boot {DEADLINE} </dev/null >/dev/null 2>&1 &)"#
-        )));
-        assert_eq!(lines[3], if mode == "container" { "(" } else { "set -e" });
+        let (_, deadline, rest) = guard(&script);
+        assert_eq!(deadline, DEADLINE.to_string());
+        assert_eq!(rest[0], if mode == "container" { "(" } else { "set -e" });
         // Everything after the guard is the script without a deadline.
-        let plain = unpack(
+        let plain = unpack_onstart(
             &startup_script(&Repo::from_arg("gpu-kernels"), mode, &defaults(), None).unwrap(),
         );
-        assert_eq!(
-            format!("{}\n{}", lines[0], lines[3..].join("\n")) + "\n",
-            plain
-        );
+        assert_eq!(format!("{}\n{}", lines[0], rest.join("\n")) + "\n", plain);
         let result = bash_n(&script);
         assert!(result.status.success(), "{mode}: {result:?}");
     }
@@ -131,19 +111,25 @@ fn test_expire_script_starts_guard_first_with_absolute_deadline() {
 
 #[test]
 fn test_guard_payload_is_the_guard_without_comment_lines() {
-    let (packed, boot) = guard_payload(&script("container"));
-    assert_eq!(boot, DEADLINE.to_string());
-    let decoded = decode(&packed);
     let expected: String = GUARD_SOURCE
         .lines()
         .filter(|line| !line.trim_start().starts_with('#'))
         .map(|line| format!("{line}\n"))
         .collect();
-    assert_eq!(decoded, expected);
-    assert!(bash_n(&decoded).status.success());
+    // Both encodings: a plain script carries it gzip+base64, one packed whole
+    // carries it as text.
+    let mut encodings = Vec::new();
+    for mode in ["container", "vm"] {
+        let script = script(mode);
+        encodings.push(script.lines().nth(2).unwrap().contains("<<'GPU_GUARD_END'"));
+        let (decoded, _, _) = guard(&script);
+        assert_eq!(decoded, expected, "{mode}");
+        assert!(bash_n(&decoded).status.success());
+    }
+    assert_eq!(encodings, [false, true], "the vm script is packed whole");
     // Comments are the only thing dropped: every code line survives.
     assert_eq!(
-        decoded.lines().count(),
+        expected.lines().count(),
         GUARD_SOURCE
             .lines()
             .filter(|l| !l.trim_start().starts_with('#'))
@@ -152,12 +138,41 @@ fn test_guard_payload_is_the_guard_without_comment_lines() {
 }
 
 #[test]
+fn test_both_guard_encodings_install_the_guard() {
+    let expected: String = GUARD_SOURCE
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    for mode in ["container", "vm"] {
+        let env = TestEnv::new();
+        let script = script(mode);
+        let (_, _, rest) = guard(&script);
+        // The script up to the guard, with the guard installed but not started.
+        let head = &script[..script.len() - rest.join("\n").len() - 1];
+        let head = head.replace(
+            &format!(r#"(setsid bash "$GPU_EXPIRE/guard.sh" boot {DEADLINE} </dev/null >/dev/null 2>&1 &)"#),
+            "true",
+        );
+        let out = Command::new("bash")
+            .args(["-c", &head])
+            .env("HOME", &env.home)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{mode}: {out:?}");
+        let installed =
+            std::fs::read_to_string(env.home.join(".local/state/gpu-expire/guard.sh")).unwrap();
+        assert_eq!(installed, expected, "{mode}");
+    }
+}
+
+#[test]
 fn test_deadline_rounds_up_to_whole_seconds() {
     let at = Timestamp::from_second(DEADLINE).unwrap() + jiff::SignedDuration::from_millis(1);
     let script =
         startup_script(&Repo::from_arg("gpu-kernels"), "vm", &defaults(), Some(at)).unwrap();
     assert_eq!(
-        guard_payload(&unpack(&script)).1,
+        guard(&unpack_onstart(&script)).1,
         (DEADLINE + 1).to_string()
     );
 }
@@ -319,7 +334,7 @@ fn test_unreadable_create_reply_without_refusal_still_points_to_ls() {
 fn boot_deadline(runner: &FakeRunner) -> Timestamp {
     let create = &create_calls(runner)[0];
     let onstart = &create[create.iter().position(|a| a == "--onstart-cmd").unwrap() + 1];
-    Timestamp::from_second(guard_payload(onstart).1.parse().unwrap()).unwrap()
+    Timestamp::from_second(guard(onstart).1.parse().unwrap()).unwrap()
 }
 
 #[test]

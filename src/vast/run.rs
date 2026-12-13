@@ -285,6 +285,11 @@ impl RunBackend for VastBackend {
         true
     }
 
+    fn boot_request(&self, request: &Value, deadline: Timestamp, starter: &str) -> Result<Value> {
+        let script = crate::vast::startup::run_script(deadline, self.mode, Some(starter))?;
+        vast::with_onstart(request, script)
+    }
+
     fn launch_marks(&self) -> Vec<(Mark, f64)> {
         self.marks.clone()
     }

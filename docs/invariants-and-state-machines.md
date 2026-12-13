@@ -221,6 +221,7 @@ now one type, `Stage` (`src/run/stage.rs`), held by `Session`:
 | `Booting(id)` | The run owns `id` locally (run ID, results folder) and waits for SSH, then arms expiry | `booting()`, last thing in the callback |
 | `Uploading(id)` | `id` answers SSH and its expiry is armed; the files go up | `uploading()`, after `launch` returns |
 | `Started(id)` | The start request went out: the user's command may be running | `start()`, immediately before the start request |
+| `Started(id)` (boot path) | The boot script reported the job started or failed before its command; no upload or start request | `boot_started()`, from `Booting` |
 
 Each transition checks its predecessor and refuses anything else, and the
 stages after `Created` take the ID from the stage before, so the ID never
@@ -767,6 +768,14 @@ deadline is enforced in three ways:
    that fails;
 3. `settle` destroys on any launch failure the CLI lives to see.
 
+On the boot path (`src/run/boot.rs`) the onstart's starter runs after the
+guard line, waits up to 60 seconds for the guard to write `status=armed`, and
+never writes to the guard's directory. A starter that cannot download, check
+or unpack its kit writes the reason beside the job's state directory and
+exits, so the guard keeps running and the CLI reports a failed job and
+destroys the instance (`a_boot_script_that_gives_up_is_a_failed_job_and_the_instance_is_destroyed`,
+`the_starter_waits_for_the_armed_guard_and_never_touches_it`).
+
 The gap is between the create request (`src/vast/run.rs:101`) and the first
 container start. If the CLI process dies there (closed laptop, kill, lost
 terminal) while Vast is still pulling the image or the host never starts the
@@ -777,6 +786,17 @@ needs `curl` and `flock` in the image, which a custom `--image` may lack (the
 CLI's own arming would then fail and destroy the instance, but only if the
 CLI is alive), and `destroy-request-accepted` is terminal, so a destroy that
 Vast accepted and did not carry out is not retried.
+
+### INV-K: a boot-started job runs only the requested commit, from a single-use kit
+
+The starter in the onstart carries the kit's SHA-256 and the commit. It
+refuses a kit whose bytes do not match, and the kit's `boot.sh` refuses a kit
+whose `commit` file differs, before anything of the job runs
+(`run::boot::tests`, commit and bytes mismatch cases). The MCP server serves a
+kit only while its record says it has not expired, and claims it by renaming
+it, so of two requests one gets the kit and the other 404
+(`mcp/tests/test_kits.py`). gpu removes a kit nobody fetched when its attempt
+ends. Checked by tests, not proved.
 
 ### INV-SUM: ledger totals equal the sum of entries
 

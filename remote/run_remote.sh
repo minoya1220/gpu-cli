@@ -145,6 +145,24 @@ task() {
     wait $!
 }
 
+# A job the boot script gave up on before its command (the reason is in
+# ROOT.failed): record it as a failed setup in the usual layout, as a failing
+# setup command on the SSH path leaves it, so status, logs and outputs read
+# the same. It needs the start payload's variables.
+fail_before_start() {
+    mkdir -p "$ROOT" || exit 1
+    printf '%s' "$GPU_RUN_SOURCE" >"$ROOT/runner.sh"
+    printf '%s' "$GPU_RUN_CONFIG" >"$ROOT/config"
+    printf '%s' "$GPU_RUN_HOOK" >"$ROOT/expiry-hook.sh"
+    # shellcheck source=/dev/null
+    source "$ROOT/config"
+    mkdir -p "$JOBDIR/$OUTPUTS" || exit 1
+    printf 'gpu: the job did not start: %s\n' "$(cat "$ROOT.failed")" >>"$ROOT/log"
+    # No process ever ran: an empty line, so a reader gets an empty pid.
+    printf '\n' >"$ROOT/pid"
+    publish setup 1 0
+}
+
 main() {
     local action=${1:-} pid='' phase=launch rc=- timed=0 count=0 live_phase=''
     ROOT=${2:-} TOKEN=${3:-}
@@ -166,6 +184,22 @@ main() {
             while [ ! -f "$ROOT/status" ] && [ "$count" -lt 50 ]; do sleep 0.1; count=$((count+1)); done
             [ -f "$ROOT/status" ] || exit 1
             printf 'started\n'
+            ;;
+        boot)
+            # The CLI's check on a job the boot script starts, sent with the
+            # start payload: `started` once the start wrote a status (and the
+            # expiry hook for this instance goes in), `failed` once the boot
+            # script gave up before the command, else `waiting`.
+            if [ -f "$ROOT/status" ]; then
+                printf '%s' "$GPU_RUN_HOOK" >"$ROOT/expiry-hook.tmp"
+                mv -f "$ROOT/expiry-hook.tmp" "$ROOT/expiry-hook.sh"
+                if [ -f "$ROOT.failed" ]; then printf 'failed\n'; else printf 'started\n'; fi
+            elif [ -f "$ROOT.failed" ]; then
+                fail_before_start
+                printf 'failed\n'
+            else
+                printf 'waiting\n'
+            fi
             ;;
         supervise) supervise ;;
         task) task ;;

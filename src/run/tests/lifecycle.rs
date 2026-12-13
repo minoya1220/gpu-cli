@@ -554,7 +554,7 @@ fn a_vm_run_rents_a_vm_offer_with_the_vm_image_and_disk_and_runs_the_same_job() 
     let deadline: jiff::Timestamp = "2026-11-07T14:00:00Z".parse().unwrap();
     assert_eq!(
         create_arg(&calls, "--onstart-cmd"),
-        crate::vast::startup::run_script(deadline, crate::vast::Mode::Vm).unwrap()
+        crate::vast::startup::run_script(deadline, crate::vast::Mode::Vm, None).unwrap()
     );
     let create = calls.iter().find(|c| c.argv[1] == "create").unwrap();
     assert!(!create.argv.iter().any(|w| w == "--env"), "{create:?}");

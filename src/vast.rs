@@ -233,7 +233,7 @@ pub fn run_request(
         offer,
         &args,
         cfg,
-        crate::vast::startup::run_script(deadline, mode)?,
+        crate::vast::startup::run_script(deadline, mode, None)?,
         label,
     )
 }
@@ -287,6 +287,21 @@ fn request_script(
     }
     command.push(Value::str("--raw"));
     Ok(command)
+}
+
+/// `request` with its onstart script replaced by `script`.
+pub(crate) fn with_onstart(request: &Value, script: String) -> Result<Value> {
+    let Value::List(items) = request else {
+        return Err(Error::msg("Internal error: a Vast request is a list."));
+    };
+    let at = items
+        .iter()
+        .position(|item| item.as_str() == Some("--onstart-cmd"))
+        .filter(|at| at + 1 < items.len())
+        .ok_or_else(|| Error::msg("Internal error: the Vast request has no onstart script."))?;
+    let mut items = items.clone();
+    items[at + 1] = Value::Str(script);
+    Ok(Value::List(items))
 }
 
 /// The request as process arguments; a non-string item fails with the

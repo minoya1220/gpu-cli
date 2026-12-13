@@ -2,7 +2,7 @@
 
 FAKE_GPU_DIR holds responses.json, mapping "SUB CMD" or "SUB CMD ID" to
 {"code": int, "envelope": {...}, "sleep": seconds}. Each call is appended to
-calls.jsonl as {"argv": [...], "cwd": "..."}. It never reaches a network.
+calls.jsonl as {"argv": [...], "cwd": "...", "env": {GPU_KIT_* only}}. It never reaches a network.
 """
 
 import json
@@ -14,7 +14,8 @@ from pathlib import Path
 root = Path(os.environ["FAKE_GPU_DIR"])
 argv = sys.argv[1:]
 with (root / "calls.jsonl").open("a") as f:
-    f.write(json.dumps({"argv": argv, "cwd": os.getcwd(), "env_keys": sorted(os.environ)}) + "\n")
+    kit = {k: v for k, v in os.environ.items() if k.startswith("GPU_KIT_")}
+    f.write(json.dumps({"argv": argv, "cwd": os.getcwd(), "env_keys": sorted(os.environ), "env": kit}) + "\n")
 head = argv[: argv.index("--")] if "--" in argv else argv
 words = [a for a in head if not a.startswith("-")]
 if "--dry-run" in argv:

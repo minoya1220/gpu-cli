@@ -178,6 +178,15 @@ impl Instance {
                 env.root.join("served").display()
             ),
         );
+        // The instance is Linux, which has sha256sum; a macOS test host has
+        // only shasum, which takes the same check arguments.
+        let has_sha256sum = Command::new("sh")
+            .args(["-c", "command -v sha256sum"])
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !has_sha256sum {
+            env.executable("sha256sum", "#!/bin/sh\nexec shasum -a 256 \"$@\"\n");
+        }
         let root = env.root.join("root/.local/state/gpu-run/job-1");
         let jobdir = env.root.join("workspace/gpu-run-job-1");
         Instance { env, root, jobdir }

@@ -66,6 +66,8 @@ pub(crate) struct Start<'a> {
     pub(crate) local: &'a Path,
     pub(crate) paths: &'a (String, String),
     pub(crate) mode: crate::vast::Mode,
+    /// When each launch phase was reached so far.
+    pub(crate) timings: crate::run::timings::Timings,
 }
 
 pub(crate) fn jobs_dir(env: &Env) -> PathBuf {
@@ -197,6 +199,7 @@ pub(crate) fn save_started(ctx: &Ctx, start: Start) -> Result<()> {
         job: Job::Booting,
         instance_state: Instance::Up,
         collection: Outputs::Pending,
+        timings: start.timings,
     };
     if !valid_id(&record.job_id) {
         return Err(Error::msg(format!("Unusable job ID {}.", record.job_id)));
@@ -299,9 +302,16 @@ fn query_status(ctx: &Ctx, backend: &VastBackend, record: &Record) -> Result<Sta
             exit: None,
             timed: false,
             size: 0,
+            times: Default::default(),
         });
     }
-    parse_status(&out.stdout).ok_or_else(|| Error::msg("Job status response was not understood."))
+    let mut status = parse_status(&out.stdout)
+        .ok_or_else(|| Error::msg("Job status response was not understood."))?;
+    // Once the command finished the instance has nothing more to report.
+    if !record.timings.finished() {
+        status.times = crate::run::remote_timings(ctx, backend, &record.root, &record.job_id);
+    }
+    Ok(status)
 }
 
 /// A provider status the instance will not leave by itself.
@@ -329,6 +339,7 @@ fn apply(record: &mut Record, seen: &Seen, now: i64) -> bool {
                 Job::Running
             };
             record.job = record.job.later(job);
+            record.timings.merge(&status.times);
         }
         Seen::Down(provider) => {
             if stopped(provider) {
@@ -750,6 +761,7 @@ pub fn outputs(ctx: &Ctx, id: &str) -> Result<()> {
         paths: Some(paths.clone()),
         rate: record.rate,
         created_at: record.created_at,
+        timings: std::cell::RefCell::new(record.timings.clone()),
     };
     let phase = Phase::start(ctx, "download");
     let owned = Owned {

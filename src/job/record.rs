@@ -164,6 +164,9 @@ pub(crate) struct Record {
     pub(crate) job: Job,
     pub(crate) instance_state: Instance,
     pub(crate) collection: Outputs,
+    /// When each launch phase was reached, as far as known. Optional in
+    /// every version: a record without it has no timings.
+    pub(crate) timings: crate::run::timings::Timings,
 }
 
 impl Record {
@@ -221,6 +224,7 @@ impl Record {
         self.job = self.job.later(stored.job);
         self.instance_state = self.instance_state.later(stored.instance_state);
         self.collection = self.collection.max(stored.collection);
+        self.timings.merge(&stored.timings);
     }
 
     pub(crate) fn deadline(&self) -> crate::error::Result<Timestamp> {
@@ -289,6 +293,7 @@ impl Record {
         );
         d.insert("ended_at", self.ended_at().map_or(Value::Null, Value::Int));
         d.insert("outputs_collected", Value::Bool(self.collected()));
+        d.insert("timings", self.timings.to_record());
         Value::Dict(d)
     }
 
@@ -401,6 +406,7 @@ impl Record {
             job,
             instance_state,
             collection,
+            timings: crate::run::timings::Timings::from_record(d.get("timings")),
         };
         (valid_id(&record.job_id) && rate.is_finite() && rate >= 0.0).then_some(record)
     }
@@ -454,6 +460,7 @@ impl Record {
             Value::List(self.command.iter().map(Value::str).collect()),
         );
         self.insert_source(&mut d);
+        d.insert("timings", self.timings.to_value());
         d
     }
 }

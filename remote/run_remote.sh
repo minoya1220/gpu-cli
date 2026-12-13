@@ -19,6 +19,11 @@ publish() {
     mv -f "$ROOT/status.tmp" "$ROOT/status"
 }
 
+# Append a launch phase mark (`times`): its name and epoch seconds.
+mark() {
+    printf '%s %s\n' "$1" "${2:-$(date +%s)}" >>"$ROOT/times"
+}
+
 # Status calls renew this while the supervisor reads it; a truncating write
 # would let the supervisor read an empty heartbeat and expire at once.
 heartbeat() {
@@ -57,6 +62,7 @@ supervise() {
         sleep 1 & wait $! || true
     done
     wait "$child" || rc=$?
+    if grep -q '^command_started ' "$ROOT/times" 2>/dev/null; then mark command_finished; fi
     # Best effort flush at job end, before publishing completion. A preemption
     # can bypass this; only the last durable checkpoint is recoverable.
     if [ -f "$ROOT/outputs-hook.sh" ]; then
@@ -121,6 +127,8 @@ task() {
             sleep 1
         done
     fi
+    # The boot setup finished when it created .works.
+    mark setup_ready "$(stat -c %Y "$HOME/.works" 2>/dev/null || date +%s)"
     if [ -n "$SETUP" ]; then
         ( forwarded "$FORWARDED" "$SETUP" ) || exit $?
     fi
@@ -128,6 +136,7 @@ task() {
         export VIRTUAL_ENV="$PWD/.venv" PATH="$PWD/.venv/bin:$PATH"
     fi
     printf 'job\n' >"$ROOT/phase"
+    mark command_started
     # exec preserves the job PID; the supervisor's token remains in the
     # enclosing task's argv until the command starts. Keep this shell as leader.
     # Expand environment variables in the forwarded child, not this shell.
@@ -178,6 +187,11 @@ main() {
                 return 0
             fi
             printf '%s\t%s\t%s\t%s\n' "$phase" "$rc" "$timed" "$count"
+            ;;
+        times)
+            [ -d "$ROOT" ] || exit 1
+            cat "$ROOT/times" 2>/dev/null
+            return 0
             ;;
         stop)
             IFS=$'\t' read -r phase rc timed <"$ROOT/status" || exit 1

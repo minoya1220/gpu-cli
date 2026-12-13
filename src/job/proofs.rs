@@ -76,6 +76,7 @@ fn any_record() -> Record {
         } else {
             Outputs::Pending
         },
+        timings: Default::default(),
     }
 }
 

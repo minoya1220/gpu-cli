@@ -7,6 +7,7 @@ use crate::error::{Error, ExitCode, Result};
 use crate::process::Cmd;
 use crate::provider::Provider;
 use crate::pyjson::{Dict, Value};
+use crate::run::timings::{epoch, Mark};
 use crate::run::{RunBackend, RunPlan, DOWNLOAD_RESERVE, READINESS_TIMEOUT};
 use crate::vast::offers::offer_price;
 use crate::vast::startup::VM_TOOL_PATH;
@@ -36,6 +37,8 @@ pub(crate) struct VastBackend {
     alias: String,
     offer: Option<Dict>,
     mode: Mode,
+    /// When `launch` first reached SSH and armed the expiry.
+    marks: Vec<(Mark, f64)>,
 }
 
 impl VastBackend {
@@ -115,6 +118,7 @@ impl VastBackend {
             alias: String::new(),
             offer: Some(offer),
             mode,
+            marks: Vec::new(),
         }
     }
 
@@ -125,6 +129,7 @@ impl VastBackend {
             alias: alias.into(),
             offer: None,
             mode,
+            marks: Vec::new(),
         }
     }
 
@@ -229,7 +234,10 @@ impl RunBackend for VastBackend {
             &hint,
             crate::vast::instance::HostKeys::Booting,
         )?;
+        self.marks
+            .push((Mark::SshReachable, epoch(ctx.clock.now())));
         crate::vast::expiry::manage_expiry(ctx, &alias, &id, "arm", Some(deadline))?;
+        self.marks.push((Mark::ExpiryArmed, epoch(ctx.clock.now())));
         self.alias = alias;
         ctx.result("expiry_armed", Value::Bool(true));
         if self.mode == Mode::Vm {
@@ -275,6 +283,10 @@ impl RunBackend for VastBackend {
 
     fn wait_for_startup(&self) -> bool {
         true
+    }
+
+    fn launch_marks(&self) -> Vec<(Mark, f64)> {
+        self.marks.clone()
     }
 
     fn readiness_timeout(&self) -> f64 {

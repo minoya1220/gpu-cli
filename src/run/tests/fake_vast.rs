@@ -54,6 +54,8 @@ pub(crate) struct State {
     /// Seconds on the fake clock when each instance was created and destroyed.
     pub(crate) created_at: BTreeMap<i64, f64>,
     pub(crate) destroyed_at: BTreeMap<i64, f64>,
+    /// Epoch seconds when each instance received the start request.
+    pub(crate) started_epoch: BTreeMap<i64, i64>,
     /// How often each instance was listed.
     pub(crate) listed: BTreeMap<i64, usize>,
 }
@@ -240,6 +242,8 @@ impl Fake {
                     if matches!(&cmd.stdin, Input::Text(t) if t.contains("GPU_RUN_SOURCE=")) {
                         assert!(!state.started.contains(&id), "started twice on {id}");
                         state.started.push(id);
+                        let now = crate::run::timings::epoch(time.now()).round() as i64;
+                        state.started_epoch.insert(id, now);
                         return testing::ok("started\n");
                     }
                     if remote.contains(" status ") {
@@ -248,6 +252,15 @@ impl Fake {
                     }
                     if remote.contains(" stop ") {
                         return testing::ok("");
+                    }
+                    if remote.contains(" times ") {
+                        // Setup finished and the command started when the start
+                        // request arrived; it ended by the time anyone asks.
+                        let start = state.started_epoch.get(&id).copied().unwrap_or_default();
+                        let end = crate::run::timings::epoch(time.now()).round() as i64;
+                        return testing::ok(&format!(
+                            "setup_ready {start}\ncommand_started {start}\ncommand_finished {end}\n"
+                        ));
                     }
                     if remote.starts_with("dd ") {
                         std::fs::write(cmd.stdout_file.as_ref().unwrap(), b"hello world\n")

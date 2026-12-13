@@ -23,9 +23,11 @@ pub(crate) mod retry;
 pub(crate) mod stage;
 #[cfg(test)]
 mod tests;
+pub(crate) mod timings;
 
 use retry::Attempt;
 pub(crate) use stage::Stage;
+use timings::{epoch, Mark, Timings};
 
 pub const REMOTE_SOURCE: &str = include_str!("../remote/run_remote.sh");
 pub(crate) const DOWNLOAD_RESERVE: i64 = 600;
@@ -174,6 +176,10 @@ pub(crate) trait RunBackend {
         None
     }
     fn wait_for_startup(&self) -> bool;
+    /// When `launch` reached SSH and armed the expiry, for the timings.
+    fn launch_marks(&self) -> Vec<(Mark, f64)> {
+        Vec::new()
+    }
     /// The default `--timeout`: how long a new instance may take to answer.
     fn readiness_timeout(&self) -> f64 {
         READINESS_TIMEOUT
@@ -581,6 +587,7 @@ impl Launch<'_> {
             paths: None,
             rate: quote.rate,
             created_at: 0,
+            timings: Default::default(),
         };
         let mut outcome = execute(
             phase,
@@ -617,12 +624,14 @@ impl Launch<'_> {
                         local: &session.local,
                         paths,
                         mode: job.mode,
+                        timings: session.timings.borrow().clone(),
                     },
                 ),
                 None => Err(Error::msg("Job start left no remote paths.")),
             };
             if outcome.is_ok() {
                 attempt.job_id = Some(session.run_id.clone());
+                report_timings(ctx, &session);
                 ctx.set_interrupt_notice(None);
                 phase.set("started");
                 return Ok(());
@@ -721,6 +730,28 @@ fn reset_attempt_results(ctx: &Ctx) {
     ] {
         ctx.remove_result(key);
     }
+    ctx.result("timings", Value::Null);
+}
+
+/// The run's `timings` result field.
+fn report_timings(ctx: &Ctx, session: &Session) {
+    ctx.result("timings", session.timings.borrow().to_value());
+}
+
+/// The marks the instance recorded for the job: when its boot setup was
+/// ready and when the command started and finished. Best effort: an
+/// instance that does not answer, or a runner from before the marks
+/// existed, reports none.
+pub(crate) fn remote_timings(
+    ctx: &Ctx,
+    backend: &dyn RunBackend,
+    root: &str,
+    token: &str,
+) -> Timings {
+    match ctx.run(&backend.remote(&control(root, token, "times"), 10.0)) {
+        Ok(out) if out.code == 0 => Timings::remote(&out.stdout),
+        _ => Timings::default(),
+    }
 }
 
 /// Everything `gpu run` checks and builds locally before choosing hardware.
@@ -759,6 +790,8 @@ pub(crate) struct Session {
     pub(crate) rate: f64,
     /// When the instance was created, as the clock read it.
     pub(crate) created_at: i64,
+    /// When each launch phase was reached.
+    pub(crate) timings: std::cell::RefCell<Timings>,
 }
 
 /// A created instance's run, as the phases after the job see it.
@@ -978,6 +1011,7 @@ fn report_plan(ctx: &Ctx, flags: &RunFlags, job: &Prepared) {
         "log_path",
         "log_tail",
         "downloaded_bytes",
+        "timings",
     ] {
         ctx.result(key, Value::Null);
     }
@@ -1162,11 +1196,19 @@ fn execute(
     let backend_key = backend.provider().key();
     let mut reservation = crate::spend::reserve(ctx, session.ledger)?;
     session.stage.request()?;
+    session
+        .timings
+        .borrow_mut()
+        .requested(epoch(ctx.clock.now()));
+    let timings = &session.timings;
     let launched = backend.launch(ctx, request, job.deadline, timeout, &mut |id, named| {
         // Record ownership before any local I/O can fail. Launch readiness
         // failures must still reach provider-state-verified destruction.
         session.stage.created(id)?;
         session.created_at = ctx.clock.now().as_second();
+        timings
+            .borrow_mut()
+            .mark(Mark::Created, epoch(ctx.clock.now()));
         crate::spend::claim_best_effort(
             ctx,
             reservation.take(),
@@ -1186,6 +1228,9 @@ fn execute(
         );
         session.stage.booting()
     });
+    for (mark, at) in backend.launch_marks() {
+        session.timings.borrow_mut().mark(mark, at);
+    }
     let id = match launched {
         Err(error) if error.is_rejection() && session.stage.id().is_none() => {
             crate::spend::release_best_effort(ctx, reservation.take());
@@ -1216,6 +1261,10 @@ fn execute(
         1,
         "Upload failed; instance will be destroyed.",
     )?;
+    session
+        .timings
+        .borrow_mut()
+        .mark(Mark::UploadDone, epoch(ctx.clock.now()));
     ctx.check_cancelled()?;
     let mut config = format!("FORWARDED={}\n", shell_quote(&job.env));
     for (key, value) in [
@@ -1339,7 +1388,16 @@ fn settle(owned: &Owned, mut outcome: Result<()>, started: f64) -> (Result<()>, 
         } else if recover(owned, paths, &mut outcome) {
             failure_phase = Value::str("download");
         }
+        if ctx.interrupts() < 2 {
+            session.timings.borrow_mut().merge(&remote_timings(
+                ctx,
+                backend,
+                &paths.0,
+                &session.run_id,
+            ));
+        }
     }
+    report_timings(ctx, session);
     phase.set("cleanup");
     let cleaned = backend.destroy(ctx, id);
     let mut billed_seconds = None;
@@ -1522,6 +1580,8 @@ pub(crate) struct Status {
     pub(crate) exit: Option<i32>,
     pub(crate) timed: bool,
     pub(crate) size: u64,
+    /// The marks the instance recorded, when they were asked for.
+    pub(crate) times: Timings,
 }
 pub(crate) fn parse_status(text: &str) -> Option<Status> {
     let fields: Vec<_> = text.trim().split('\t').collect();
@@ -1537,6 +1597,7 @@ pub(crate) fn parse_status(text: &str) -> Option<Status> {
         },
         timed: fields[2] == "1",
         size: fields[3].parse().ok()?,
+        times: Timings::default(),
     })
 }
 

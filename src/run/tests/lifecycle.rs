@@ -185,6 +185,9 @@ fn flow_with_statuses(
                     }
                     return testing::ok("started\n");
                 }
+                if remote.contains(" times ") {
+                    return testing::ok("");
+                }
                 if remote.contains(" status ") {
                     let mut n = status_calls.lock().unwrap();
                     *n += 1;

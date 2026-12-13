@@ -696,7 +696,7 @@ JOB_FIELDS = (
     "job_id", "state", "exit_code", "timed_out", "elapsed_seconds", "cost_usd", "price_per_hour",
     "gpu", "mode", "id", "owner", "expires_at", "outputs_collected", "destroyed", "destroy_pending", "command",
     "source_repo", "source_ref", "source_commit", "provider_status", "stale", "warning",
-    "log_bytes", "retained_until",
+    "log_bytes", "retained_until", "timings",
 )
 
 

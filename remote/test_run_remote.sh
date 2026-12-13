@@ -88,6 +88,31 @@ check test "$(printf '%s' "$status" | cut -f2)" = 0
 check test "$(cat "$TMP/state/nogate/log")" = $'setup\nran'
 passed=$((passed+1))
 
+# The runner records when boot setup was ready and when the command started
+# and finished, in order; `times` prints them.
+launch timed 'sleep 1; echo ran' '' 60 '' 0 0
+status=$(wait_done timed)
+check test "$(printf '%s' "$status" | cut -f2)" = 0
+times=$(env GPU_RUN_LIBRARY=0 bash "$SOURCE" times "$TMP/state/timed" timed)
+check test "$(printf '%s\n' "$times" | cut -d' ' -f1 | tr '\n' ' ')" = 'setup_ready command_started command_finished '
+ready=$(printf '%s\n' "$times" | sed -n 's/^setup_ready //p')
+started=$(printf '%s\n' "$times" | sed -n 's/^command_started //p')
+finished=$(printf '%s\n' "$times" | sed -n 's/^command_finished //p')
+check test "$ready" -le "$started"
+check test "$started" -lt "$finished"
+passed=$((passed+1))
+
+# A setup that fails never starts the command, so it has no command marks.
+launch setupfails 'echo ran' 'exit 4' 60 '' 0 0
+status=$(wait_done setupfails)
+check test "$(printf '%s' "$status" | cut -f2)" = 4
+check test "$(env GPU_RUN_LIBRARY=0 bash "$SOURCE" times "$TMP/state/setupfails" setupfails | cut -d' ' -f1)" = setup_ready
+# A job that does not exist has no times.
+if env GPU_RUN_LIBRARY=0 bash "$SOURCE" times "$TMP/state/missing" missing; then
+    echo 'times of a missing job succeeded' >&2; exit 1
+fi
+passed=$((passed+1))
+
 # A VM job's start prelude extends PATH for setup and the job's command
 # (Vast VMs install Nsight Compute outside the default PATH).
 # shellcheck disable=SC2016

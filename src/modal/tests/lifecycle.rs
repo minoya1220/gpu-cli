@@ -124,6 +124,9 @@ fn shared_run_flow_over_modal_exec() {
                         }
                         return testing::ok("started\n");
                     }
+                    if remote.contains(" times ") {
+                        return testing::ok("");
+                    }
                     if remote.contains(" status ") {
                         if matches!(end, End::Lost) {
                             return testing::status(255);

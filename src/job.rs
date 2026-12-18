@@ -309,37 +309,59 @@ fn stopped(provider: &str) -> bool {
     matches!(provider, "stopped" | "exited")
 }
 
+/// What an observation says about the record's fields, without the
+/// connection it came with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Observed {
+    /// The supervisor answered with this state.
+    Job(Job),
+    /// The instance exists but stopped or exited by itself.
+    Stopped,
+    /// The instance no longer exists.
+    Gone,
+    /// Nothing that changes the record.
+    Nothing,
+}
+
+fn observed(seen: &Seen) -> Observed {
+    match seen {
+        Seen::Live(_, status) => Observed::Job(if status.phase == "lost" {
+            Job::SupervisorLost
+        } else if let Some(code) = status.exit {
+            Job::Exited(Exit {
+                code,
+                timed_out: status.timed,
+            })
+        } else if status.phase == "setup" {
+            Job::Booting
+        } else {
+            Job::Running
+        }),
+        Seen::Down(provider) if stopped(provider) => Observed::Stopped,
+        Seen::Gone => Observed::Gone,
+        Seen::Down(_) | Seen::Unreachable(_) => Observed::Nothing,
+    }
+}
+
 /// Fold an observation into the record. True when the record changed.
 /// Each field only moves forward, so an observation can never undo an exit,
 /// a cancel or a destroy.
 fn apply(record: &mut Record, seen: &Seen, now: i64) -> bool {
+    fold(record, observed(seen), now)
+}
+
+fn fold(record: &mut Record, observed: Observed, now: i64) -> bool {
     let before = record.clone();
-    match seen {
-        Seen::Live(_, status) => {
-            let job = if status.phase == "lost" {
-                Job::SupervisorLost
-            } else if let Some(code) = status.exit {
-                Job::Exited(Exit {
-                    code,
-                    timed_out: status.timed,
-                })
-            } else if status.phase == "setup" {
-                Job::Booting
-            } else {
-                Job::Running
-            };
-            record.job = record.job.later(job);
+    match observed {
+        Observed::Job(job) => record.job = record.job.later(job),
+        Observed::Stopped => {
+            record.instance_state = record.instance_state.later(Instance::Stopped);
         }
-        Seen::Down(provider) => {
-            if stopped(provider) {
-                record.instance_state = record.instance_state.later(Instance::Stopped);
-            }
-        }
-        Seen::Gone => {
+        Observed::Gone => {
             let at = now.min(record.expires_at);
             record.instance_state = record.instance_state.later(Instance::Gone { at });
         }
-        Seen::Unreachable(_) => {}
+        Observed::Nothing => {}
     }
     *record != before
 }
@@ -367,6 +389,25 @@ fn refresh_from(
         }
     }
     Ok(seen)
+}
+
+/// Record an instance kept with `--linger` as gone once the instance list
+/// no longer has it, and settle its spend, without connecting to it.
+fn gone_from_list(ctx: &Ctx, record: &mut Record, live: &Result<Vec<Dict>>) -> Result<()> {
+    let Ok(live) = live else {
+        return Ok(());
+    };
+    let gone = match vast::find_instance(live, &record.instance) {
+        None => true,
+        Some(instance) => {
+            instance.get("actual_status").and_then(Value::as_str) == Some("destroyed")
+        }
+    };
+    if gone && fold(record, Observed::Gone, ctx.clock.now().as_second()) {
+        save(ctx, record)?;
+        settle(ctx, record);
+    }
+    Ok(())
 }
 
 /// Replace a destroyed job's spend estimate with its rate times the time
@@ -874,7 +915,7 @@ pub fn ls(ctx: &Ctx, owner: Option<&str>) -> Result<()> {
     let mut providers = Vec::with_capacity(found.len());
     let live = found
         .iter()
-        .any(|r| !r.done() && !r.collected() && r.instance_state != Instance::Destroying)
+        .any(|r| !r.done() && r.instance_state != Instance::Destroying)
         .then(|| listed(ctx));
     for record in &mut found {
         let mut provider = None;
@@ -884,11 +925,17 @@ pub fn ls(ctx: &Ctx, owner: Option<&str>) -> Result<()> {
                 still_billing += 1;
                 ctx.eprintln(&ctx.safe_diagnostic(error.text()))?;
             }
-        } else if let (Some(live), false, false) = (&live, record.done(), record.collected()) {
-            match refresh_from(ctx, record, live, REFRESH_CONNECT_TIMEOUT)? {
-                Seen::Unreachable(_) => unreachable += 1,
-                Seen::Down(status) => provider = Some(status),
-                _ => {}
+        } else if let (Some(live), false) = (&live, record.done()) {
+            if record.collected() {
+                // Outputs are local and the instance lingers: the list alone
+                // says whether it is gone, with no connection to it.
+                gone_from_list(ctx, record, live)?;
+            } else {
+                match refresh_from(ctx, record, live, REFRESH_CONNECT_TIMEOUT)? {
+                    Seen::Unreachable(_) => unreachable += 1,
+                    Seen::Down(status) => provider = Some(status),
+                    _ => {}
+                }
             }
         }
         providers.push(provider);

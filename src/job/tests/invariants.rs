@@ -345,3 +345,70 @@ fn a_live_record_reports_billing_only_until_its_deadline() {
     r.instance_state = Instance::Gone { at: 99_000 };
     assert_eq!(r.elapsed(99_999), 7_200);
 }
+
+/// INV-B and INV-L1 for `--linger`: a collected job whose instance was kept
+/// is refreshed by `gpu job ls` from the instance list alone, so once its
+/// instance is gone the record says so and its spend is settled.
+#[test]
+fn a_lingering_instance_found_gone_by_ls_is_recorded_and_settled() {
+    let env = TestEnv::new();
+    let runner = FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
+        ["vastai", "show", "instances", ..] => ok("[]"),
+        _ => Err(crate::process::RunError::TimedOut),
+    });
+    let ctx = env.ctx().runner(&runner).build();
+    let now = ctx.clock.now().as_second();
+    let path = crate::spend::ledger_path(&ctx.env);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{"launches":[{{"key":"vast:123","at":{},"usd":2.0}}]}}"#,
+            now - 3600
+        ),
+    )
+    .unwrap();
+    let mut r = record();
+    r.created_at = now - 3600;
+    r.expires_at = now + 7200;
+    r.linger = 600;
+    r.job = Job::Exited(Exit {
+        code: 0,
+        timed_out: false,
+    });
+    r.collection = Outputs::Collected;
+    save(&ctx, &mut r).unwrap();
+    ls(&ctx, None).unwrap();
+    let saved = load(&ctx, &r.job_id).unwrap();
+    assert!(saved.done(), "{saved:?}");
+    assert_eq!(saved.state(), SUCCEEDED);
+    let total = crate::spend::window_total(&ctx).unwrap();
+    assert!((total - 0.36).abs() < 0.01, "{total}");
+}
+
+/// The same refresh never connects to a lingering instance that is still
+/// listed: its job is over and its outputs are local, so `ls` stays fast and
+/// the record keeps its state.
+#[test]
+fn ls_does_not_connect_to_a_lingering_instance_that_is_still_up() {
+    let env = TestEnv::new();
+    let runner = FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
+        ["vastai", "show", "instances", ..] => ok(r#"[{"id":123,"actual_status":"running"}]"#),
+        _ => Err(crate::process::RunError::TimedOut),
+    });
+    let ctx = env.ctx().runner(&runner).build();
+    let mut r = record();
+    r.linger = 600;
+    r.job = Job::Exited(Exit {
+        code: 0,
+        timed_out: false,
+    });
+    r.collection = Outputs::Collected;
+    save(&ctx, &mut r).unwrap();
+    ls(&ctx, None).unwrap();
+    assert_eq!(load(&ctx, &r.job_id).unwrap(), r);
+    for call in runner.calls() {
+        let argv = strs(&call.argv);
+        assert!(argv.starts_with(&["vastai", "show"]), "{argv:?}");
+    }
+}

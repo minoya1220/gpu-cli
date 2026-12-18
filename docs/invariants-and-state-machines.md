@@ -19,6 +19,15 @@ launch typestate are left as they were, to do when that code next changes.
 The third round (automatic retries before the job starts) made the launch
 typestate explicit; see [Launch lifecycle](#launch-lifecycle-srcrunstagers-srcrunrs-srcvastrunrs).
 
+The fourth round checked the launch, retry and expiry state machines and the
+job record with Kani and model-based property tests. It found that a job
+could be billed past its deadline in two ways and that `gpu job ls` never
+looked at a lingering instance again; one commit fixes each, with a test
+([INV-B](#inv-b-billed-time-never-passes-the-deadline),
+[INV-LS](#inv-ls-gpu-job-ls-notices-a-lingering-instance-is-gone)). The new
+proofs and properties are listed under
+[Fourth round](#fourth-round-launch-retry-record-and-expiry).
+
 Where a section describes the code before its fix, its line numbers are as
 of PR 36.
 
@@ -28,9 +37,10 @@ of PR 36.
 2. [Invariant tally](#invariant-tally)
 3. [State machines](#state-machines)
 4. [Invariants, one by one](#invariants-one-by-one)
-5. [Other observations](#other-observations)
-6. [One coherent implementation PR](#one-coherent-implementation-pr)
-7. [How to run everything](#how-to-run-everything)
+5. [Fourth round: launch, retry, record and expiry](#fourth-round-launch-retry-record-and-expiry)
+6. [Other observations](#other-observations)
+7. [One coherent implementation PR](#one-coherent-implementation-pr)
+8. [How to run everything](#how-to-run-everything)
 
 ## Findings ranked by consequence
 
@@ -51,7 +61,9 @@ misleading state, then the rest.
 | 9 | [Expiry before boot](#inv-e-every-rented-instance-has-an-armed-expiry-or-is-destroyed) From the create request until the container's onstart script runs, only the CLI process stands between an instance and an unbounded rental. | If the CLI dies while Vast is still pulling the image, nothing arms or enforces the deadline until the container starts. | Not well defined (gap argued from code) |
 | 10 | [INV-S1](#inv-s1-a-secret-assignment-is-always-redacted) `redact_text` leaves the credential after `Authorization: Basic`, and the rest of a quoted value with a space in it. | A secret in an error message or echoed Vast output can reach the terminal or the JSON envelope. | Fixed in `aa1195d` |
 | 11 | [INV-M5](#inv-m5-an-oauth-client-mid-login-is-never-pruned) When the OAuth client store is full, a new registration evicts the oldest client without tokens, including one in the middle of its login. | Open registration lets anyone make a real user's login fail. | Fixed in `a019ba2` |
-| 12 | [INV-9](#inv-9-elapsed-time-never-overflows) `Record::elapsed` subtracts without overflow checks; `apply` does the same with `expires_at - 60`. | A hand-edited or damaged record with extreme times panics `status` in debug builds and wraps in release. | Fixed in `67d1d0e` |
+| 12 | [INV-B](#inv-b-billed-time-never-passes-the-deadline) A destroy that is retried after the deadline (a destroy owed) recorded the instance gone at the retry's time, so the settled spend counted time past the deadline. `status` and `ls` also counted a live record's time up to now. | The ledger and `status` show spend that never happened; the daily cap then refuses launches against it. | Fixed in `5ec9dbd`, `f4cd46d` |
+| 13 | [INV-LS](#inv-ls-gpu-job-ls-notices-a-lingering-instance-is-gone) After `gpu job outputs --linger`, `gpu job ls` skips the record for good, so it never records the instance gone and never settles its spend. | The job's reservation is held for 24 hours and the record never reads ended. | Fixed in `29f5154` |
+| 14 | [INV-9](#inv-9-elapsed-time-never-overflows) `Record::elapsed` subtracts without overflow checks; `apply` does the same with `expires_at - 60`. | A hand-edited or damaged record with extreme times panics `status` in debug builds and wraps in release. | Fixed in `67d1d0e` |
 
 What the rental agent reported, checked against the code:
 
@@ -84,6 +96,9 @@ What the rental agent reported, checked against the code:
 |--------|-------|------------|
 | Proved | 4 | INV-ID (Kani), INV-G (Kani), INV-DC (from the code), INV-ENV (from the code) |
 | Held under random cases | 10 | INV-J1 (500), INV-J2 (500), INV-L1 (500), INV-P1 (1,000), INV-S1 one-token (2,000), INV-S2 (2,000), INV-M1 (1,000), INV-M6 read (1,000), INV-M6 inline (2,000), INV-M7 (64 gpu, 40 server) |
+| Proved in the fourth round | 5 | INV-T (Kani), INV-R (Kani), INV-F (Kani), INV-LB (Kani), INV-B after its fix (Kani) |
+| Held under random cases, fourth round | 5 | INV-J3 (256), INV-J4 (2,000), INV-X1 (32 × 150 replies), INV-X2 (64), INV-X3 (64) |
+| Fixed in the fourth round | 2 | INV-B (`5ec9dbd`, `f4cd46d`); INV-LS (`29f5154`) |
 | Fixed in the second round | 11 | INV-1, INV-2, INV-C, INV-9 (`67d1d0e`); INV-L2 (`d7179a7`); INV-O1 (`cddbe81`); INV-S1 (`aa1195d`); INV-M2, INV-M3, INV-M4, INV-M5 (`a019ba2`) |
 | Broken | 0 | |
 | Not well defined | 3 | INV-E (expiry), INV-SEC (printed output), INV-SUM (ledger total) |
@@ -802,6 +817,77 @@ Counterexample, `test_a_client_mid_login_survives_other_registrations`
 100 more clients register; the code exchange then fails with
 `401 invalid_client`.
 
+## Fourth round: launch, retry, record and expiry
+
+Kani harnesses run with `cargo kani --lib -Z stubbing`; all 11 verify. The
+stage harnesses stub `Stage::illegal`, whose `format!` makes CBMC run out of
+memory; the stub changes only the error's text. Times are from one run in a
+cloud sandbox.
+
+| Harness | Property | Time |
+|---------|----------|------|
+| `run::proofs::a_transition_moves_one_stage_forward_or_changes_nothing` | INV-T: from any stage, any transition call either moves exactly one stage forward, keeps the instance ID once known and agrees with `started()`, `id()` and `name()`, or fails and leaves the stage as it was | 13 s |
+| `run::proofs::started_needs_every_stage_in_order` | INV-T: over any five transition calls from `Searching`, the stage's rank equals the number that succeeded, so `Started` needs all five, in order | 42 s |
+| `run::proofs::only_host_failures_between_create_and_start_are_retried` | INV-R: over every stage and every error kind (all 12 exit codes, provider, timeout, usage, remote, Ctrl-C, cancel), a retry happens only at `Booting` or `Uploading`, never for a rejection, provider error, Ctrl-C or usage error | 5 s |
+| `job::proofs::an_observation_only_moves_fields_forward` | INV-F: any observation (job state, stopped, gone, nothing) applied to any record moves the job and instance fields forward or leaves them, leaves the collection alone, reports a change exactly when there was one, and never ends an unended record after its deadline | 5 s |
+| `job::proofs::the_label_agrees_with_the_fields` | INV-LB: the printed label is `destroying` exactly when a destroy is owed, `cancelled` only for a cancelled job, `succeeded` or `failed` only with an exit, and `booting` or `running` only while the instance is up and the job has not ended | 1 s |
+| `job::proofs::billed_time_stops_at_the_deadline` | INV-B: for any record, elapsed time is between 0 and the time from creation to deadline | under 1 s |
+
+The five earlier harnesses (`every_record_is_settled`, `merge_is_monotonic`,
+`elapsed_never_overflows`, `a_gone_instance_always_settles_the_record`,
+`valid_ids_stay_one_file_name`) still verify.
+
+Property tests, run with the rest of `cargo test`:
+
+- **INV-J3** (`src/job/tests/lifecycle.rs`, 256 cases): two copies of a job
+  command interleave loads, observations, cancels, collects, destroys and
+  saves through the real `save()` on one record file. The file always reads
+  back; job, instance and collection never move backwards; an exit is never
+  lost; `ended_at` is never after the deadline; elapsed never passes the
+  deadline; the label follows the fields.
+- **INV-J4** (same file, 2,000 cases): every record, with arbitrary text in
+  its string fields (quotes, control characters, any Unicode), reads back
+  equal from the text the CLI writes.
+- **INV-X1** (`src/tests/expiry_reply.rs`, Linux): over random Vast replies,
+  including duplicate keys and either spacing, `expiry_remote.sh` accepts a
+  destroy exactly when the JSON's last `success` is true, and
+  `expiry_guard.sh` accepts one only then.
+- **INV-X2** (`src/tests/expiry_tick.rs`, Linux): random sequences of
+  `tick`, `control cancel` and re-arming with another token against
+  `expiry_remote.sh` match a small model: the answer, the stored deadline and
+  token, and when a destroy is sent.
+- **INV-X3** (`src/tests/guard_worker.rs`, Linux): the boot guard's worker
+  loop, with time, sleep and destroy stubbed, matches a model over random
+  waits, cancels and replacement by a newer guard.
+
+### INV-B: billed time never passes the deadline
+
+**Fixed in `5ec9dbd` and `f4cd46d`.** The instance's own expiry destroys it at
+the deadline, so time past it is never billed. `destroy` now records the
+instance gone at the earlier of now and the deadline, and `Record::elapsed`
+stops at the deadline for a record that has not ended. Kani's
+`billed_time_stops_at_the_deadline` proves the bound for any record.
+
+Before the fix: **broken.** A destroy that failed and was retried later (a
+destroy owed) saved `Gone { at: now }`, and `settle` billed from creation to
+that time. A live, stopped or destroying record reported elapsed time and
+cost up to now. Tests `a_destroy_confirmed_after_the_deadline_bills_until_the_deadline`
+and `a_live_record_reports_billing_only_until_its_deadline` in
+`src/job/tests/invariants.rs` failed before the fix.
+
+### INV-LS: `gpu job ls` notices a lingering instance is gone
+
+**Fixed in `29f5154`.** For a record whose outputs are collected but whose
+instance was kept (`--linger`), `gpu job ls` now checks the instance list
+without connecting, records the instance gone at the earlier of now and the
+deadline once it is missing or destroyed, and settles the spend.
+
+Before the fix: **broken.** `ls` refreshed only records that were not
+collected, so a lingering record stayed `collected` with a live instance
+forever and its reservation stayed in the ledger for 24 hours. Tests
+`a_lingering_instance_found_gone_by_ls_is_recorded_and_settled` and
+`ls_does_not_connect_to_a_lingering_instance_that_is_still_up`.
+
 ## Other observations
 
 Low-consequence notes without a test:
@@ -819,6 +905,15 @@ Low-consequence notes without a test:
   invariant the code relies on.
 - The MCP ledger lock is a `threading.Lock`; two server processes sharing a
   data directory would race. The server is run as one process.
+- `accepted()` in `remote/expiry_remote.sh` also accepts text that is not
+  JSON, such as `{"success":true]`. Vast does not send that, and the guard's
+  stricter check would refuse it, so it was left as it is.
+- If a cancel of the deadline runs before the onstart line reaches the boot
+  guard, the guard's first boot arms the deadline again. The instance is
+  then destroyed at the deadline the user cancelled. It errs toward less
+  spend, so it was left as it is.
+- `merge` is not commutative when both copies hold different exits. One
+  instance runs one command, so two different exits cannot occur.
 - Owner-identifying text already committed: the git history's commit author
   name and email. `.DS_Store` at the repository root holds only the entry
   name `target`. docs/mcp.md's macOS example paths use a placeholder account
@@ -864,8 +959,8 @@ on its own. The launch typestate was done in the third round.
 ```sh
 # Rust: property and invariant tests run with the rest.
 cargo test --locked
-# Kani (needs cargo-kani); 5 harnesses.
-cargo kani --lib
+# Kani (needs cargo-kani); 11 harnesses.
+cargo kani --lib -Z stubbing
 # MCP: property and invariant tests run with the rest.
 uv run --locked --directory mcp pytest
 ```

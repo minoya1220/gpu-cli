@@ -22,9 +22,9 @@ against Vast, GitHub or a live server: every finding is shown by a local test.
 | SEC-4 | Medium, Low with the documented setup | `tools.py` | Any allowed caller can run any repository the server's git credentials reach | Fixed (opt-in list) |
 | SEC-5 | Low | `config.py` | Jobs and spend follow the GitHub login, not the ID | Not fixed |
 | SEC-6 | Low | `src/run.rs` | Output downloads have no size limit | Not fixed |
-| KIT-1 | Medium | PR 46 `kits.py` | Any request's sweep deletes a kit another request is still sending | Fixed in the PR 46 follow-up |
-| KIT-2 | Low | PR 46 `server.py` | HEAD and Range requests use up a single-use kit | Fixed in the PR 46 follow-up |
-| KIT-3 | Low | PR 46 `kits.py` | A kit whose record was never written is never removed | Fixed in the PR 46 follow-up |
+| KIT-1 | Medium | PR 46 `kits.py` | Any request's sweep deletes a kit another request is still sending | Fixed in #48 |
+| KIT-2 | Low | PR 46 `server.py` | HEAD and Range requests use up a single-use kit | Fixed in #48 |
+| KIT-3 | Low | PR 46 `kits.py` | A kit whose record was never written is never removed | Fixed in #48 |
 | KIT-4 | Info | PR 46 `boot.rs` | `curl --retry` cannot recover a broken transfer of a single-use kit | Not fixed (design) |
 
 ## SEC-1: a login can be finished by a browser that did not start it (Medium)

@@ -635,7 +635,9 @@ pub fn logs(ctx: &Ctx, id: &str, follow: bool, offset: u64) -> Result<()> {
 /// saved either way, so a failed destroy is never forgotten.
 fn destroy(ctx: &Ctx, record: &mut Record) -> Result<()> {
     let destroyed = VastBackend::resumed("", record.mode).destroy(ctx, &record.instance);
-    let now = ctx.clock.now().as_second();
+    // The instance's own expiry destroys it at the deadline, so a destroy
+    // confirmed later (a retry of one owed) stopped billing by then.
+    let now = ctx.clock.now().as_second().min(record.expires_at);
     record.instance_state = record.instance_state.later(match destroyed {
         Ok(()) => Instance::Gone { at: now },
         Err(_) => Instance::Destroying,

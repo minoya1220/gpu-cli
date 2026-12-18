@@ -299,3 +299,31 @@ fn a_job_found_gone_settles_its_spend() {
     let total = crate::spend::window_total(&ctx).unwrap();
     assert!((total - 0.36).abs() < 0.01, "{total}");
 }
+
+/// INV-B: a record never reports more billed time than from its creation to
+/// its deadline, where the instance's own expiry destroys it. A destroy
+/// that is confirmed only after the deadline (a retry of one owed) records
+/// billing as stopped at the deadline, as a refresh that finds the instance
+/// gone already does.
+#[test]
+fn a_destroy_confirmed_after_the_deadline_bills_until_the_deadline() {
+    let env = TestEnv::new();
+    let (runner, healed) = breaking_vast();
+    let ctx = env.ctx().runner(&runner).build();
+    let now = ctx.clock.now().as_second();
+    let mut r = record();
+    r.created_at = now - 10 * 3600;
+    r.expires_at = now - 9 * 3600;
+    r.job = Job::Exited(Exit {
+        code: 0,
+        timed_out: false,
+    });
+    r.collection = Outputs::Collected;
+    r.instance_state = Instance::Destroying;
+    save(&ctx, &mut r).unwrap();
+    healed.store(true, Relaxed);
+    ls(&ctx, None).unwrap();
+    let saved = load(&ctx, &r.job_id).unwrap();
+    assert_eq!(saved.ended_at(), Some(r.expires_at), "{saved:?}");
+    assert_eq!(saved.elapsed(now), 3600);
+}

@@ -9,11 +9,22 @@ GitHub tokens are used once to read the login and ID and are never stored.
 Issued tokens are random strings stored only as SHA-256 hashes, with the
 GitHub login and ID they were issued to. Every request re-checks the expiry
 and that the token's GitHub user is still in the config.
+
+A login must finish in the browser that started it: the /authorize response
+sets a cookie scoped to the GitHub callback (`LoginBinding`), and the callback
+refuses a state whose cookie is missing. Otherwise anyone could start a login
+for their own client and send the GitHub link to an allowed user, whose
+browser would finish it and hand the code to the starter's flow.
+
+A refresh token is single use. Its rotation keeps the login's family, and a
+used token's hash is kept until it would have expired: presenting it again
+means two parties hold the family, so the whole family is revoked.
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import html
 import json
 import os
@@ -21,7 +32,7 @@ import secrets
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 from starlette.requests import Request
@@ -49,6 +60,11 @@ GITHUB_USER = "https://api.github.com/user"
 CODE_SECONDS = 300
 PENDING_SECONDS = 600
 MAX_CLIENTS = 100
+# Logins sent to GitHub and not back yet: in memory, so bounded. One client
+# rarely has more than one under way; a full table drops the oldest.
+MAX_PENDING = 256
+MAX_PENDING_PER_CLIENT = 8
+LOGIN_COOKIE = "gpu_mcp_login_"
 CLIENT_GRACE_SECONDS = 3600
 SCOPE = "gpu"
 
@@ -68,7 +84,7 @@ class Store:
 
     def __init__(self, path: Path):
         self.path = path
-        self.data: dict[str, dict[str, Any]] = {"clients": {}, "access": {}, "refresh": {}}
+        self.data: dict[str, dict[str, Any]] = {"clients": {}, "access": {}, "refresh": {}, "used_refresh": {}}
         if path.exists():
             loaded = json.loads(path.read_text())
             for key in self.data:
@@ -76,7 +92,7 @@ class Store:
 
     def save(self) -> None:
         now = time.time()
-        for kind in ("access", "refresh"):
+        for kind in ("access", "refresh", "used_refresh"):
             self.data[kind] = {
                 k: v for k, v in self.data[kind].items() if v.get("expires_at", 0) > now
             }
@@ -96,7 +112,8 @@ class GitHubOAuthProvider:
         self.audit = audit
         self.http = http or httpx.AsyncClient(timeout=20)
         self.store = Store(config.data_dir / "oauth.json")
-        self.pending: dict[str, tuple[float, str, AuthorizationParams]] = {}
+        # state -> (expires_at, client_id, params, browser key)
+        self.pending: dict[str, tuple[float, str, AuthorizationParams, str]] = {}
         self.codes: dict[str, AuthorizationCode] = {}
 
     # Clients -------------------------------------------------------------
@@ -126,26 +143,37 @@ class GitHubOAuthProvider:
     def _prune_clients(self) -> None:
         """Forget clients that never got tokens, so open registration cannot fill the store.
 
-        A client with a live token, or in the middle of a login (sent to
-        GitHub, or holding a code not yet exchanged), is kept. One without is
-        dropped after CLIENT_GRACE_SECONDS, or oldest first when the store is
-        full.
+        A client with a live token is always kept. One in the middle of a
+        login (sent to GitHub, or holding a code not yet exchanged) is kept
+        too, unless the store is full: anyone can register and start logins,
+        so those clients alone must not be able to hold every slot. Idle
+        clients go first: after CLIENT_GRACE_SECONDS, or oldest first when the
+        store is full; then, if it is still full, mid-login clients oldest
+        first, with their logins.
         """
         now = time.time()
         self._expire()
-        live = {
+        tokens = {
             v.get("client_id")
             for kind in ("access", "refresh")
             for v in self.store.data[kind].values()
             if v.get("expires_at", 0) > now
         }
-        live |= {client_id for _, client_id, _ in self.pending.values()}
-        live |= {code.client_id for code in self.codes.values()}
+        busy = {pending[1] for pending in self.pending.values()} | {code.client_id for code in self.codes.values()}
         clients = self.store.data["clients"]
-        idle = sorted((c.get("registered_at", 0), cid) for cid, c in clients.items() if cid not in live)
+        idle = sorted((c.get("registered_at", 0), cid) for cid, c in clients.items()
+                      if cid not in tokens and cid not in busy)
         for registered_at, cid in idle:
             if registered_at < now - CLIENT_GRACE_SECONDS or len(clients) >= MAX_CLIENTS:
                 del clients[cid]
+        mid_login = sorted((c.get("registered_at", 0), cid) for cid, c in clients.items()
+                           if cid not in tokens and cid in busy)
+        for _, cid in mid_login:
+            if len(clients) < MAX_CLIENTS:
+                break
+            del clients[cid]
+            self.pending = {k: v for k, v in self.pending.items() if v[1] != cid}
+            self.codes = {k: v for k, v in self.codes.items() if v.client_id != cid}
 
     # Authorization -------------------------------------------------------
 
@@ -153,8 +181,9 @@ class GitHubOAuthProvider:
         if not self.config.redirect_allowed(str(params.redirect_uri)):
             raise AuthorizeError("invalid_request", "Redirect URI not allowed.")
         self._expire()
+        self._bound_pending(client.client_id)
         state = secrets.token_urlsafe(32)
-        self.pending[state] = (time.time() + PENDING_SECONDS, client.client_id, params)
+        self.pending[state] = (time.time() + PENDING_SECONDS, client.client_id, params, secrets.token_urlsafe(32))
         query = urlencode(
             {
                 "client_id": self.config.github_client_id,
@@ -165,6 +194,21 @@ class GitHubOAuthProvider:
         )
         return f"{GITHUB_AUTHORIZE}?{query}"
 
+    def _bound_pending(self, client_id: str) -> None:
+        """Make room for one more pending login: at most MAX_PENDING_PER_CLIENT
+        for this client and MAX_PENDING in all, dropping the oldest."""
+        mine = sorted((v[0], k) for k, v in self.pending.items() if v[1] == client_id)
+        for _, state in mine[:max(0, len(mine) - MAX_PENDING_PER_CLIENT + 1)]:
+            del self.pending[state]
+        every = sorted((v[0], k) for k, v in self.pending.items())
+        for _, state in every[:max(0, len(every) - MAX_PENDING + 1)]:
+            del self.pending[state]
+
+    def browser_key(self, state: str) -> str | None:
+        """The value the browser that started login `state` holds in its cookie."""
+        pending = self.pending.get(state)
+        return pending[3] if pending else None
+
     async def github_callback(self, request: Request) -> Response:
         """Finish the GitHub login, then send the browser back to the MCP client."""
         self._expire()
@@ -172,7 +216,12 @@ class GitHubOAuthProvider:
         pending = self.pending.pop(state, None)
         if pending is None:
             return _page(400, "This login link expired or was already used. Start again from Claude.")
-        _, client_id, params = pending
+        _, client_id, params, key = pending
+        held = request.cookies.get(login_cookie(state), "")
+        if not hmac.compare_digest(held.encode(), key.encode()):
+            self.audit.write(caller=None, tool="login", status="refused",
+                             error="login finished in a browser that did not start it")
+            return _page(403, "This login was started in another browser. Start again from Claude.")
         code = request.query_params.get("code")
         if not code:
             return _deny(params, "access_denied", "GitHub login was cancelled.")
@@ -199,7 +248,9 @@ class GitHubOAuthProvider:
         )
         self.audit.write(caller=login.lower(), tool="login", status="ok")
         target = construct_redirect_uri(str(params.redirect_uri), code=auth_code, state=params.state)
-        return RedirectResponse(target, status_code=302)
+        response = RedirectResponse(target, status_code=302)
+        response.delete_cookie(login_cookie(state), path="/github/callback")
+        return response
 
     async def _github_login(self, code: str) -> tuple[str, int]:
         reply = await self.http.post(
@@ -246,6 +297,13 @@ class GitHubOAuthProvider:
     # Tokens --------------------------------------------------------------
 
     async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str) -> RefreshToken | None:
+        used = self.store.data["used_refresh"].get(_hash(refresh_token))
+        if used and used.get("client_id") == client.client_id and used.get("expires_at", 0) > time.time():
+            # Replay of a rotated token: whoever refreshed first may be a thief.
+            self._revoke_family(used.get("family"))
+            self.audit.write(caller=used.get("subject"), tool="refresh", status="refused",
+                             error="refresh token used twice; its login was revoked")
+            return None
         raw = self.store.data["refresh"].get(_hash(refresh_token))
         if not raw or raw["client_id"] != client.client_id or raw["expires_at"] < time.time():
             return None
@@ -256,11 +314,15 @@ class GitHubOAuthProvider:
     async def exchange_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: RefreshToken, scopes: list[str]
     ) -> OAuthToken:
-        old = self.store.data["refresh"].pop(_hash(refresh_token.token), None)
+        key = _hash(refresh_token.token)
+        old = self.store.data["refresh"].pop(key, None)
         if old is None:
             raise TokenError("invalid_grant", "Refresh token already used.")
-        self._revoke_family(old.get("family"))
-        return self._issue(client.client_id, refresh_token.subject, refresh_token.resource, old.get("github_id"))
+        family = old.get("family")
+        self.store.data["used_refresh"][key] = {k: old.get(k) for k in ("client_id", "subject", "family", "expires_at")}
+        self._revoke_family(family)
+        return self._issue(client.client_id, refresh_token.subject, refresh_token.resource, old.get("github_id"),
+                           family)
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         raw = self.store.data["access"].get(_hash(token))
@@ -285,10 +347,10 @@ class GitHubOAuthProvider:
         raise TokenError("unsupported_grant_type", "Not supported.")
 
     def _issue(self, client_id: str, subject: str | None, resource: str | None,
-               github_id: int | None) -> OAuthToken:
+               github_id: int | None, family: str | None = None) -> OAuthToken:
         now = time.time()
         access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-        family = secrets.token_hex(8)
+        family = family or secrets.token_hex(8)
         common = {"client_id": client_id, "scopes": [SCOPE], "resource": resource, "subject": subject,
                   "github_id": github_id}
         self.store.data["access"][_hash(access)] = {
@@ -322,6 +384,46 @@ class GitHubOAuthProvider:
         now = time.time()
         self.pending = {k: v for k, v in self.pending.items() if v[0] > now}
         self.codes = {k: v for k, v in self.codes.items() if v.expires_at > now}
+
+
+def login_cookie(state: str) -> str:
+    """The cookie that ties login `state` to the browser that started it; one per
+    login, so two logins under way in one browser do not overwrite each other."""
+    return LOGIN_COOKIE + hashlib.sha256(state.encode()).hexdigest()[:16]
+
+
+class LoginBinding:
+    """ASGI middleware: on the /authorize redirect to GitHub, set the cookie
+    that the GitHub callback requires (see the module docstring).
+
+    The SDK builds that redirect from `authorize`'s return value, so the
+    cookie is added here, to the response of the browser that asked."""
+
+    def __init__(self, app, provider: GitHubOAuthProvider, secure: bool):
+        self.app = app
+        self.provider = provider
+        self.secure = secure
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("path") != "/authorize":
+            await self.app(scope, receive, send)
+            return
+
+        async def bind(message):
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                location = next((v.decode("latin-1") for k, v in headers if k.lower() == b"location"), "")
+                target = urlparse(location)
+                state = parse_qs(target.query).get("state", [""])[0]
+                key = self.provider.browser_key(state) if location.startswith(GITHUB_AUTHORIZE + "?") else None
+                if key:
+                    cookie = (f"{login_cookie(state)}={key}; Path=/github/callback; Max-Age={PENDING_SECONDS}; "
+                              f"HttpOnly; SameSite=Lax" + ("; Secure" if self.secure else ""))
+                    headers.append((b"set-cookie", cookie.encode("latin-1")))
+                    message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, bind)
 
 
 def _page(status: int, message: str) -> HTMLResponse:

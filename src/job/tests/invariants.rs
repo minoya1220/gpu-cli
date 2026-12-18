@@ -327,3 +327,21 @@ fn a_destroy_confirmed_after_the_deadline_bills_until_the_deadline() {
     assert_eq!(saved.ended_at(), Some(r.expires_at), "{saved:?}");
     assert_eq!(saved.elapsed(now), 3600);
 }
+
+/// INV-B for a record that is not gone yet: an instance that is up, stopped
+/// or owed a destroy bills until its deadline at most, so `status`, `ls`
+/// and the MCP server never report a cost that grows past it.
+#[test]
+fn a_live_record_reports_billing_only_until_its_deadline() {
+    for instance in [Instance::Up, Instance::Stopped, Instance::Destroying] {
+        let mut r = record();
+        r.instance_state = instance;
+        assert_eq!(r.elapsed(99_999), 7_200, "{instance:?}");
+        assert!((r.cost(99_999) - 0.72).abs() < 1e-9, "{instance:?}");
+    }
+    // A record saved by an earlier gpu with billing stopped after the
+    // deadline reads the same.
+    let mut r = record();
+    r.instance_state = Instance::Gone { at: 99_000 };
+    assert_eq!(r.elapsed(99_999), 7_200);
+}

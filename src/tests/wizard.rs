@@ -345,6 +345,8 @@ fn metadata_jobs_are_running_on_repository_and_reused_through_tpu_capacity() {
                     && counted_catalog.load(Ordering::SeqCst) == 1
             });
             // Gated work cannot complete, yet the first screen is drawn/usable.
+            // Digits quick-select only once the repository list has loaded.
+            keys.wait(|s| s.labels.contains(&"No repository".to_string()));
             if preset.is_none() {
                 keys.press_until("0", on("Mode"));
                 assert_eq!(price_state.state(), JobState::Running);

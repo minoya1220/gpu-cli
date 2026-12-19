@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import time
-from typing import Annotated, Any, Literal
+from collections.abc import Iterator
+from typing import Annotated, Any, BinaryIO, Literal
 from urllib.parse import urlparse
 
 import httpx
@@ -11,7 +13,7 @@ from pydantic import Field
 from starlette.applications import Starlette
 from starlette.background import BackgroundTask
 from starlette.requests import Request
-from starlette.responses import FileResponse, Response
+from starlette.responses import Response, StreamingResponse
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
@@ -42,6 +44,13 @@ POWER_MIN = ("Minimum GPU power limit in whole watts per GPU (Vast's gpu_max_pow
              "lists no power limit never matches a power bound.")
 POWER_MAX = ("Maximum GPU power limit in whole watts per GPU (Vast's gpu_max_power). An offer that "
              "lists no power limit never matches a power bound.")
+
+
+def _chunks(file: BinaryIO, size: int = 1 << 20) -> Iterator[bytes]:
+    """A kit's bytes, read from its open file, which is closed at the end."""
+    with file:
+        while chunk := file.read(size):
+            yield chunk
 
 
 def _caller() -> str:
@@ -83,14 +92,21 @@ def build(config: Config, http: httpx.AsyncClient | None = None) -> Starlette:
     async def job_kit(request: Request):
         # Unauthenticated on purpose: the instance has no OAuth token, and the
         # unguessable, single-use, expiring name is the credential.
+        if request.method != "GET":
+            # Starlette answers HEAD on a GET route; a HEAD must not use up the kit.
+            return Response(status_code=405, headers={"Allow": "GET", "Cache-Control": "no-store"})
         directory = kits.kit_dir(config)
         now = time.time()
         kits.sweep(directory, now)
-        path = kits.claim(directory, request.path_params["token"], now)
-        if path is None:
+        kit = kits.claim(directory, request.path_params["token"], now)
+        if kit is None:
             return Response(status_code=404, headers={"Cache-Control": "no-store"})
-        return FileResponse(path, media_type="application/gzip", headers={"Cache-Control": "no-store"},
-                            background=BackgroundTask(path.unlink, missing_ok=True))
+        # Sent whole from the open file: no Range, which would use up the kit
+        # without sending it.
+        size = os.fstat(kit.fileno()).st_size
+        return StreamingResponse(_chunks(kit), media_type="application/gzip",
+                                 headers={"Cache-Control": "no-store", "Content-Length": str(size)},
+                                 background=BackgroundTask(kit.close))
 
     @server.tool()
     async def search_offers(

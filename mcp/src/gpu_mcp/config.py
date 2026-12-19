@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import math
 import os
 import re
@@ -79,6 +80,8 @@ class Config:
     access_token_seconds: int = 3600
     refresh_token_seconds: int = 30 * 86400
     work_retention_days: int = 7
+    # Patterns a run_job source_repo must match, or None for any repository.
+    allowed_source_repos: tuple[str, ...] | None = None
     github_client_id: str = field(default="", repr=False)
     github_client_secret: str = field(default="", repr=False)
 
@@ -113,14 +116,32 @@ class Config:
             return True
         return bool(login) and login.lower() in self.allowed_github_users
 
+    def source_repo_allowed(self, repo: str) -> bool:
+        """Whether run_job may clone `repo`, as the caller wrote it.
+
+        The server clones with the local git credentials of whoever runs it,
+        so without a list every allowed caller can run, and so read, any
+        repository those credentials can see. Patterns are shell globs
+        (`*` matches any characters, `/` included), compared case-insensitively
+        with the repository exactly as written: list each form callers use,
+        such as `acme/*` and `https://github.com/acme/*`."""
+        if self.allowed_source_repos is None:
+            return True
+        return any(fnmatch.fnmatchcase(repo.lower(), p.lower()) for p in self.allowed_source_repos)
+
     def warnings(self) -> list[str]:
-        if not self.allowed_github_users:
-            return []
-        return [
-            "allowed_github_users lists GitHub usernames, which can be renamed and then taken by "
-            "another account. List numeric user IDs under allowed_github_ids instead "
-            "(gh api users/USERNAME --jq .id prints one)."
-        ]
+        warnings = []
+        if self.allowed_github_users:
+            warnings.append(
+                "allowed_github_users lists GitHub usernames, which can be renamed and then taken by "
+                "another account. List numeric user IDs under allowed_github_ids instead "
+                "(gh api users/USERNAME --jq .id prints one).")
+        if self.allowed_source_repos is None and len(self.allowed_github_users) + len(self.allowed_github_ids) > 1:
+            warnings.append(
+                "More than one GitHub user is allowed and allowed_source_repos is not set, so each of them "
+                "can run any repository the server's git credentials can read. List the repositories "
+                "under allowed_source_repos.")
+        return warnings
 
     def owner_label(self, login: str) -> str:
         """The gpu --owner label for a GitHub login (gpu allows 1-32 of [a-z0-9_-])."""
@@ -208,6 +229,10 @@ def from_dict(raw: dict, env: dict[str, str]) -> Config:
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise ConfigError("host must be a loopback address; put Tailscale Funnel in front for remote access.")
     owner_labels = {str(k).lower(): str(v) for k, v in raw.get("owner_labels", {}).items()}
+    source_repos = raw.get("allowed_source_repos")
+    if source_repos is not None and (
+            not isinstance(source_repos, list) or not all(isinstance(p, str) and p for p in source_repos)):
+        raise ConfigError("allowed_source_repos must be a list of repository patterns such as \"acme/*\".")
     return Config(
         public_url=public_url,
         allowed_github_users=frozenset(u.lower() for u in users),
@@ -224,6 +249,7 @@ def from_dict(raw: dict, env: dict[str, str]) -> Config:
         access_token_seconds=int(_number(raw, "access_token_seconds", 3600, int)),
         refresh_token_seconds=int(_number(raw, "refresh_token_seconds", 30 * 86400, int)),
         work_retention_days=int(_number(raw, "work_retention_days", 7, int)),
+        allowed_source_repos=None if source_repos is None else tuple(source_repos),
         github_client_id=client_id,
         github_client_secret=client_secret,
     )

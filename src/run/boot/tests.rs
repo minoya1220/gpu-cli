@@ -97,6 +97,10 @@ fn job(commit: &str) -> BootJob<'_> {
 /// `text` with the instance's /root and /workspace under the test root.
 fn localize(env: &TestEnv, text: &str) -> String {
     text.replace("/root/", &format!("{}/root/", env.root.display()))
+        .replace(
+            "HOME=/root\n",
+            &format!("HOME={}/root\n", env.root.display()),
+        )
         .replace("/workspace/", &format!("{}/workspace/", env.root.display()))
 }
 
@@ -205,17 +209,24 @@ impl Instance {
     }
 
     fn run(&self, kit: &Kit, commit: &str) -> std::process::Output {
+        self.run_with_home(kit, commit, Some(&self.env.home))
+    }
+
+    /// `run`, with HOME as given; onstart may run with none.
+    fn run_with_home(&self, kit: &Kit, commit: &str, home: Option<&Path>) -> std::process::Output {
         // A two-second guard wait instead of the real minute.
         let script = localize(&self.env, &job(commit).starter(kit))
             .replace(&format!("-gt {GUARD_WAIT_SECONDS} ]"), "-gt 2 ]");
-        Command::new("bash")
+        let mut command = Command::new("bash");
+        command
             .args(["-c", &script, "_"])
             .arg(self.env.root.join("guard"))
             .env_clear()
-            .env("HOME", &self.env.home)
-            .env("PATH", format!("{}:/usr/bin:/bin", self.env.bin.display()))
-            .output()
-            .unwrap()
+            .env("PATH", format!("{}:/usr/bin:/bin", self.env.bin.display()));
+        if let Some(home) = home {
+            command.env("HOME", home);
+        }
+        command.output().unwrap()
     }
 
     fn read(&self, name: &str) -> String {
@@ -268,6 +279,68 @@ fn the_starter_downloads_the_kit_once_unpacks_the_commit_and_starts_the_runner()
     assert!(instance.run(&kit, COMMIT).status.success());
     assert_eq!(instance.read("started"), "");
     assert_eq!(instance.served(), 1, "a restart downloads nothing");
+}
+
+#[test]
+fn the_runner_gets_the_instance_home_even_when_onstart_has_none() {
+    // The runner reads $HOME under `set -u`, and the state directory is
+    // always under /root, so boot.sh sets HOME to match it.
+    for home in [None, Some(Path::new("/nonexistent-home"))] {
+        let instance = Instance::new(Some(GUARD_ARMED));
+        let kit = publish(
+            &instance.env,
+            "mkdir \"$2\" && printf '%s' \"$HOME\" >\"$2/home\"\n",
+        );
+        instance.serve(&kit);
+        let out = instance.run_with_home(&kit, COMMIT, home);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            instance.read("home"),
+            format!("{}/root", instance.env.root.display())
+        );
+    }
+}
+
+#[test]
+fn a_kit_in_an_existing_directory_leaves_its_mode_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = TestEnv::new();
+    let dir = drop_in(&env).dir;
+    fs::create_dir_all(&dir).unwrap();
+    // A shared directory such as /tmp: world-writable and sticky.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o1777)).unwrap();
+    let kit = publish(&env, START_STUB);
+    let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o1777);
+    let mode = fs::metadata(&kit.path).unwrap().permissions().mode() & 0o077;
+    assert_eq!(mode, 0, "the kit itself stays private");
+}
+
+#[test]
+fn a_provider_that_cannot_boot_jobs_takes_the_ssh_path() {
+    let boot = || {
+        LaunchPath::Boot(KitDrop {
+            dir: "/srv/kits".into(),
+            url: "https://gpu.example.com/job-kit".into(),
+        })
+    };
+    assert_eq!(boot().for_provider(Provider::Vast), boot());
+    for provider in Provider::ALL {
+        if provider != Provider::Vast {
+            assert_eq!(
+                boot().for_provider(provider),
+                LaunchPath::Ssh(SshReason::Provider)
+            );
+        }
+    }
+    assert_eq!(
+        LaunchPath::Ssh(SshReason::LocalFolder).for_provider(Provider::Modal),
+        LaunchPath::Ssh(SshReason::LocalFolder)
+    );
 }
 
 #[test]

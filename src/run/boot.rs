@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 
 use crate::ctx::Env;
 use crate::error::{Error, Result};
+use crate::provider::Provider;
 use crate::pyfmt::shell_quote;
 use crate::source::SourceInfo;
 
@@ -124,6 +125,18 @@ impl LaunchPath {
             dir,
             url: url.into(),
         })
+    }
+
+    /// The path once the provider is chosen. Without `--provider` the
+    /// interactive picker can choose Modal, whose boot script cannot start
+    /// jobs, after `choose` already picked the boot path.
+    pub(crate) fn for_provider(self, provider: Provider) -> LaunchPath {
+        match self {
+            LaunchPath::Boot(_) if provider != Provider::Vast => {
+                LaunchPath::Ssh(SshReason::Provider)
+            }
+            path => path,
+        }
     }
 }
 
@@ -224,9 +237,14 @@ impl Kit {
     pub(crate) fn publish(drop: &KitDrop, contents: &KitContents, expires_at: i64) -> Result<Kit> {
         use sha2::Digest;
         use std::os::unix::fs::PermissionsExt;
-        fs::create_dir_all(&drop.dir).map_err(|e| crate::error::os_error(&e, &drop.dir))?;
-        fs::set_permissions(&drop.dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| crate::error::os_error(&e, &drop.dir))?;
+        // Tighten only a directory made here: GPU_KIT_DIR may name a shared
+        // directory such as /tmp, whose mode is not ours to change. Each kit
+        // is written 0600 either way.
+        if !drop.dir.is_dir() {
+            fs::create_dir_all(&drop.dir).map_err(|e| crate::error::os_error(&e, &drop.dir))?;
+            fs::set_permissions(&drop.dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| crate::error::os_error(&e, &drop.dir))?;
+        }
         let bytes = pack(contents)?;
         let sha256 = hex(&sha2::Sha256::digest(&bytes));
         let token = sha256.clone();
@@ -285,7 +303,8 @@ impl BootJob<'_> {
     /// path's start request does.
     pub(crate) fn script(&self) -> String {
         format!(
-            r#"{prologue}J=/workspace/gpu-run-$T
+            r#"{prologue}export HOME=/root
+J=/workspace/gpu-run-$T
 [ "$(cat "$K/commit")" = "$1" ] || f "the job kit is not commit $1"
 mkdir -p "$J" && tar -xzf "$K/code.tgz" --no-same-owner -C "$J" || f "unpacking the job code failed"
 bash "$K/start.sh" start "$R" "$T" >/dev/null || f "the job runner did not start"

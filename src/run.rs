@@ -19,6 +19,8 @@ use crate::run_files;
 use crate::vast::offers::OfferSearch;
 use crate::vast::{Mode, Vast};
 
+#[cfg(kani)]
+mod proofs;
 pub(crate) mod retry;
 pub(crate) mod stage;
 #[cfg(test)]

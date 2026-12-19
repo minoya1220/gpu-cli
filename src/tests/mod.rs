@@ -6,10 +6,16 @@ mod daily_spend;
 mod editors;
 mod expiry;
 mod expiry_launch;
+#[cfg(target_os = "linux")]
+mod expiry_reply;
+#[cfg(target_os = "linux")]
+mod expiry_tick;
 mod gcp;
 mod gcp_prices;
 mod gpu_power;
 mod gpu_ram;
+#[cfg(target_os = "linux")]
+mod guard_worker;
 mod instances;
 mod invariants;
 mod known_good;

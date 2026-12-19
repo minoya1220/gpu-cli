@@ -4,6 +4,7 @@ use crate::vast::Mode;
 use record::{CANCELLED, DESTROYING};
 
 mod invariants;
+mod lifecycle;
 
 fn record() -> Record {
     Record {

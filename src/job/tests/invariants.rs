@@ -299,3 +299,166 @@ fn a_job_found_gone_settles_its_spend() {
     let total = crate::spend::window_total(&ctx).unwrap();
     assert!((total - 0.36).abs() < 0.01, "{total}");
 }
+
+/// INV-B: a record never reports more billed time than from its creation to
+/// its deadline, where the instance's own expiry destroys it. A destroy
+/// that is confirmed only after the deadline (a retry of one owed) records
+/// billing as stopped at the deadline, as a refresh that finds the instance
+/// gone already does.
+#[test]
+fn a_destroy_confirmed_after_the_deadline_bills_until_the_deadline() {
+    let env = TestEnv::new();
+    let (runner, healed) = breaking_vast();
+    let ctx = env.ctx().runner(&runner).build();
+    let now = ctx.clock.now().as_second();
+    let mut r = record();
+    r.created_at = now - 10 * 3600;
+    r.expires_at = now - 9 * 3600;
+    r.job = Job::Exited(Exit {
+        code: 0,
+        timed_out: false,
+    });
+    r.collection = Outputs::Collected;
+    r.instance_state = Instance::Destroying;
+    save(&ctx, &mut r).unwrap();
+    healed.store(true, Relaxed);
+    ls(&ctx, None).unwrap();
+    let saved = load(&ctx, &r.job_id).unwrap();
+    assert_eq!(saved.ended_at(), Some(r.expires_at), "{saved:?}");
+    assert_eq!(saved.elapsed(now), 3600);
+}
+
+/// INV-B for a record that is not gone yet: an instance that is up, stopped
+/// or owed a destroy bills until its deadline at most, so `status`, `ls`
+/// and the MCP server never report a cost that grows past it.
+#[test]
+fn a_live_record_reports_billing_only_until_its_deadline() {
+    for instance in [Instance::Up, Instance::Stopped, Instance::Destroying] {
+        let mut r = record();
+        r.instance_state = instance;
+        assert_eq!(r.elapsed(99_999), 7_200, "{instance:?}");
+        assert!((r.cost(99_999) - 0.72).abs() < 1e-9, "{instance:?}");
+    }
+    // A record saved by an earlier gpu with billing stopped after the
+    // deadline reads the same.
+    let mut r = record();
+    r.instance_state = Instance::Gone { at: 99_000 };
+    assert_eq!(r.elapsed(99_999), 7_200);
+}
+
+/// INV-B and INV-L1 for `--linger`: a collected job whose instance was kept
+/// is refreshed by `gpu job ls` from the instance list alone, so once its
+/// instance is gone the record says so and its spend is settled.
+#[test]
+fn a_lingering_instance_found_gone_by_ls_is_recorded_and_settled() {
+    let env = TestEnv::new();
+    let runner = FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
+        ["vastai", "show", "instances", ..] => ok("[]"),
+        _ => Err(crate::process::RunError::TimedOut),
+    });
+    let ctx = env.ctx().runner(&runner).build();
+    let now = ctx.clock.now().as_second();
+    let path = crate::spend::ledger_path(&ctx.env);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{"launches":[{{"key":"vast:123","at":{},"usd":2.0}}]}}"#,
+            now - 3600
+        ),
+    )
+    .unwrap();
+    let mut r = record();
+    r.created_at = now - 3600;
+    r.expires_at = now + 7200;
+    r.linger = 600;
+    r.job = Job::Exited(Exit {
+        code: 0,
+        timed_out: false,
+    });
+    r.collection = Outputs::Collected;
+    save(&ctx, &mut r).unwrap();
+    ls(&ctx, None).unwrap();
+    let saved = load(&ctx, &r.job_id).unwrap();
+    assert!(saved.done(), "{saved:?}");
+    assert_eq!(saved.state(), SUCCEEDED);
+    let total = crate::spend::window_total(&ctx).unwrap();
+    assert!((total - 0.36).abs() < 0.01, "{total}");
+}
+
+/// A lingering instance that is listed but stopped or exited still bills
+/// and cannot expire: `ls` records it stopped and reports its provider
+/// status, as it does for a job not collected yet. A list it cannot read
+/// counts as unreachable.
+#[test]
+fn ls_reports_a_lingering_instance_that_stopped_and_a_list_it_cannot_read() {
+    for (reply, provider, unreachable) in [
+        (
+            r#"[{"id":123,"actual_status":"exited"}]"#,
+            Some("exited"),
+            0,
+        ),
+        ("not a list", None, 1),
+    ] {
+        let env = TestEnv::new();
+        let runner = FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
+            ["vastai", "show", "instances", ..] => ok(reply),
+            _ => Err(crate::process::RunError::TimedOut),
+        });
+        let ctx = env.ctx().runner(&runner).build();
+        let mut r = record();
+        r.linger = 600;
+        r.job = Job::Exited(Exit {
+            code: 0,
+            timed_out: false,
+        });
+        r.collection = Outputs::Collected;
+        save(&ctx, &mut r).unwrap();
+        ls(&ctx, None).unwrap();
+        let result = ctx.result_snapshot();
+        let entry = match result.get("jobs") {
+            Some(Value::List(jobs)) => jobs[0].as_dict().unwrap().clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            entry.get("provider_status").and_then(Value::as_str),
+            provider,
+            "{reply}"
+        );
+        assert_eq!(result.get("unreachable"), Some(&Value::Int(unreachable)));
+        let saved = load(&ctx, &r.job_id).unwrap();
+        let state = if provider.is_some() {
+            Instance::Stopped
+        } else {
+            r.instance_state
+        };
+        assert_eq!(saved.instance_state, state, "{reply}");
+    }
+}
+
+/// The same refresh never connects to a lingering instance that is still
+/// listed: its job is over and its outputs are local, so `ls` stays fast and
+/// the record keeps its state.
+#[test]
+fn ls_does_not_connect_to_a_lingering_instance_that_is_still_up() {
+    let env = TestEnv::new();
+    let runner = FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
+        ["vastai", "show", "instances", ..] => ok(r#"[{"id":123,"actual_status":"running"}]"#),
+        _ => Err(crate::process::RunError::TimedOut),
+    });
+    let ctx = env.ctx().runner(&runner).build();
+    let mut r = record();
+    r.linger = 600;
+    r.job = Job::Exited(Exit {
+        code: 0,
+        timed_out: false,
+    });
+    r.collection = Outputs::Collected;
+    save(&ctx, &mut r).unwrap();
+    ls(&ctx, None).unwrap();
+    assert_eq!(load(&ctx, &r.job_id).unwrap(), r);
+    for call in runner.calls() {
+        let argv = strs(&call.argv);
+        assert!(argv.starts_with(&["vastai", "show"]), "{argv:?}");
+    }
+}

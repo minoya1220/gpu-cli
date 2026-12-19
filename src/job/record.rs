@@ -229,10 +229,12 @@ impl Record {
     }
 
     /// Seconds the instance has billed: until it was destroyed, else until
-    /// now. Saturates, so a damaged record with extreme times cannot overflow.
+    /// now, and never past the deadline, where its own expiry destroys it.
+    /// Saturates, so a damaged record with extreme times cannot overflow.
     pub(crate) fn elapsed(&self, now: i64) -> i64 {
         self.ended_at()
             .unwrap_or(now)
+            .min(self.expires_at)
             .saturating_sub(self.created_at)
             .max(0)
     }

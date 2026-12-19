@@ -162,3 +162,73 @@ fn elapsed_never_overflows() {
     let _ = record.elapsed(now);
     let _ = record.state();
 }
+
+fn any_observed() -> Observed {
+    match kani::any::<u8>() % 4 {
+        0 => Observed::Job(any_job()),
+        1 => Observed::Stopped,
+        2 => Observed::Gone,
+        _ => Observed::Nothing,
+    }
+}
+
+/// Every observation `status`, `logs`, `outputs` and `ls` fold into a
+/// record moves each field forward or leaves it, whatever the record held,
+/// and reports a change exactly when there was one. A gone instance is
+/// never recorded as billing past the record's deadline.
+#[kani::proof]
+#[kani::unwind(12)]
+fn an_observation_only_moves_fields_forward() {
+    let mut record = any_record();
+    let before = record.clone();
+    let now: i64 = kani::any();
+    let changed = fold(&mut record, any_observed(), now);
+    assert!(changed == (record != before));
+    assert!(job_at_or_after(record.job, before.job));
+    assert!(instance_at_or_after(
+        record.instance_state,
+        before.instance_state
+    ));
+    assert!(record.collection == before.collection);
+    if !before.done() {
+        if let Some(at) = record.ended_at() {
+            assert!(at <= record.expires_at);
+        }
+    }
+}
+
+/// The printed label always agrees with the fields it is computed from:
+/// `destroying` exactly when a destroy is owed, `cancelled` only for a
+/// cancelled job, `succeeded` and `failed` only with an exit, and `booting`
+/// or `running` only while the instance is up and the job has not ended.
+#[kani::proof]
+#[kani::unwind(12)]
+fn the_label_agrees_with_the_fields() {
+    let record = any_record();
+    let state = record.state();
+    assert!((state == record::DESTROYING) == (record.instance_state == Instance::Destroying));
+    if state == record::CANCELLED {
+        assert!(matches!(record.job, Job::Cancelled(_)));
+    }
+    if state == record::SUCCEEDED || state == record::FAILED {
+        assert!(record.job.exit().is_some());
+        assert!(!record.done() || record.collected());
+    }
+    if state == BOOTING || state == RUNNING {
+        assert!(record.instance_state == Instance::Up);
+        assert!(!record.job.ended());
+    }
+}
+
+/// INV-B: whatever a record holds, even one read from a damaged file, it
+/// never reports more billed time than from its creation to its deadline,
+/// where the instance's own expiry destroys it, and never less than zero.
+#[kani::proof]
+#[kani::unwind(12)]
+fn billed_time_stops_at_the_deadline() {
+    let record = any_record();
+    let now: i64 = kani::any();
+    let elapsed = record.elapsed(now);
+    assert!(elapsed >= 0);
+    assert!(elapsed <= record.expires_at.saturating_sub(record.created_at).max(0));
+}

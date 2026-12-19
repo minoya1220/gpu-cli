@@ -289,10 +289,10 @@ def test_launch_that_dies_without_an_envelope_keeps_its_reservation(tools, fake_
     fake_gpu.offers(0.5)
     search = gpu.run
 
-    async def died(binary, args, cwd, timeout):
+    async def died(binary, args, cwd, timeout, extra_env=None):
         if args[:2] == ["job", "start"]:
             return gpu.GpuResult(-9, None, "")
-        return await search(binary, args, cwd, timeout)
+        return await search(binary, args, cwd, timeout, extra_env)
 
     monkeypatch.setattr(gpu, "run", died)
     with pytest.raises(ToolError):
@@ -889,3 +889,13 @@ def test_a_vm_job_reserves_and_caps_at_exactly_the_price_gpu_offers_reports(tool
     assert priced["argv"][1] == "offers" and "--mode=vm" in priced["argv"]
     assert f"--max-price={rate!r}" in start["argv"] and "--mode=vm" in start["argv"]
     assert tools.ledger.spent("owner") == pytest.approx(rate * 2)
+
+
+def test_job_status_passes_on_the_launch_timings(tools, fake_gpu):
+    started(fake_gpu)
+    call(tools, "run_job", **RUN)
+    timings = {"requested_at": "2026-11-28T16:00:00Z", "created": 2.1, "ssh_reachable": 95.4,
+               "expiry_armed": 97.0, "upload_done": 99.2, "setup_ready": 60.0, "command_started": 101.3,
+               "command_finished": None, "create_to_command_start": 101.3}
+    fake_gpu.reply("job status job-1", job(timings=timings))
+    assert call(tools, "job_status", job_id="job-1")["timings"] == timings

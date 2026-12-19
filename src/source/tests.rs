@@ -26,7 +26,7 @@ fn sh(dir: &Path, args: &[&str]) -> String {
 
 /// A bare repo with two commits on main (the first tagged v1) and a branch.
 /// Returns (bare path, first sha, second sha).
-fn bare(root: &Path) -> (PathBuf, String, String) {
+pub(crate) fn bare(root: &Path) -> (PathBuf, String, String) {
     let work = root.join("work");
     fs::create_dir_all(&work).unwrap();
     sh(&work, &["init", "-q", "-b", "main"]);

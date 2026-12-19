@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import time
 from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 import httpx
 from pydantic import Field
 from starlette.applications import Starlette
+from starlette.background import BackgroundTask
 from starlette.requests import Request
+from starlette.responses import FileResponse, Response
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 
+from . import kits
 from .audit import Audit
 from .auth import SCOPE, GitHubOAuthProvider
 from .config import Config
@@ -74,6 +78,19 @@ def build(config: Config, http: httpx.AsyncClient | None = None) -> Starlette:
     @server.custom_route("/github/callback", methods=["GET"])
     async def github_callback(request: Request):
         return await provider.github_callback(request)
+
+    @server.custom_route(kits.KIT_PATH + "/{token}", methods=["GET"])
+    async def job_kit(request: Request):
+        # Unauthenticated on purpose: the instance has no OAuth token, and the
+        # unguessable, single-use, expiring name is the credential.
+        directory = kits.kit_dir(config)
+        now = time.time()
+        kits.sweep(directory, now)
+        path = kits.claim(directory, request.path_params["token"], now)
+        if path is None:
+            return Response(status_code=404, headers={"Cache-Control": "no-store"})
+        return FileResponse(path, media_type="application/gzip", headers={"Cache-Control": "no-store"},
+                            background=BackgroundTask(path.unlink, missing_ok=True))
 
     @server.tool()
     async def search_offers(

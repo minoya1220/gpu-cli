@@ -362,3 +362,39 @@ pub fn strs(argv: &[String]) -> Vec<&str> {
 pub fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap()
 }
+
+/// An onstart script as the instance runs it: unwrapped when it was sent
+/// gzip+base64 for Vast's length limit.
+pub fn unpack_onstart(script: &str) -> String {
+    if let Some(rest) = script
+        .lines()
+        .nth(1)
+        .and_then(|l| l.strip_prefix("bash -c \"$(echo "))
+    {
+        let packed = rest.split(" | ").next().unwrap();
+        decode_packed(packed)
+    } else {
+        script.into()
+    }
+}
+
+/// Decode gzip+base64 with the same tools the instance uses.
+pub fn decode_packed(packed: &str) -> String {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("sh")
+        .args(["-c", "base64 -d | gunzip"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{packed}\n").as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()
+}

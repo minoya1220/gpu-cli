@@ -11,6 +11,10 @@
 //! | `Uploading(id)` | `id` answers SSH; the job's files are going up. |
 //! | `Started(id)` | The start request went out, so the user's command may be running. |
 //!
+//! On the boot path (`crate::run::boot`) the instance starts the job itself
+//! and there is no upload: `Booting` goes straight to `Started` once the CLI
+//! sees the job's state on the instance.
+//!
 //! Only `Started` can have run the user's command, so a failure in any other
 //! stage is a launch failure, never a job failure. Each transition checks
 //! its predecessor, and stages after `Created` take the instance ID from the
@@ -109,6 +113,18 @@ impl Stage {
         }
     }
 
+    /// `Booting` to `Started` on the boot path, once the instance reports
+    /// that its boot script started the job or gave up on it.
+    pub(crate) fn boot_started(&mut self) -> Result<()> {
+        match self {
+            Stage::Booting(id) => {
+                *self = Stage::Started(std::mem::take(id));
+                Ok(())
+            }
+            _ => Err(self.illegal("started")),
+        }
+    }
+
     /// `Uploading` to `Started`, immediately before the start request.
     pub(crate) fn start(&mut self) -> Result<()> {
         match self {
@@ -131,7 +147,8 @@ mod tests {
             1 => stage.created("123"),
             2 => stage.booting(),
             3 => stage.uploading(),
-            _ => stage.start(),
+            4 => stage.start(),
+            _ => stage.boot_started(),
         }
     }
 
@@ -169,19 +186,47 @@ mod tests {
         assert_eq!(stage.id(), Some("123"));
     }
 
+    #[test]
+    fn the_boot_path_goes_from_booting_to_started_without_an_upload() {
+        let mut stage = Stage::Searching;
+        for n in 0..3 {
+            step(&mut stage, n).unwrap();
+        }
+        stage.boot_started().unwrap();
+        assert_eq!(stage, Stage::Started("123".into()));
+        assert!(stage.started());
+        // From any other stage it refuses and changes nothing.
+        for mut other in [
+            Stage::Searching,
+            Stage::Requested,
+            Stage::Created("1".into()),
+            Stage::Uploading("1".into()),
+            Stage::Started("1".into()),
+        ] {
+            let before = other.clone();
+            assert!(other.boot_started().is_err());
+            assert_eq!(other, before);
+        }
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config::with_cases(500))]
 
         /// Any sequence of transition calls moves the stage forward one step
         /// at a time or refuses and leaves it unchanged; the ID never changes.
         #[test]
-        fn transitions_only_move_forward(calls in proptest::collection::vec(0u8..5, 0..12)) {
+        fn transitions_only_move_forward(calls in proptest::collection::vec(0u8..6, 0..12)) {
             let order = ["searching", "requested", "created", "booting", "uploading", "started"];
             let rank = |s: &Stage| order.iter().position(|n| *n == s.name()).unwrap();
             let mut stage = Stage::Searching;
             for n in calls {
                 let before = stage.clone();
                 match step(&mut stage, n) {
+                    // The boot path skips the upload: booting to started.
+                    Ok(()) if n == 5 => {
+                        proptest::prop_assert_eq!(before.name(), "booting");
+                        proptest::prop_assert_eq!(stage.name(), "started");
+                    }
                     Ok(()) => {
                         proptest::prop_assert_eq!(rank(&stage), rank(&before) + 1);
                         proptest::prop_assert_eq!(rank(&stage), n as usize + 1);

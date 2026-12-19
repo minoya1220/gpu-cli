@@ -39,12 +39,25 @@ install "$t/$a/uv" "$t/$a/uvx" /root/.local/bin/
 pub(crate) const SETUP_START: &str = "set -e\nmkdir -p /workspace\necho pending >/workspace/.gpu-setup\ntrap 'echo failed >/workspace/.gpu-setup' EXIT";
 pub(crate) const SETUP_DONE: &str = "echo done >/workspace/.gpu-setup\ntrap - EXIT";
 
-fn bounded_script(lines: Vec<String>) -> Result<String> {
-    let script = lines.join("\n") + "\n";
+/// How the expiry guard's code travels in the onstart script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuardCode {
+    /// gzip+base64 on the guard line, in a script that goes as it is.
+    Packed,
+    /// As text in a here-document, in a script that is packed whole, so the
+    /// guard's code is compressed once rather than twice.
+    Text,
+}
+
+/// The script `build` makes, as it is when it fits the onstart limit, and
+/// otherwise packed whole (with the guard's code as text) behind a short
+/// wrapper.
+fn bounded_script(build: impl Fn(GuardCode) -> Vec<String>) -> Result<String> {
+    let script = build(GuardCode::Packed).join("\n") + "\n";
     if script.len() <= ONSTART_LIMIT {
         return Ok(script);
     }
-    let packed = crate::packing::gzip_base64(&script)?;
+    let packed = crate::packing::gzip_base64(&(build(GuardCode::Text).join("\n") + "\n"))?;
     let wrapper = format!("#!/bin/bash\nbash -c \"$(echo {packed} | base64 -d | gunzip)\"\n");
     if wrapper.len() > ONSTART_LIMIT {
         return Err(Error::msg(format!("Startup script exceeds Vast's {ONSTART_LIMIT} character onstart limit; use a shorter repository URL or identity.")));
@@ -55,28 +68,44 @@ fn bounded_script(lines: Vec<String>) -> Result<String> {
 /// Onstart lines that install `remote/expiry_guard.sh` and start it with the
 /// absolute `deadline`, so the instance destroys itself then even if the CLI
 /// never reaches SSH. Onstart runs again when Vast starts the instance, and
-/// the guard then resumes the latest deadline. The guard travels gzip+base64
-/// without its comment lines, as Vast documents for long onstart scripts.
-pub fn expiry_guard(deadline: Timestamp) -> Vec<String> {
-    let code: String = GUARD_SOURCE
+/// the guard then resumes the latest deadline. The guard's code travels
+/// without its comment lines, gzip+base64 as Vast documents for long onstart
+/// scripts, or as text in a script that is packed whole (`GuardCode`).
+pub(crate) fn expiry_guard(deadline: Timestamp, code: GuardCode) -> Vec<String> {
+    let text: String = GUARD_SOURCE
         .lines()
         .filter(|line| !line.trim_start().starts_with('#'))
         .map(|line| format!("{line}\n"))
         .collect();
-    let packed = crate::packing::gzip_base64(&code).expect("writing to memory cannot fail");
+    let start = format!(
+        "(setsid bash \"$GPU_EXPIRE/guard.sh\" boot {} </dev/null >/dev/null 2>&1 &)",
+        deadline_seconds(deadline)
+    );
+    let install = match code {
+        GuardCode::Packed => {
+            let packed = crate::packing::gzip_base64(&text).expect("writing to memory cannot fail");
+            format!("echo {packed} | base64 -d | gunzip >\"$GPU_EXPIRE/guard.sh\" && {start}")
+        }
+        GuardCode::Text => {
+            assert!(
+                !text.lines().any(|line| line == GUARD_END),
+                "the guard ends its here-document"
+            );
+            format!("cat >\"$GPU_EXPIRE/guard.sh\" <<'{GUARD_END}' && {start}\n{text}{GUARD_END}")
+        }
+    };
     vec![
         "GPU_EXPIRE=${HOME:-/root}/.local/state/gpu-expire".into(),
-        format!(
-            "mkdir -p \"$GPU_EXPIRE\" && chmod 700 \"$GPU_EXPIRE\" && echo {packed} | base64 -d | gunzip \
-                >\"$GPU_EXPIRE/guard.sh\" && (setsid bash \"$GPU_EXPIRE/guard.sh\" boot {} </dev/null >/dev/null 2>&1 &)",
-            deadline_seconds(deadline)
-        ),
+        format!("mkdir -p \"$GPU_EXPIRE\" && chmod 700 \"$GPU_EXPIRE\" && {install}"),
     ]
 }
 
-fn preamble(deadline: Option<Timestamp>) -> Vec<String> {
+/// The line that ends the guard's here-document.
+const GUARD_END: &str = "GPU_GUARD_END";
+
+fn preamble(deadline: Option<Timestamp>, code: GuardCode) -> Vec<String> {
     let mut lines = vec!["#!/bin/bash".into()];
-    lines.extend(deadline.map(expiry_guard).unwrap_or_default());
+    lines.extend(deadline.map(|d| expiry_guard(d, code)).unwrap_or_default());
     lines
 }
 
@@ -116,13 +145,21 @@ fn vm_tools() -> Vec<String> {
 
 /// Job image startup: no GitHub auth or cloning. A container keeps its
 /// image's entrypoint (and SSH) running even if setup fails; a VM installs
-/// the same profiling tools as `gpu up --mode vm`.
-pub fn run_script(deadline: Timestamp, mode: Mode) -> Result<String> {
-    bounded_script(run_lines(Some(deadline), mode))
+/// the same profiling tools as `gpu up --mode vm`. A boot-start `starter`
+/// line (`crate::run::boot`) goes right after the expiry guard, so the guard
+/// is started before it and the boot setup runs alongside it.
+pub fn run_script(deadline: Timestamp, mode: Mode, starter: Option<&str>) -> Result<String> {
+    bounded_script(|code| {
+        let mut lines = run_lines(Some(deadline), mode, code);
+        if let Some(starter) = starter {
+            lines.insert(preamble(Some(deadline), code).len(), starter.into());
+        }
+        lines
+    })
 }
 
-fn run_lines(deadline: Option<Timestamp>, mode: Mode) -> Vec<String> {
-    let mut lines = preamble(deadline);
+fn run_lines(deadline: Option<Timestamp>, mode: Mode, code: GuardCode) -> Vec<String> {
+    let mut lines = preamble(deadline, code);
     match mode {
         Mode::Container => {
             lines.push("(".into());
@@ -173,7 +210,8 @@ pub fn startup_script(
     let mode = Mode::try_from(mode)?;
     let (clone_url, name) = resolve_repo(repo.as_arg(), &py_str(config::get(cfg, "owner")?))?;
     let target = format!("/workspace/{name}");
-    let mut lines = preamble(deadline);
+    // The lines after the guard; the guard's encoding depends on the length.
+    let mut lines = Vec::new();
     if mode == Mode::Container {
         lines.push("(".into());
     }
@@ -236,5 +274,9 @@ pub fn startup_script(
     } else {
         lines.push("touch /root/.works".into());
     }
-    bounded_script(lines)
+    bounded_script(|code| {
+        let mut script = preamble(deadline, code);
+        script.extend(lines.iter().cloned());
+        script
+    })
 }

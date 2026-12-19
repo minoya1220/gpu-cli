@@ -39,6 +39,11 @@ pub(crate) enum Host {
     StuckPull,
     /// Listed as loading twice, then gone from the account.
     Vanishes,
+    /// Boot path: answers SSH, but its boot script never fetches the kit.
+    BootStalls,
+    /// Boot path: its boot script gives up before the command (as a failed
+    /// download or a wrong commit would), so the job is a failed setup.
+    BootFails,
 }
 
 #[derive(Default)]
@@ -54,8 +59,18 @@ pub(crate) struct State {
     /// Seconds on the fake clock when each instance was created and destroyed.
     pub(crate) created_at: BTreeMap<i64, f64>,
     pub(crate) destroyed_at: BTreeMap<i64, f64>,
+    /// Epoch seconds when each instance received the start request.
+    pub(crate) started_epoch: BTreeMap<i64, i64>,
     /// How often each instance was listed.
     pub(crate) listed: BTreeMap<i64, usize>,
+    /// Instances that received the code upload over SSH.
+    pub(crate) uploads: Vec<i64>,
+    /// Each instance's onstart script, as the create request sent it.
+    pub(crate) onstart: BTreeMap<i64, String>,
+    /// Boot path: how often each instance's job was checked, and the kit
+    /// each instance fetched, as the kit server served it.
+    pub(crate) boot_checks: BTreeMap<i64, usize>,
+    pub(crate) kits: BTreeMap<i64, Vec<u8>>,
 }
 
 impl State {
@@ -105,6 +120,17 @@ pub(crate) struct Fake {
     pub(crate) state: Arc<Mutex<State>>,
     pub(crate) runner: Arc<FakeRunner>,
     pub(crate) clock: Arc<FakeClock>,
+    /// The kit server's directory, for the boot path.
+    pub(crate) kits: std::path::PathBuf,
+    /// `acme/widgets` at `main`, when the fake serves a repository.
+    pub(crate) commit: String,
+}
+
+/// The kit an onstart script's starter fetches: its SHA-256, which names it.
+pub(crate) fn kit_token(onstart: &str) -> Option<String> {
+    let plain = testing::unpack_onstart(onstart);
+    let at = plain.find("\ns=")? + 3;
+    plain.get(at..at + 64).map(str::to_owned)
 }
 
 fn offer_json(o: &Offer) -> String {
@@ -129,7 +155,26 @@ fn instance_of(cmd: &Cmd) -> Option<i64> {
 
 impl Fake {
     pub(crate) fn new(offers: &[Offer]) -> Fake {
+        Fake::build(offers, false)
+    }
+
+    /// A fake that also serves `acme/widgets` from a local repository (for
+    /// `--source-repo`) and has a kit server directory, for the boot path.
+    pub(crate) fn with_repo(offers: &[Offer]) -> Fake {
+        Fake::build(offers, true)
+    }
+
+    fn build(offers: &[Offer], repo: bool) -> Fake {
+        use crate::process::Runner;
         let env = TestEnv::new();
+        let (git, commit) = if repo {
+            let (bare, _, main) = crate::source::tests::bare(&env.root);
+            (Some(crate::source::tests::runner(&bare)), main)
+        } else {
+            (None, String::new())
+        };
+        let kits = env.root.join("kits");
+        let kit_dir = kits.clone();
         let cwd = env.root.join("project");
         std::fs::create_dir(&cwd).unwrap();
         std::fs::write(cwd.join("train.py"), "print('hi')").unwrap();
@@ -145,7 +190,10 @@ impl Fake {
                 offers.iter().find(|o| o.id == offer).unwrap().host
             };
             match cmd.program() {
-                "git" => testing::status(128),
+                "git" | "env" if cmd.argv.iter().any(|a| a == "git") => match &git {
+                    Some(git) => git.run(cmd),
+                    None => testing::status(128),
+                },
                 "vastai" => match (cmd.argv[1].as_str(), cmd.argv[2].as_str()) {
                     ("search", "offers") => {
                         state.searches += 1;
@@ -156,6 +204,9 @@ impl Fake {
                         let offer: i64 = cmd.argv[3].parse().unwrap();
                         let id = 1000 + state.created.len() as i64 + 1;
                         state.created.insert(id, offer);
+                        if let Some(at) = cmd.argv.iter().position(|a| a == "--onstart-cmd") {
+                            state.onstart.insert(id, cmd.argv[at + 1].clone());
+                        }
                         state.created_at.insert(id, time.elapsed());
                         state.max_live = state.max_live.max(state.live().len());
                         testing::ok(&format!(r#"{{"success":true,"new_contract":{id}}}"#))
@@ -225,6 +276,7 @@ impl Fake {
                         return testing::ok(r#"{"status":"armed","deadline":2000000000}"#);
                     }
                     if let Input::File(_) = &cmd.stdin {
+                        state.uploads.push(id);
                         return match host {
                             Host::DropsUpload | Host::DropsUploadAndDestroyFails => {
                                 testing::status(255)
@@ -236,18 +288,62 @@ impl Fake {
                             _ => testing::ok(""),
                         };
                     }
+                    // The boot path's check: the instance's boot script fetched
+                    // its kit once (as the kit server serves it) and started
+                    // the job, or gave up on it.
+                    if remote.starts_with("bash -s -- boot ") {
+                        assert!(
+                            matches!(&cmd.stdin, Input::Text(t) if t.contains("GPU_RUN_SOURCE="))
+                        );
+                        *state.boot_checks.entry(id).or_default() += 1;
+                        if host == Host::BootStalls {
+                            return testing::ok("waiting\n");
+                        }
+                        if !state.kits.contains_key(&id) {
+                            let token = kit_token(&state.onstart[&id]).expect("a boot starter");
+                            let kit = kit_dir.join(format!("{token}.tgz"));
+                            let Ok(bytes) = std::fs::read(&kit) else {
+                                return testing::ok("failed\n");
+                            };
+                            std::fs::remove_file(&kit).unwrap();
+                            state.kits.insert(id, bytes);
+                        }
+                        if host == Host::BootFails {
+                            return testing::ok("failed\n");
+                        }
+                        if !state.started.contains(&id) {
+                            state.started.push(id);
+                            let now = crate::run::timings::epoch(time.now()).round() as i64;
+                            state.started_epoch.insert(id, now);
+                        }
+                        return testing::ok("started\n");
+                    }
                     // A VM's start payload opens with its PATH line.
                     if matches!(&cmd.stdin, Input::Text(t) if t.contains("GPU_RUN_SOURCE=")) {
                         assert!(!state.started.contains(&id), "started twice on {id}");
                         state.started.push(id);
+                        let now = crate::run::timings::epoch(time.now()).round() as i64;
+                        state.started_epoch.insert(id, now);
                         return testing::ok("started\n");
                     }
                     if remote.contains(" status ") {
+                        if host == Host::BootFails {
+                            return testing::ok("setup\t1\t0\t12\n");
+                        }
                         let code = if host == Host::JobFails { 7 } else { 0 };
                         return testing::ok(&format!("job\t{code}\t0\t12\n"));
                     }
                     if remote.contains(" stop ") {
                         return testing::ok("");
+                    }
+                    if remote.contains(" times ") {
+                        // Setup finished and the command started when the start
+                        // request arrived; it ended by the time anyone asks.
+                        let start = state.started_epoch.get(&id).copied().unwrap_or_default();
+                        let end = crate::run::timings::epoch(time.now()).round() as i64;
+                        return testing::ok(&format!(
+                            "setup_ready {start}\ncommand_started {start}\ncommand_finished {end}\n"
+                        ));
                     }
                     if remote.starts_with("dd ") {
                         std::fs::write(cmd.stdout_file.as_ref().unwrap(), b"hello world\n")
@@ -269,6 +365,8 @@ impl Fake {
             state,
             runner,
             clock,
+            kits,
+            commit,
         }
     }
 
@@ -279,6 +377,32 @@ impl Fake {
         std::fs::write(dir.join("config.json"), config).unwrap();
         self.env
             .ctx()
+            .runner(&self.runner)
+            .clock(&self.clock)
+            .build()
+            .for_command(true)
+    }
+
+    /// As `ctx`, with clones made under the test's own directory and, with
+    /// `kit_server`, the kit server the MCP server configures for the boot path.
+    pub(crate) fn repo_ctx(&self, config: &str, kit_server: bool) -> Ctx {
+        let dir = self.env.config.join("gpu");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), config).unwrap();
+        let tmp = self.env.root.join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut vars = self.env.env().with("TMPDIR", tmp.to_string_lossy());
+        if kit_server {
+            vars = vars
+                .with(crate::run::boot::KIT_DIR_ENV, self.kits.to_string_lossy())
+                .with(
+                    crate::run::boot::KIT_URL_ENV,
+                    "https://kits.example.com/job-kit",
+                );
+        }
+        self.env
+            .ctx()
+            .env(vars)
             .runner(&self.runner)
             .clock(&self.clock)
             .build()

@@ -151,7 +151,7 @@ fn packed_script_body_is_not_readable_from_stdin() {
     let mut lines = vec!["#!/bin/bash".to_string(), "cat >/dev/null".to_string()];
     lines.extend((0..ONSTART_LIMIT / 4).map(|i| format!(": {i:x}")));
     lines.push(format!("touch {}", shell_quote(&marker.to_string_lossy())));
-    let script = bounded_script(lines).unwrap();
+    let script = bounded_script(|_| lines.clone()).unwrap();
     assert!(script.len() <= ONSTART_LIMIT);
     let script_path = env.root.join("onstart.sh");
     std::fs::write(&script_path, script).unwrap();
@@ -166,7 +166,7 @@ fn packed_script_body_is_not_readable_from_stdin() {
 
 /// `gpu job start --mode vm` startup without its expiry guard, run with stubs.
 fn vm_job_startup(env: &TestEnv) -> String {
-    run_lines(None, Mode::Vm)
+    run_lines(None, Mode::Vm, GuardCode::Packed)
         .join("\n")
         .replace("/workspace", &env.root.join("workspace").to_string_lossy())
         .replace("/root", &env.home.to_string_lossy())
@@ -175,7 +175,7 @@ fn vm_job_startup(env: &TestEnv) -> String {
 
 #[test]
 fn vm_job_startup_reuses_the_vm_tooling_and_never_starts_a_container_entrypoint() {
-    let vm = run_lines(None, Mode::Vm).join("\n");
+    let vm = run_lines(None, Mode::Vm, GuardCode::Packed).join("\n");
     let workspace = startup_script(&Repo::NoRepo, "vm", &config::defaults(), None).unwrap();
     // The profiler install and its PATH are the lines gpu up --mode vm runs.
     for line in vm_tools() {
@@ -189,7 +189,7 @@ fn vm_job_startup_reuses_the_vm_tooling_and_never_starts_a_container_entrypoint(
         "a VM has no container entrypoint to keep alive: {vm}"
     );
     // The container job startup is unchanged.
-    let container = run_lines(None, Mode::Container).join("\n");
+    let container = run_lines(None, Mode::Container, GuardCode::Packed).join("\n");
     assert!(container.ends_with(")\nentrypoint.sh"), "{container}");
     assert!(!container.contains("nsight"));
 }
@@ -198,7 +198,7 @@ fn vm_job_startup_reuses_the_vm_tooling_and_never_starts_a_container_entrypoint(
 fn vm_job_startup_fits_the_onstart_limit_with_its_guard() {
     let deadline = Timestamp::from_second(4_102_444_800).unwrap();
     for mode in [Mode::Container, Mode::Vm] {
-        let script = run_script(deadline, mode).unwrap();
+        let script = run_script(deadline, mode, None).unwrap();
         assert!(script.len() <= ONSTART_LIMIT, "{}", script.len());
     }
 }

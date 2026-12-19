@@ -19,6 +19,11 @@ publish() {
     mv -f "$ROOT/status.tmp" "$ROOT/status"
 }
 
+# Append a launch phase mark (`times`): its name and epoch seconds.
+mark() {
+    printf '%s %s\n' "$1" "${2:-$(date +%s)}" >>"$ROOT/times"
+}
+
 # Status calls renew this while the supervisor reads it; a truncating write
 # would let the supervisor read an empty heartbeat and expire at once.
 heartbeat() {
@@ -57,6 +62,7 @@ supervise() {
         sleep 1 & wait $! || true
     done
     wait "$child" || rc=$?
+    if grep -q '^command_started ' "$ROOT/times" 2>/dev/null; then mark command_finished; fi
     # Best effort flush at job end, before publishing completion. A preemption
     # can bypass this; only the last durable checkpoint is recoverable.
     if [ -f "$ROOT/outputs-hook.sh" ]; then
@@ -121,6 +127,8 @@ task() {
             sleep 1
         done
     fi
+    # The boot setup finished when it created .works.
+    mark setup_ready "$(stat -c %Y "$HOME/.works" 2>/dev/null || date +%s)"
     if [ -n "$SETUP" ]; then
         ( forwarded "$FORWARDED" "$SETUP" ) || exit $?
     fi
@@ -128,12 +136,31 @@ task() {
         export VIRTUAL_ENV="$PWD/.venv" PATH="$PWD/.venv/bin:$PATH"
     fi
     printf 'job\n' >"$ROOT/phase"
+    mark command_started
     # exec preserves the job PID; the supervisor's token remains in the
     # enclosing task's argv until the command starts. Keep this shell as leader.
     # Expand environment variables in the forwarded child, not this shell.
     # shellcheck disable=SC2016
     ( forwarded "$FORWARDED" 'if [ -d .venv ]; then export VIRTUAL_ENV="$PWD/.venv" PATH="$PWD/.venv/bin:$PATH"; fi'$'\n'"$COMMAND" ) &
     wait $!
+}
+
+# A job the boot script gave up on before its command (the reason is in
+# ROOT.failed): record it as a failed setup in the usual layout, as a failing
+# setup command on the SSH path leaves it, so status, logs and outputs read
+# the same. It needs the start payload's variables.
+fail_before_start() {
+    mkdir -p "$ROOT" || exit 1
+    printf '%s' "$GPU_RUN_SOURCE" >"$ROOT/runner.sh"
+    printf '%s' "$GPU_RUN_CONFIG" >"$ROOT/config"
+    printf '%s' "$GPU_RUN_HOOK" >"$ROOT/expiry-hook.sh"
+    # shellcheck source=/dev/null
+    source "$ROOT/config"
+    mkdir -p "$JOBDIR/$OUTPUTS" || exit 1
+    printf 'gpu: the job did not start: %s\n' "$(cat "$ROOT.failed")" >>"$ROOT/log"
+    # No process ever ran: an empty line, so a reader gets an empty pid.
+    printf '\n' >"$ROOT/pid"
+    publish setup 1 0
 }
 
 main() {
@@ -158,6 +185,22 @@ main() {
             [ -f "$ROOT/status" ] || exit 1
             printf 'started\n'
             ;;
+        boot)
+            # The CLI's check on a job the boot script starts, sent with the
+            # start payload: `started` once the start wrote a status (and the
+            # expiry hook for this instance goes in), `failed` once the boot
+            # script gave up before the command, else `waiting`.
+            if [ -f "$ROOT/status" ]; then
+                printf '%s' "$GPU_RUN_HOOK" >"$ROOT/expiry-hook.tmp"
+                mv -f "$ROOT/expiry-hook.tmp" "$ROOT/expiry-hook.sh"
+                if [ -f "$ROOT.failed" ]; then printf 'failed\n'; else printf 'started\n'; fi
+            elif [ -f "$ROOT.failed" ]; then
+                fail_before_start
+                printf 'failed\n'
+            else
+                printf 'waiting\n'
+            fi
+            ;;
         supervise) supervise ;;
         task) task ;;
         status)
@@ -178,6 +221,11 @@ main() {
                 return 0
             fi
             printf '%s\t%s\t%s\t%s\n' "$phase" "$rc" "$timed" "$count"
+            ;;
+        times)
+            [ -d "$ROOT" ] || exit 1
+            cat "$ROOT/times" 2>/dev/null
+            return 0
             ;;
         stop)
             IFS=$'\t' read -r phase rc timed <"$ROOT/status" || exit 1

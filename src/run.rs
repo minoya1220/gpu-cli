@@ -19,19 +19,27 @@ use crate::run_files;
 use crate::vast::offers::OfferSearch;
 use crate::vast::{Mode, Vast};
 
+pub(crate) mod boot;
 pub(crate) mod retry;
 pub(crate) mod stage;
 #[cfg(test)]
 mod tests;
+pub(crate) mod timings;
 
+use boot::{BootJob, KitContents, KitDrop, LaunchPath, SshReason};
 use retry::Attempt;
 pub(crate) use stage::Stage;
+use timings::{epoch, Mark, Timings};
 
 pub const REMOTE_SOURCE: &str = include_str!("../remote/run_remote.sh");
 pub(crate) const DOWNLOAD_RESERVE: i64 = 600;
 pub(crate) const CHUNK: u64 = 131072;
 /// Default `--timeout`: how long launch waits for SSH readiness.
 pub(crate) const READINESS_TIMEOUT: f64 = 600.0;
+/// How long past the readiness timeout a boot-path kit stays downloadable.
+const KIT_GRACE: i64 = 300;
+/// Seconds between the boot path's checks for the job on the instance.
+const BOOT_POLL: f64 = 5.0;
 /// Where results land, under the directory `gpu run` was started in.
 const RESULTS_DIR: &str = "gpu-runs";
 
@@ -174,6 +182,22 @@ pub(crate) trait RunBackend {
         None
     }
     fn wait_for_startup(&self) -> bool;
+    /// `request` with the boot path's `starter` line in its onstart script,
+    /// right after the expiry guard. Only Vast's boot script starts jobs.
+    fn boot_request(
+        &self,
+        _request: &Value,
+        _deadline: Timestamp,
+        _starter: &str,
+    ) -> Result<Value> {
+        Err(Error::msg(
+            "Internal error: this provider's boot script cannot start jobs.",
+        ))
+    }
+    /// When `launch` reached SSH and armed the expiry, for the timings.
+    fn launch_marks(&self) -> Vec<(Mark, f64)> {
+        Vec::new()
+    }
     /// The default `--timeout`: how long a new instance may take to answer.
     fn readiness_timeout(&self) -> f64 {
         READINESS_TIMEOUT
@@ -405,7 +429,7 @@ fn run_inner(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, cwd: &Path, detached: bool
     if detached && flags.provider.is_some_and(|p| p != Provider::Vast) {
         return Err(crate::job::vast_only());
     }
-    let job = prepare(ctx, flags, cfg, cwd, detached)?;
+    let mut job = prepare(ctx, flags, cfg, cwd, detached)?;
     let phase = Phase::start(ctx, "launch");
     report_plan(ctx, flags, &job);
     let log = crate::launches::Log::new(ctx);
@@ -427,6 +451,9 @@ fn run_inner(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, cwd: &Path, detached: bool
         )
     };
     let (mut backend, selected, mut offer) = select_backend(ctx, flags, &job, &bad, &prefer)?;
+    let path = std::mem::replace(&mut job.path, LaunchPath::Ssh(SshReason::Provider));
+    job.path = path.for_provider(backend.provider());
+    report_path(ctx, &job.path);
     if detached && backend.provider() != Provider::Vast {
         return Err(crate::job::vast_only());
     }
@@ -581,6 +608,7 @@ impl Launch<'_> {
             paths: None,
             rate: quote.rate,
             created_at: 0,
+            timings: Default::default(),
         };
         let mut outcome = execute(
             phase,
@@ -617,12 +645,14 @@ impl Launch<'_> {
                         local: &session.local,
                         paths,
                         mode: job.mode,
+                        timings: session.timings.borrow().clone(),
                     },
                 ),
                 None => Err(Error::msg("Job start left no remote paths.")),
             };
             if outcome.is_ok() {
                 attempt.job_id = Some(session.run_id.clone());
+                report_timings(ctx, &session);
                 ctx.set_interrupt_notice(None);
                 phase.set("started");
                 return Ok(());
@@ -721,6 +751,28 @@ fn reset_attempt_results(ctx: &Ctx) {
     ] {
         ctx.remove_result(key);
     }
+    ctx.result("timings", Value::Null);
+}
+
+/// The run's `timings` result field.
+fn report_timings(ctx: &Ctx, session: &Session) {
+    ctx.result("timings", session.timings.borrow().to_value());
+}
+
+/// The marks the instance recorded for the job: when its boot setup was
+/// ready and when the command started and finished. Best effort: an
+/// instance that does not answer, or a runner from before the marks
+/// existed, reports none.
+pub(crate) fn remote_timings(
+    ctx: &Ctx,
+    backend: &dyn RunBackend,
+    root: &str,
+    token: &str,
+) -> Timings {
+    match ctx.run(&backend.remote(&control(root, token, "times"), 10.0)) {
+        Ok(out) if out.code == 0 => Timings::remote(&out.stdout),
+        _ => Timings::default(),
+    }
 }
 
 /// Everything `gpu run` checks and builds locally before choosing hardware.
@@ -742,6 +794,8 @@ struct Prepared {
     mode: Mode,
     /// `gpu job start`: leave the job running for a later `gpu job` command.
     detached: bool,
+    /// How the job gets onto the instance: chosen once, for every attempt.
+    path: LaunchPath,
 }
 
 /// What a run owns once a paid instance may exist.
@@ -759,6 +813,8 @@ pub(crate) struct Session {
     pub(crate) rate: f64,
     /// When the instance was created, as the clock read it.
     pub(crate) created_at: i64,
+    /// When each launch phase was reached.
+    pub(crate) timings: std::cell::RefCell<Timings>,
 }
 
 /// A created instance's run, as the phases after the job see it.
@@ -887,12 +943,13 @@ fn prepare(
     // Vast startup/config do not apply to Modal's default Debian image.
     let vast = flags.provider.is_none_or(|p| p == Provider::Vast);
     if vast {
-        crate::vast::startup::run_script(deadline, mode)?;
+        crate::vast::startup::run_script(deadline, mode, None)?;
     }
     let image = mode.image_key();
     if vast && !matches!(cfg.get(image), Some(Value::Str(name)) if !name.is_empty()) {
         return Err(Error::usage(format!("{image} must be a non-empty string.")));
     }
+    let path = LaunchPath::choose(&ctx.env, vast, source.as_ref(), !env.is_empty());
     Ok(Prepared {
         now,
         expire,
@@ -907,6 +964,7 @@ fn prepare(
         cfg,
         mode,
         detached,
+        path,
     })
 }
 
@@ -961,6 +1019,17 @@ fn forwarded_env(ctx: &Ctx, flags: &RunFlags) -> Result<String> {
 }
 
 /// Every `gpu run` result field, in contract order, before hardware is chosen.
+fn report_path(ctx: &Ctx, path: &LaunchPath) {
+    ctx.result("launch_path", Value::str(path.name()));
+    ctx.result(
+        "launch_path_reason",
+        match path {
+            LaunchPath::Ssh(reason) => Value::str(reason.text()),
+            LaunchPath::Boot(_) => Value::Null,
+        },
+    );
+}
+
 fn report_plan(ctx: &Ctx, flags: &RunFlags, job: &Prepared) {
     ctx.result(
         "provider",
@@ -978,6 +1047,7 @@ fn report_plan(ctx: &Ctx, flags: &RunFlags, job: &Prepared) {
         "log_path",
         "log_tail",
         "downloaded_bytes",
+        "timings",
     ] {
         ctx.result(key, Value::Null);
     }
@@ -993,6 +1063,7 @@ fn report_plan(ctx: &Ctx, flags: &RunFlags, job: &Prepared) {
         ctx.result("source_ref", Value::str(&source.git_ref));
         ctx.result("source_commit", Value::str(&source.commit));
     }
+    report_path(ctx, &job.path);
     ctx.result("uploaded_files", Value::Int(job.upload.files.len() as i64));
     if flags.dry_run {
         ctx.result(
@@ -1159,22 +1230,41 @@ fn execute(
 ) -> Result<()> {
     let ctx = phase.ctx;
     let timeout = flags.timeout.unwrap_or(backend.readiness_timeout());
+    // The boot path publishes its kit and adds its starter to the onstart
+    // script before anything is rented.
+    let boot = match &job.path {
+        LaunchPath::Boot(drop) => Some(BootStart::publish(
+            ctx, flags, job, &*backend, drop, request, timeout,
+        )?),
+        LaunchPath::Ssh(_) => None,
+    };
+    let request = boot.as_ref().map_or(request, |boot| &boot.request);
     let backend_key = backend.provider().key();
     let mut reservation = crate::spend::reserve(ctx, session.ledger)?;
     session.stage.request()?;
+    session
+        .timings
+        .borrow_mut()
+        .requested(epoch(ctx.clock.now()));
+    let timings = &session.timings;
     let launched = backend.launch(ctx, request, job.deadline, timeout, &mut |id, named| {
         // Record ownership before any local I/O can fail. Launch readiness
         // failures must still reach provider-state-verified destruction.
         session.stage.created(id)?;
         session.created_at = ctx.clock.now().as_second();
+        timings
+            .borrow_mut()
+            .mark(Mark::Created, epoch(ctx.clock.now()));
         crate::spend::claim_best_effort(
             ctx,
             reservation.take(),
             &crate::spend::key(backend_key, id),
         );
-        session.run_id = match named {
-            Some(named) => named.into(),
-            None => format!("{}-{id}", job.now.strftime("%Y%m%dT%H%M%SZ")),
+        session.run_id = match (named, &boot) {
+            (Some(named), _) => named.into(),
+            // The boot script already uses the ID the kit was made with.
+            (None, Some(boot)) => boot.run_id.clone(),
+            (None, None) => format!("{}-{id}", job.now.strftime("%Y%m%dT%H%M%SZ")),
         };
         session.local = results.join(&session.run_id);
         fs::rename(staging, &session.local)
@@ -1186,6 +1276,9 @@ fn execute(
         );
         session.stage.booting()
     });
+    for (mark, at) in backend.launch_marks() {
+        session.timings.borrow_mut().mark(mark, at);
+    }
     let id = match launched {
         Err(error) if error.is_rejection() && session.stage.id().is_none() => {
             crate::spend::release_best_effort(ctx, reservation.take());
@@ -1193,11 +1286,26 @@ fn execute(
         }
         launched => launched?,
     };
-    session.stage.uploading()?;
     let run_id = session.run_id.clone();
     let jobdir = format!("/workspace/gpu-run-{run_id}");
     let root = format!("/root/.local/state/gpu-run/{run_id}");
     session.paths = Some((root.clone(), jobdir.clone()));
+    if let Some(boot) = &boot {
+        boot.wait(phase, flags, backend, &id, &root, &jobdir, session)?;
+        if job.detached {
+            return Ok(());
+        }
+        return follow(
+            phase,
+            backend,
+            &id,
+            &root,
+            &run_id,
+            job.deadline,
+            &session.local,
+        );
+    }
+    session.stage.uploading()?;
     ctx.check_cancelled()?;
     phase.set("upload");
     let command = backend.upload(format!(
@@ -1216,37 +1324,18 @@ fn execute(
         1,
         "Upload failed; instance will be destroyed.",
     )?;
+    session
+        .timings
+        .borrow_mut()
+        .mark(Mark::UploadDone, epoch(ctx.clock.now()));
     ctx.check_cancelled()?;
-    let mut config = format!("FORWARDED={}\n", shell_quote(&job.env));
-    for (key, value) in [
-        ("JOBDIR", jobdir.clone()),
-        ("OUTPUTS", flags.outputs.clone()),
-        ("SETUP", job.setup.clone()),
-        ("COMMAND", shell_join(&flags.command)),
-        ("DEADLINE", job.deadline.as_second().to_string()),
-        (
-            "JOB_DEADLINE",
-            (job.deadline.as_second() - DOWNLOAD_RESERVE).to_string(),
-        ),
-        ("LINGER", job.linger.to_string()),
-        (
-            "WAIT_FOR_STARTUP",
-            if backend.wait_for_startup() { "1" } else { "0" }.into(),
-        ),
-    ] {
-        config.push_str(&format!("{key}={}\n", shell_quote(&value)));
-    }
-    if job.detached {
-        config.push_str("DETACHED=1\n");
-    }
-    let hook = backend.hook(&id);
-    let payload = format!(
-        "{}GPU_RUN_SOURCE={}\nGPU_RUN_CONFIG={}\nGPU_RUN_HOOK={}\nGPU_RUN_OUTPUTS_HOOK={}\n{REMOTE_SOURCE}",
-        backend.start_prelude(&jobdir, &flags.outputs),
-        shell_quote(REMOTE_SOURCE),
-        shell_quote(&config),
-        shell_quote(&hook),
-        shell_quote(backend.outputs_hook())
+    let config = job_config(flags, job, &jobdir, backend.wait_for_startup());
+    let payload = start_payload(
+        backend,
+        &jobdir,
+        &flags.outputs,
+        &config,
+        &backend.hook(&id),
     );
     let start = format!(
         "bash -s -- start {} {}",
@@ -1281,6 +1370,172 @@ fn execute(
         job.deadline,
         &session.local,
     )
+}
+
+/// The job's settings, as the runner reads them from `ROOT/config`.
+fn job_config(flags: &RunFlags, job: &Prepared, jobdir: &str, wait_for_startup: bool) -> String {
+    let mut config = format!("FORWARDED={}\n", shell_quote(&job.env));
+    for (key, value) in [
+        ("JOBDIR", jobdir.to_string()),
+        ("OUTPUTS", flags.outputs.clone()),
+        ("SETUP", job.setup.clone()),
+        ("COMMAND", shell_join(&flags.command)),
+        ("DEADLINE", job.deadline.as_second().to_string()),
+        (
+            "JOB_DEADLINE",
+            (job.deadline.as_second() - DOWNLOAD_RESERVE).to_string(),
+        ),
+        ("LINGER", job.linger.to_string()),
+        (
+            "WAIT_FOR_STARTUP",
+            if wait_for_startup { "1" } else { "0" }.into(),
+        ),
+    ] {
+        config.push_str(&format!("{key}={}\n", shell_quote(&value)));
+    }
+    if job.detached {
+        config.push_str("DETACHED=1\n");
+    }
+    config
+}
+
+/// What `bash -s -- start|boot ROOT TOKEN` reads on stdin: the backend's
+/// prelude, the runner, its config and hooks, then the runner itself.
+fn start_payload(
+    backend: &dyn RunBackend,
+    jobdir: &str,
+    outputs: &str,
+    config: &str,
+    hook: &str,
+) -> String {
+    format!(
+        "{}GPU_RUN_SOURCE={}\nGPU_RUN_CONFIG={}\nGPU_RUN_HOOK={}\nGPU_RUN_OUTPUTS_HOOK={}\n{REMOTE_SOURCE}",
+        backend.start_prelude(jobdir, outputs),
+        shell_quote(REMOTE_SOURCE),
+        shell_quote(config),
+        shell_quote(hook),
+        shell_quote(backend.outputs_hook())
+    )
+}
+
+/// One attempt on the boot path: the kit published for it (removed when
+/// the attempt ends), the create request whose onstart script starts it,
+/// and what the CLI's boot check sends.
+struct BootStart {
+    run_id: String,
+    kit: boot::Kit,
+    request: Value,
+    config: String,
+}
+
+impl BootStart {
+    fn publish(
+        ctx: &Ctx,
+        flags: &RunFlags,
+        job: &Prepared,
+        backend: &dyn RunBackend,
+        drop: &KitDrop,
+        request: &Value,
+        timeout: f64,
+    ) -> Result<BootStart> {
+        let source = job
+            .source
+            .as_ref()
+            .ok_or_else(|| Error::msg("Internal error: the boot path needs a source commit."))?;
+        // The instance starts the job before the CLI knows the instance ID,
+        // so the run ID comes first: the time and a random suffix.
+        let run_id = format!(
+            "{}-b{}",
+            job.now.strftime("%Y%m%dT%H%M%SZ"),
+            boot::random_hex(4)?
+        );
+        let jobdir = format!("/workspace/gpu-run-{run_id}");
+        let config = job_config(flags, job, &jobdir, backend.wait_for_startup());
+        // The expiry hook names the instance, which does not exist yet; the
+        // boot check installs it.
+        let payload = start_payload(backend, &jobdir, &flags.outputs, &config, "");
+        let starter = BootJob {
+            run_id: &run_id,
+            commit: &source.commit,
+        };
+        let expires_at = ctx.clock.now().as_second() + timeout.ceil() as i64 + KIT_GRACE;
+        let kit = boot::Kit::publish(
+            drop,
+            &KitContents {
+                code: job.upload.archive.path(),
+                start: &payload,
+                boot: &starter.script(),
+                commit: &source.commit,
+            },
+            expires_at,
+        )?;
+        let request = backend.boot_request(request, job.deadline, &starter.starter_line(&kit))?;
+        Ok(BootStart {
+            run_id,
+            kit,
+            request,
+            config,
+        })
+    }
+
+    /// Once the instance answers SSH and its expiry is verified: check until
+    /// the boot script started the job or gave up on it (the runner records
+    /// that as a failed job), then move to `Started`. A kit never fetched by
+    /// its expiry is a host that failed before the job started.
+    #[allow(clippy::too_many_arguments)]
+    fn wait(
+        &self,
+        phase: &Phase,
+        flags: &RunFlags,
+        backend: &dyn RunBackend,
+        id: &str,
+        root: &str,
+        jobdir: &str,
+        session: &mut Session,
+    ) -> Result<()> {
+        let ctx = phase.ctx;
+        phase.set("boot");
+        let payload = start_payload(
+            backend,
+            jobdir,
+            &flags.outputs,
+            &self.config,
+            &backend.hook(id),
+        );
+        let check = format!(
+            "bash -s -- boot {} {}",
+            shell_quote(root),
+            shell_quote(&self.run_id)
+        );
+        loop {
+            ctx.check_cancelled()?;
+            let output = checked(
+                ctx,
+                backend,
+                &backend
+                    .remote(&check, 30.0)
+                    .stdin(Input::Text(payload.clone())),
+                "Checking the job on the instance failed; instance will be destroyed.",
+            )?;
+            match output.stdout.trim() {
+                "started" | "failed" => return session.stage.boot_started(),
+                "waiting" if ctx.clock.now().as_second() < self.kit.expires_at => {
+                    ctx.clock.sleep(BOOT_POLL)
+                }
+                "waiting" => {
+                    return Err(Error::status(
+                        ExitCode::WaitTimeout,
+                        "The instance did not fetch the job's code before its download expired; the command was not started and the instance will be destroyed.",
+                    ))
+                }
+                other => {
+                    return Err(Error::msg(format!(
+                        "Unexpected reply from the job check on the instance: {other}"
+                    )))
+                }
+            }
+        }
+    }
 }
 
 /// After a created instance's job ends, however it ended: recover the log
@@ -1339,7 +1594,16 @@ fn settle(owned: &Owned, mut outcome: Result<()>, started: f64) -> (Result<()>, 
         } else if recover(owned, paths, &mut outcome) {
             failure_phase = Value::str("download");
         }
+        if ctx.interrupts() < 2 {
+            session.timings.borrow_mut().merge(&remote_timings(
+                ctx,
+                backend,
+                &paths.0,
+                &session.run_id,
+            ));
+        }
     }
+    report_timings(ctx, session);
     phase.set("cleanup");
     let cleaned = backend.destroy(ctx, id);
     let mut billed_seconds = None;
@@ -1522,6 +1786,8 @@ pub(crate) struct Status {
     pub(crate) exit: Option<i32>,
     pub(crate) timed: bool,
     pub(crate) size: u64,
+    /// The marks the instance recorded, when they were asked for.
+    pub(crate) times: Timings,
 }
 pub(crate) fn parse_status(text: &str) -> Option<Status> {
     let fields: Vec<_> = text.trim().split('\t').collect();
@@ -1537,6 +1803,7 @@ pub(crate) fn parse_status(text: &str) -> Option<Status> {
         },
         timed: fields[2] == "1",
         size: fields[3].parse().ok()?,
+        times: Timings::default(),
     })
 }
 

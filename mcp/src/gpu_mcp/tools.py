@@ -22,7 +22,7 @@ from typing import Any
 
 from mcp.server.mcpserver.exceptions import ToolError as SdkToolError
 
-from . import gpu
+from . import gpu, kits
 from .audit import Audit
 from .config import Config, parse_duration
 from .ledger import Ledger, LedgerError
@@ -134,7 +134,9 @@ class GpuTools:
             timeout = self.config.limits.read_timeout_seconds
         cwd = cwd or self.config.data_dir
         cwd.mkdir(parents=True, exist_ok=True, mode=0o700)
-        return await gpu.run(self.config.gpu_binary, args, cwd, timeout)
+        # The kit server's directory and URL: gpu job start then starts a repo
+        # job from the instance's boot script (docs/usage.md, Boot-started jobs).
+        return await gpu.run(self.config.gpu_binary, args, cwd, timeout, kits.kit_env(self.config))
 
     def _owner(self, caller: str) -> str:
         try:
@@ -696,7 +698,7 @@ JOB_FIELDS = (
     "job_id", "state", "exit_code", "timed_out", "elapsed_seconds", "cost_usd", "price_per_hour",
     "gpu", "mode", "id", "owner", "expires_at", "outputs_collected", "destroyed", "destroy_pending", "command",
     "source_repo", "source_ref", "source_commit", "provider_status", "stale", "warning",
-    "log_bytes", "retained_until",
+    "log_bytes", "retained_until", "timings",
 )
 
 

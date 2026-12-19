@@ -340,6 +340,7 @@ fn persistent_transport_failure_stops_after_a_small_budget() {
     assert!(clock.elapsed() <= 120.0);
 }
 
+mod boot_path;
 mod expiry_prompt;
 mod fake_vast;
 mod known_good;

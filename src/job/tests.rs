@@ -26,6 +26,7 @@ fn record() -> Record {
         job: Job::Booting,
         instance_state: Instance::Up,
         collection: Outputs::Pending,
+        timings: Default::default(),
     }
 }
 
@@ -41,6 +42,7 @@ fn live(phase: &str, exit: Option<i32>, timed: bool) -> Seen {
             exit,
             timed,
             size: 0,
+            times: Default::default(),
         },
     )
 }

@@ -391,23 +391,48 @@ fn refresh_from(
     Ok(seen)
 }
 
+/// What the instance list says about an instance kept with `--linger`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Lingering {
+    /// The list could not be read.
+    ListFailed,
+    /// Running, or gone (and now recorded as gone).
+    Checked,
+    /// Listed but not running: this provider status. A stopped or exited
+    /// instance still bills, and its expiry cannot run.
+    Down(String),
+}
+
 /// Record an instance kept with `--linger` as gone once the instance list
-/// no longer has it, and settle its spend, without connecting to it.
-fn gone_from_list(ctx: &Ctx, record: &mut Record, live: &Result<Vec<Dict>>) -> Result<()> {
+/// no longer has it, and settle its spend, without connecting to it. A
+/// stopped or exited instance is recorded as stopped.
+fn gone_from_list(ctx: &Ctx, record: &mut Record, live: &Result<Vec<Dict>>) -> Result<Lingering> {
     let Ok(live) = live else {
-        return Ok(());
+        return Ok(Lingering::ListFailed);
     };
-    let gone = match vast::find_instance(live, &record.instance) {
-        None => true,
-        Some(instance) => {
-            instance.get("actual_status").and_then(Value::as_str) == Some("destroyed")
+    let status = vast::find_instance(live, &record.instance).map(|instance| {
+        instance
+            .get("actual_status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+    });
+    let now = ctx.clock.now().as_second();
+    match status {
+        None | Some("destroyed") => {
+            if fold(record, Observed::Gone, now) {
+                save(ctx, record)?;
+                settle(ctx, record);
+            }
+            Ok(Lingering::Checked)
         }
-    };
-    if gone && fold(record, Observed::Gone, ctx.clock.now().as_second()) {
-        save(ctx, record)?;
-        settle(ctx, record);
+        Some("running") => Ok(Lingering::Checked),
+        Some(other) => {
+            if stopped(other) && fold(record, Observed::Stopped, now) {
+                save(ctx, record)?;
+            }
+            Ok(Lingering::Down(crate::redact::redact_text(other)))
+        }
     }
-    Ok(())
 }
 
 /// Replace a destroyed job's spend estimate with its rate times the time
@@ -929,7 +954,11 @@ pub fn ls(ctx: &Ctx, owner: Option<&str>) -> Result<()> {
             if record.collected() {
                 // Outputs are local and the instance lingers: the list alone
                 // says whether it is gone, with no connection to it.
-                gone_from_list(ctx, record, live)?;
+                match gone_from_list(ctx, record, live)? {
+                    Lingering::ListFailed => unreachable += 1,
+                    Lingering::Down(status) => provider = Some(status),
+                    Lingering::Checked => {}
+                }
             } else {
                 match refresh_from(ctx, record, live, REFRESH_CONNECT_TIMEOUT)? {
                     Seen::Unreachable(_) => unreachable += 1,

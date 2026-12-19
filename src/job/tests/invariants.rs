@@ -386,6 +386,56 @@ fn a_lingering_instance_found_gone_by_ls_is_recorded_and_settled() {
     assert!((total - 0.36).abs() < 0.01, "{total}");
 }
 
+/// A lingering instance that is listed but stopped or exited still bills
+/// and cannot expire: `ls` records it stopped and reports its provider
+/// status, as it does for a job not collected yet. A list it cannot read
+/// counts as unreachable.
+#[test]
+fn ls_reports_a_lingering_instance_that_stopped_and_a_list_it_cannot_read() {
+    for (reply, provider, unreachable) in [
+        (
+            r#"[{"id":123,"actual_status":"exited"}]"#,
+            Some("exited"),
+            0,
+        ),
+        ("not a list", None, 1),
+    ] {
+        let env = TestEnv::new();
+        let runner = FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
+            ["vastai", "show", "instances", ..] => ok(reply),
+            _ => Err(crate::process::RunError::TimedOut),
+        });
+        let ctx = env.ctx().runner(&runner).build();
+        let mut r = record();
+        r.linger = 600;
+        r.job = Job::Exited(Exit {
+            code: 0,
+            timed_out: false,
+        });
+        r.collection = Outputs::Collected;
+        save(&ctx, &mut r).unwrap();
+        ls(&ctx, None).unwrap();
+        let result = ctx.result_snapshot();
+        let entry = match result.get("jobs") {
+            Some(Value::List(jobs)) => jobs[0].as_dict().unwrap().clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            entry.get("provider_status").and_then(Value::as_str),
+            provider,
+            "{reply}"
+        );
+        assert_eq!(result.get("unreachable"), Some(&Value::Int(unreachable)));
+        let saved = load(&ctx, &r.job_id).unwrap();
+        let state = if provider.is_some() {
+            Instance::Stopped
+        } else {
+            r.instance_state
+        };
+        assert_eq!(saved.instance_state, state, "{reply}");
+    }
+}
+
 /// The same refresh never connects to a lingering instance that is still
 /// listed: its job is over and its outputs are local, so `ls` stays fast and
 /// the record keeps its state.

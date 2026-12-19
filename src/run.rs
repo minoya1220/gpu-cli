@@ -26,7 +26,7 @@ pub(crate) mod stage;
 mod tests;
 pub(crate) mod timings;
 
-use boot::{BootJob, KitContents, KitDrop, LaunchPath};
+use boot::{BootJob, KitContents, KitDrop, LaunchPath, SshReason};
 use retry::Attempt;
 pub(crate) use stage::Stage;
 use timings::{epoch, Mark, Timings};
@@ -429,7 +429,7 @@ fn run_inner(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, cwd: &Path, detached: bool
     if detached && flags.provider.is_some_and(|p| p != Provider::Vast) {
         return Err(crate::job::vast_only());
     }
-    let job = prepare(ctx, flags, cfg, cwd, detached)?;
+    let mut job = prepare(ctx, flags, cfg, cwd, detached)?;
     let phase = Phase::start(ctx, "launch");
     report_plan(ctx, flags, &job);
     let log = crate::launches::Log::new(ctx);
@@ -451,6 +451,9 @@ fn run_inner(ctx: &Ctx, flags: &RunFlags, cfg: &Dict, cwd: &Path, detached: bool
         )
     };
     let (mut backend, selected, mut offer) = select_backend(ctx, flags, &job, &bad, &prefer)?;
+    let path = std::mem::replace(&mut job.path, LaunchPath::Ssh(SshReason::Provider));
+    job.path = path.for_provider(backend.provider());
+    report_path(ctx, &job.path);
     if detached && backend.provider() != Provider::Vast {
         return Err(crate::job::vast_only());
     }
@@ -1016,6 +1019,17 @@ fn forwarded_env(ctx: &Ctx, flags: &RunFlags) -> Result<String> {
 }
 
 /// Every `gpu run` result field, in contract order, before hardware is chosen.
+fn report_path(ctx: &Ctx, path: &LaunchPath) {
+    ctx.result("launch_path", Value::str(path.name()));
+    ctx.result(
+        "launch_path_reason",
+        match path {
+            LaunchPath::Ssh(reason) => Value::str(reason.text()),
+            LaunchPath::Boot(_) => Value::Null,
+        },
+    );
+}
+
 fn report_plan(ctx: &Ctx, flags: &RunFlags, job: &Prepared) {
     ctx.result(
         "provider",
@@ -1049,14 +1063,7 @@ fn report_plan(ctx: &Ctx, flags: &RunFlags, job: &Prepared) {
         ctx.result("source_ref", Value::str(&source.git_ref));
         ctx.result("source_commit", Value::str(&source.commit));
     }
-    ctx.result("launch_path", Value::str(job.path.name()));
-    ctx.result(
-        "launch_path_reason",
-        match &job.path {
-            LaunchPath::Ssh(reason) => Value::str(reason.text()),
-            LaunchPath::Boot(_) => Value::Null,
-        },
-    );
+    report_path(ctx, &job.path);
     ctx.result("uploaded_files", Value::Int(job.upload.files.len() as i64));
     if flags.dry_run {
         ctx.result(

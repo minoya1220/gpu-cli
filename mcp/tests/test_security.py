@@ -76,6 +76,16 @@ def test_sec1_the_browser_cookie_is_scoped_and_one_per_login(client, github):
         assert back.status_code == 302 and "code=" in back.headers["location"]
 
 
+def test_sec1_the_cookie_is_dropped_however_the_login_ends(client, github):
+    client_id = register(client).json()["client_id"]
+    state = github_state(authorize(client, client_id))
+    # GitHub sends the browser back without a code: the user cancelled.
+    back = client.get("/github/callback", params={"state": state}, follow_redirects=False)
+    assert back.status_code == 302 and "error=access_denied" in back.headers["location"]
+    assert auth.login_cookie(state) in back.headers["set-cookie"]
+    assert "Max-Age=0" in back.headers["set-cookie"]
+
+
 # SEC-2: unauthenticated /authorize calls cannot grow memory or lock out logins
 
 def test_sec2_pending_logins_are_bounded(client):
@@ -111,7 +121,8 @@ def test_sec2_clients_held_open_by_pending_logins_cannot_lock_out_registration(c
 
 # SEC-3: a replayed refresh token revokes the whole login --------------------
 
-def test_sec3_replayed_refresh_token_revokes_the_family(client, github, fake_gpu, config):
+def test_sec3_replayed_refresh_token_revokes_the_family(client, github, fake_gpu, config, monkeypatch):
+    monkeypatch.setattr(auth, "REFRESH_RETRY_SECONDS", 0)  # the replay comes after the retry window
     fake_gpu.reply("job ls", {"jobs": []})
     tok, client_id = tokens(client, github)
     # Whoever refreshes first (here, a thief) gets new tokens.
@@ -129,6 +140,33 @@ def test_sec3_replayed_refresh_token_revokes_the_family(client, github, fake_gpu
     assert ("refresh", "refused") in [(e["tool"], e["status"]) for e in audit_lines(config)]
     # The used token is remembered only by its hash.
     assert tok["refresh_token"] not in (config.data_dir / "oauth.json").read_text()
+
+
+def refresh(client, client_id, token):
+    return client.post("/token", data={"grant_type": "refresh_token", "refresh_token": token,
+                                       "client_id": client_id})
+
+
+def test_sec3_a_quick_retry_by_the_client_does_not_log_it_out(client, github, fake_gpu, config):
+    """A client that resends a refresh token it just used, say after a lost
+    reply, gets invalid_grant but keeps the tokens the first request returned."""
+    fake_gpu.reply("job ls", {"jobs": []})
+    tok, client_id = tokens(client, github)
+    new = refresh(client, client_id, tok["refresh_token"]).json()
+    assert refresh(client, client_id, tok["refresh_token"]).status_code == 400
+    assert list_jobs(client, new["access_token"]).status_code == 200
+    assert refresh(client, client_id, new["refresh_token"]).status_code == 200
+    assert ("refresh", "refused") not in [(e["tool"], e["status"]) for e in audit_lines(config)]
+
+
+def test_sec3_a_replay_after_the_new_token_was_used_still_revokes(client, github, fake_gpu):
+    fake_gpu.reply("job ls", {"jobs": []})
+    tok, client_id = tokens(client, github)
+    second = refresh(client, client_id, tok["refresh_token"]).json()
+    third = refresh(client, client_id, second["refresh_token"]).json()
+    # The first token comes back within the retry window, but the family has moved on.
+    assert refresh(client, client_id, tok["refresh_token"]).status_code == 400
+    assert list_jobs(client, third["access_token"]).status_code == 401
 
 
 def test_sec3_replay_by_another_client_does_not_revoke(client, github, fake_gpu):

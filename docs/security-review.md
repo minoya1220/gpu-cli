@@ -16,7 +16,7 @@ against Vast, GitHub or a live server: every finding is shown by a local test.
 
 | ID | Severity | Where | Finding | Status |
 |----|----------|-------|---------|--------|
-| SEC-1 | Medium | `auth.py` | A login can be finished by a browser that did not start it | Fixed |
+| SEC-1 | Medium | `auth.py` | A login can be finished by a browser that did not start it | Partly fixed |
 | SEC-2 | Medium | `auth.py` | Unbounded pending logins; logins nobody finishes can lock out registration | Fixed |
 | SEC-3 | Low | `auth.py` | A replayed refresh token is not detected | Fixed |
 | SEC-4 | Medium, Low with the documented setup | `tools.py` | Any allowed caller can run any repository the server's git credentials reach | Fixed (opt-in list) |
@@ -47,7 +47,20 @@ redirect to GitHub, one per login (`gpu_mcp_login_<hash of state>`, scoped to
 callback refuses a state whose cookie is missing or wrong, before asking
 GitHub anything, and audits it. The cookie is set on the response to the
 browser that asked `/authorize`, so a link sent to someone else carries no
-cookie. Tests: `test_sec1_*` in `mcp/tests/test_security.py`.
+cookie. Tests: `test_sec1_*` in `mcp/tests/test_security.py`. The callback
+drops the cookie however the login ends.
+
+Not closed: the attacker can send the `/authorize` link instead of the GitHub
+link. Every value the login is bound to (client, redirect, `state`, PKCE
+challenge) is in that link's query string, so the user's browser follows it,
+sets the cookie itself, and the login finishes as before. The cookie stops the
+GitHub-link variant only. What remains rests on the redirect allowlist, which
+sends codes only to claude.ai, and on claude.ai checking its own `state`. A
+consent page at `/authorize` (naming the client and redirect, with a
+CSRF-protected POST before the GitHub redirect) is what the MCP specification
+asks of a proxy with a static upstream client, but here it would show the same
+redirect as a real login, so it would help only a user who reads the client's
+name. Left as the owner's call.
 
 ## SEC-2: pending logins are unbounded and can lock out registration (Medium)
 
@@ -62,6 +75,12 @@ When the store is full after dropping idle clients, clients that are only
 mid-login (no live token) go too, oldest first, with their logins. A client
 with a live token is never dropped. Tests: `test_sec2_*`.
 
+This bounds memory and keeps registration open; it does not stop a flood of
+registrations and logins from pushing out a login in progress (the user then
+starts again). Closing that needs rate limiting, or refusing new logins instead
+of dropping young ones, which trades one denial of service for another. Not
+done.
+
 ## SEC-3: a replayed refresh token is not detected (Low)
 
 Refresh rotated the token but gave the new pair a new family and forgot the
@@ -73,7 +92,13 @@ BCP, RFC 9700 section 4.14.2) revokes the login in that case.
 Fix: rotation keeps the family, and the used token's hash, client, subject and
 family stay in `used_refresh` until the token would have expired. Presenting
 it again by the same client revokes the whole family and audits
-`refresh refused`. Tests: `test_sec3_*`.
+`refresh refused`. A retry is the exception, as RFC 9700 allows: within 60
+seconds of the refresh, and while the token it returned is unused, the old
+token gets `invalid_grant` and nothing is revoked, so a client that resends
+after a lost reply keeps its login. The cost: if a thief refreshes first and
+the rightful client's replay comes within that window, before the thief uses
+the new token, nothing is revoked. `/revoke` with a rotated
+token also revokes the family. Tests: `test_sec3_*`.
 
 ## SEC-4: any allowed caller can run any repository the server can clone (Medium; Low with the documented setup)
 

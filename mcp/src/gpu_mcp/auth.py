@@ -65,6 +65,9 @@ MAX_CLIENTS = 100
 MAX_PENDING = 256
 MAX_PENDING_PER_CLIENT = 8
 LOGIN_COOKIE = "gpu_mcp_login_"
+# A client may resend a refresh token it just used (a retry after a lost reply);
+# within this window, and while the new token is unused, that is not a replay.
+REFRESH_RETRY_SECONDS = 60
 CLIENT_GRACE_SECONDS = 3600
 SCOPE = "gpu"
 
@@ -211,8 +214,14 @@ class GitHubOAuthProvider:
 
     async def github_callback(self, request: Request) -> Response:
         """Finish the GitHub login, then send the browser back to the MCP client."""
-        self._expire()
         state = request.query_params.get("state", "")
+        response = await self._finish_login(request, state)
+        # The cookie served this login alone, however it ended.
+        response.delete_cookie(login_cookie(state), path="/github/callback")
+        return response
+
+    async def _finish_login(self, request: Request, state: str) -> Response:
+        self._expire()
         pending = self.pending.pop(state, None)
         if pending is None:
             return _page(400, "This login link expired or was already used. Start again from Claude.")
@@ -248,9 +257,7 @@ class GitHubOAuthProvider:
         )
         self.audit.write(caller=login.lower(), tool="login", status="ok")
         target = construct_redirect_uri(str(params.redirect_uri), code=auth_code, state=params.state)
-        response = RedirectResponse(target, status_code=302)
-        response.delete_cookie(login_cookie(state), path="/github/callback")
-        return response
+        return RedirectResponse(target, status_code=302)
 
     async def _github_login(self, code: str) -> tuple[str, int]:
         reply = await self.http.post(
@@ -299,10 +306,14 @@ class GitHubOAuthProvider:
     async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str) -> RefreshToken | None:
         used = self.store.data["used_refresh"].get(_hash(refresh_token))
         if used and used.get("client_id") == client.client_id and used.get("expires_at", 0) > time.time():
+            if (time.time() - used.get("used_at", 0) < REFRESH_RETRY_SECONDS
+                    and used.get("successor") in self.store.data["refresh"]):
+                # Most likely the same client retrying: refuse, but keep its new tokens.
+                return None
             # Replay of a rotated token: whoever refreshed first may be a thief.
             self._revoke_family(used.get("family"))
             self.audit.write(caller=used.get("subject"), tool="refresh", status="refused",
-                             error="refresh token used twice; its login was revoked")
+                             error="a rotated refresh token was presented again; its login was revoked")
             return None
         raw = self.store.data["refresh"].get(_hash(refresh_token))
         if not raw or raw["client_id"] != client.client_id or raw["expires_at"] < time.time():
@@ -321,8 +332,12 @@ class GitHubOAuthProvider:
         family = old.get("family")
         self.store.data["used_refresh"][key] = {k: old.get(k) for k in ("client_id", "subject", "family", "expires_at")}
         self._revoke_family(family)
-        return self._issue(client.client_id, refresh_token.subject, refresh_token.resource, old.get("github_id"),
-                           family)
+        issued = self._issue(client.client_id, refresh_token.subject, refresh_token.resource, old.get("github_id"),
+                             family)
+        self.store.data["used_refresh"][key].update(used_at=int(time.time()),
+                                                    successor=_hash(issued.refresh_token or ""))
+        self.store.save()
+        return issued
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         raw = self.store.data["access"].get(_hash(token))

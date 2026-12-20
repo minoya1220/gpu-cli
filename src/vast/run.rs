@@ -161,7 +161,7 @@ impl RunBackend for VastBackend {
             ));
         }
         let request = vast::run_request(&offer, self.mode, flags.disk, cfg, deadline, label)
-            .and_then(|request| vast::argv(&request).map(|_| Value::List(request)));
+            .map(|request| request.to_value());
         Ok(RunPlan {
             gpu: offer.get("gpu_name").cloned().unwrap_or(Value::Null),
             rate,
@@ -181,11 +181,14 @@ impl RunBackend for VastBackend {
             "Vast may have created an instance; boot expiry is {deadline}. Check: gpu ls"
         )));
         ctx.result("created", Value::Null);
-        let request = request
-            .as_list()
+        let request = vast::CreateRequest::from_value(request)
             .ok_or_else(|| Error::msg("Invalid Vast run request.").rejected())?;
-        let reply = Vast::new(ctx).create(request).inspect_err(|_| {
-            if let Some(notice) = ctx.interrupt_notice() {
+        let reply = Vast::new(ctx).create(&request).inspect_err(|error| {
+            // A refusal means Vast rented nothing.
+            if error.is_rejection() {
+                ctx.result("created", Value::Bool(false));
+                ctx.set_interrupt_notice(None);
+            } else if let Some(notice) = ctx.interrupt_notice() {
                 let _ = ctx.eprintln(&notice);
             }
         })?;

@@ -19,13 +19,14 @@ const OFFERS: &str = r#"[
 /// Vast with two offers that creates instance 123 from any of them and
 /// answers SSH; it records which offer each create named.
 fn fake_vast(created: Arc<std::sync::Mutex<Vec<String>>>) -> Arc<FakeRunner> {
-    FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", "offers", ..] => ok(OFFERS),
-        ["vastai", "create", "instance", offer, ..] => {
+    FakeRunner::new(move |cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => offers_reply(OFFERS),
+        ["PUT", path] if path.starts_with("/api/v0/asks/") => {
+            let offer = path.trim_end_matches('/').rsplit('/').next().unwrap();
             created.lock().unwrap().push(offer.to_string());
-            ok(r#"{"success": true, "new_contract": 123}"#)
+            http(200, r#"{"success": true, "new_contract": 123}"#)
         }
-        ["vastai", "show", "instances", "--raw"] => ok(
+        ["GET", "/api/v1/instances/"] => instances_page(
             r#"[{"id": 123, "actual_status": "running", "ssh_host": "ssh1.vast.ai", "ssh_port": 22}]"#,
         ),
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ..]
@@ -161,12 +162,7 @@ fn gpu_up_yes_prefers_a_known_good_machine_and_never_overrides_offer() {
     let picked = up(&[]);
     assert_eq!(picked.get("price_per_hour"), Some(&Value::Float(0.36)));
     assert_eq!(picked.get("known_good"), Some(&Value::Bool(true)));
-    let request = picked.get("request").and_then(Value::as_list).unwrap();
-    let at = request
-        .iter()
-        .position(|a| *a == Value::str("instance"))
-        .unwrap();
-    assert_eq!(request[at + 1], Value::str("2"), "{request:?}");
+    assert_eq!(request_offer(&picked), "2");
     let named = up(&["--offer", "1"]);
     assert_eq!(named.get("price_per_hour"), Some(&Value::Float(0.3)));
     assert!(

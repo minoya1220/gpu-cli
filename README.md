@@ -6,8 +6,8 @@ Every launch rents a paid machine. Use `--expire` where supported, and check `gp
 
 ## Install
 
-1. Install [Rust](https://rustup.rs/), the [`vastai` CLI](https://github.com/vast-ai/vast-python) and [GitHub CLI](https://cli.github.com/).
-2. Sign in to `vastai`, and run `gh auth login` so `gpu` can list your repos.
+1. Install [Rust](https://rustup.rs/), [GitHub CLI](https://cli.github.com/) and `curl`.
+2. Give `gpu` your Vast API key: set `VAST_API_KEY`, or save the key in `~/.config/vastai/vast_api_key` (where `vastai set api-key` saves it; `gpu` looks there second and needs no `vastai`). Run `gh auth login` so `gpu` can list your repos.
 3. From this checkout:
 
    ```sh

@@ -361,7 +361,7 @@ fn test_cli_dispatch() {
         let listed = format!(
             r#"[{{"id": {instance}, "actual_status": "running", "ssh_host": "ssh1.vast.ai", "ssh_port": 22}}]"#
         );
-        let runner = fake_vast(dicts(&listed), move |cmd| match strs(&cmd.argv)[..] {
+        let runner = fake_vast(dicts(&listed), move |cmd| match strs(&words(cmd))[..] {
             ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ..] => {
                 let status = if action == "cancel" {
                     r#"{"status": "cancelled"}"#
@@ -402,10 +402,7 @@ fn test_cli_dispatch() {
         assert_eq!(words.len() == 6, action == "arm");
         assert_eq!(ctx.ui.remaining(), 0);
         // Only the picker path lists instances before the readiness wait.
-        let listings = calls
-            .iter()
-            .filter(|a| a[..2] == ["vastai", "show"])
-            .count();
+        let listings = routed(&runner, "GET /api/v1/instances/").len();
         assert_eq!(listings, if picked { 2 } else { 1 });
     }
 }
@@ -440,7 +437,7 @@ fn test_cli_show_inactive_is_nonzero() {
         dicts(
             r#"[{"id": 123, "actual_status": "running", "ssh_host": "ssh1.vast.ai", "ssh_port": 22}]"#,
         ),
-        move |cmd| match strs(&cmd.argv)[..] {
+        move |cmd| match strs(&words(cmd))[..] {
             ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ..] => ok(&format!(
                 r#"{{"status": "inactive", "deadline": {deadline}}}"#
             )),

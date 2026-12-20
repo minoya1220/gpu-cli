@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::ctx::Clock;
-use crate::process::Output;
 use crate::testing::*;
 use crate::vast::instance::wait_for_lifecycle;
 use crate::vast::ssh_config::update_host;
@@ -23,29 +22,30 @@ fn test_lifecycle_verifies_before_reporting() {
             let runner = FakeRunner::new(move |cmd| {
                 let timeout = cmd.timeout.expect("every call has a timeout");
                 assert!(0.0 < timeout && timeout <= 60.0);
-                if cmd.argv[1] == action {
+                let method = if action == "destroy" { "DELETE" } else { "PUT" };
+                if words(cmd) == [method, "/api/v0/instances/12/"] {
                     asked.store(true, Ordering::SeqCst);
                     if outcome == "failure" {
-                        return Ok(Output::failed(1, "provider refused request"));
+                        return http(400, r#"{"msg": "provider refused request"}"#);
                     }
-                    return ok("success");
+                    return http(200, r#"{"success": true}"#);
                 }
-                assert_eq!(strs(&cmd.argv), ["vastai", "show", "instances", "--raw"]);
+                assert_eq!(words(cmd), ["GET", "/api/v1/instances/"]);
                 if asked.load(Ordering::SeqCst) {
                     counter.fetch_add(1, Ordering::SeqCst);
                     if outcome == "poll_failure" {
-                        return Ok(Output::failed(1, "provider unavailable"));
+                        return http(503, "provider unavailable");
                     }
                 }
                 let status = if outcome == "success" && counter.load(Ordering::SeqCst) >= 3 {
                     if action == "destroy" {
-                        return ok("[]");
+                        return instances_page("[]");
                     }
                     "stopped"
                 } else {
                     "running"
                 };
-                ok(&format!(
+                instances_page(&format!(
                     r#"[{{"id": 12, "gpu_name": "RTX 4090", "actual_status": "{status}", "dph_total": 0.36, "start_date": {started}}}]"#
                 ))
             });
@@ -100,14 +100,14 @@ fn down_once(record: &str, json: bool) -> String {
     let flag = asked.clone();
     let listed = format!("[{record}]");
     let runner = FakeRunner::new(move |cmd| {
-        if cmd.argv[1] == "destroy" {
+        if words(cmd)[0] == "DELETE" {
             flag.store(true, Ordering::SeqCst);
-            return ok("success");
+            return http(200, r#"{"success": true}"#);
         }
         if flag.load(Ordering::SeqCst) {
-            return ok("[]");
+            return instances_page("[]");
         }
-        ok(&listed)
+        instances_page(&listed)
     });
     let ctx = t
         .ctx()
@@ -144,7 +144,7 @@ fn test_destroy_without_a_running_estimate_keeps_the_plain_message() {
 #[test]
 fn test_stop_disappearance_is_not_stopped() {
     let t = TestEnv::new();
-    let runner = FakeRunner::new(|_| ok("[]"));
+    let runner = FakeRunner::new(|_| instances_page("[]"));
     let ctx = t
         .ctx()
         .runner(&runner)

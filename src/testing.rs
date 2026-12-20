@@ -223,6 +223,7 @@ impl TestEnv {
             .with("XDG_STATE_HOME", self.state.to_string_lossy())
             .with("PATH", self.bin.to_string_lossy())
             .with("TZ", "UTC")
+            .with("VAST_API_KEY", VAST_KEY)
     }
 
     /// An executable stub on this test's PATH.
@@ -353,6 +354,155 @@ pub fn ok(stdout: &str) -> Result<Output, RunError> {
 
 pub fn status(code: i32) -> Result<Output, RunError> {
     Ok(Output::status(code))
+}
+
+/// The sentinel Vast key every test context carries; no real key is ever read.
+pub const VAST_KEY: &str = "sentinel-vast-key-0123456789";
+
+/// A Vast API request as the transport handed it to curl.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VastCall {
+    pub method: String,
+    /// The path and query after `https://console.vast.ai`.
+    pub path: String,
+    pub body: Option<Value>,
+    /// The bearer key, when one was sent.
+    pub key: Option<String>,
+}
+
+impl VastCall {
+    /// `METHOD /path/`, without the query, to match on.
+    pub fn route(&self) -> String {
+        let path = self.path.split('?').next().unwrap_or_default();
+        format!("{} {path}", self.method)
+    }
+
+    /// The body field `key`, which the request must have.
+    pub fn field(&self, key: &str) -> &Value {
+        self.body
+            .as_ref()
+            .and_then(|body| body.get(key))
+            .unwrap_or_else(|| panic!("{} has no body field {key}", self.route()))
+    }
+}
+
+/// The Vast call `cmd` is, read from the curl config on its stdin; `None`
+/// for any other command.
+pub fn vast_call(cmd: &Cmd) -> Option<VastCall> {
+    let crate::process::Input::Text(config) = &cmd.stdin else {
+        return None;
+    };
+    if cmd.program() != "curl" {
+        return None;
+    }
+    let mut call = VastCall {
+        method: String::new(),
+        path: String::new(),
+        body: None,
+        key: None,
+    };
+    for line in config.lines() {
+        let (name, value) = line.split_once(" = ").unwrap();
+        let quoted = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+        let mut value = String::new();
+        let mut chars = quoted.unwrap().chars();
+        while let Some(c) = chars.next() {
+            value.push(if c == '\\' { chars.next().unwrap() } else { c });
+        }
+        match name {
+            "url" => call.path = value.strip_prefix("https://console.vast.ai")?.to_string(),
+            "request" => call.method = value,
+            "data-binary" => call.body = Some(json(&value)),
+            "header" => {
+                if let Some(key) = value.strip_prefix("Authorization: Bearer ") {
+                    call.key = Some(key.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    (!call.path.is_empty()).then_some(call)
+}
+
+/// Every Vast call `runner` saw, in order.
+pub fn vast_calls(runner: &FakeRunner) -> Vec<VastCall> {
+    runner.calls().iter().filter_map(vast_call).collect()
+}
+
+/// The Vast calls `runner` saw whose route starts with `prefix`, such as
+/// `"PUT /api/v0/asks/"` for creates.
+pub fn routed(runner: &FakeRunner, prefix: &str) -> Vec<VastCall> {
+    vast_calls(runner)
+        .into_iter()
+        .filter(|call| call.route().starts_with(prefix))
+        .collect()
+}
+
+/// The bodies of the offer searches `runner` saw, in order.
+pub fn searches(runner: &FakeRunner) -> Vec<Value> {
+    routed(runner, "POST /api/v0/bundles/")
+        .into_iter()
+        .map(|call| call.body.unwrap())
+        .collect()
+}
+
+/// The filters of an offer search body: everything but its order, price
+/// type, limit and disk.
+pub fn filters(body: &Value) -> Dict {
+    let skip = ["order", "type", "limit", "allocated_storage"];
+    body.as_dict()
+        .unwrap()
+        .iter()
+        .filter(|(key, _)| !skip.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+/// The filters gpu's offer query `query` sends.
+pub fn query_filters(query: &str) -> Dict {
+    filters(&Value::Dict(
+        crate::vast::search_body(query, false, "1").unwrap(),
+    ))
+}
+
+/// The offer a `--json` dry run's `request` would rent.
+pub fn request_offer(result: &Dict) -> String {
+    let request = result.get("request").expect("a request");
+    crate::vast::CreateRequest::from_value(request)
+        .expect("a create request")
+        .offer
+}
+
+/// What a fake matches a command on: `[METHOD, /path/]` for a Vast call,
+/// without the query; otherwise its argv.
+pub fn words(cmd: &Cmd) -> Vec<String> {
+    match vast_call(cmd) {
+        Some(call) => {
+            let route = call.route();
+            let (method, path) = route.split_once(' ').unwrap();
+            vec![method.to_string(), path.to_string()]
+        }
+        None => cmd.argv.clone(),
+    }
+}
+
+/// curl's output for an HTTP reply: the body, then the status that
+/// `--write-out` appends.
+pub fn http(status: u16, body: &str) -> Result<Output, RunError> {
+    Ok(Output::ok(format!("{body}\n{status}")))
+}
+
+/// One page of `GET /api/v1/instances/` holding `rows`, a JSON list.
+pub fn instances_page(rows: &str) -> Result<Output, RunError> {
+    http(
+        200,
+        &format!(r#"{{"instances": {rows}, "next_token": null}}"#),
+    )
+}
+
+/// `POST /api/v0/bundles/` answered with `offers`, a JSON list.
+pub fn offers_reply(offers: &str) -> Result<Output, RunError> {
+    http(200, &format!(r#"{{"offers": {offers}}}"#))
 }
 
 pub fn strs(argv: &[String]) -> Vec<&str> {

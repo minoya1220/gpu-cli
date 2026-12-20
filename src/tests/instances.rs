@@ -27,34 +27,34 @@ pub fn instances() -> Vec<Dict> {
     dicts(INSTANCES)
 }
 
-/// A stateful fake `vastai`: `show` lists the live instances, `destroy`
-/// removes one, `stop` marks it stopped. `other` answers everything else.
+/// A stateful fake Vast API: the instance list shows the live instances,
+/// destroy removes one, stop marks it stopped. `other` answers everything else.
 pub fn fake_vast(
     live: Vec<Dict>,
     other: impl Fn(&Cmd) -> Result<Output, RunError> + Send + Sync + 'static,
 ) -> Arc<FakeRunner> {
     let live = Arc::new(Mutex::new(live));
     FakeRunner::new(move |cmd| {
-        let argv = strs(&cmd.argv);
-        if argv[0] != "vastai" {
+        let Some(call) = vast_call(cmd) else {
             return other(cmd);
-        }
+        };
         let mut live = live.lock().unwrap();
-        if argv[..3] == ["vastai", "show", "instances"] {
+        if call.route() == "GET /api/v1/instances/" {
             let list = Value::List(live.iter().cloned().map(Value::Dict).collect());
-            return ok(&pyjson::dumps(&list, None));
+            return instances_page(&pyjson::dumps(&list, None));
         }
-        let id_matches = |item: &Dict| py_str(item.get("id").unwrap()) == argv[3];
-        match argv[1] {
-            "destroy" => live.retain(|item| !id_matches(item)),
-            "stop" => {
+        let id = call.path.trim_end_matches('/').rsplit('/').next().unwrap();
+        let id_matches = |item: &Dict| py_str(item.get("id").unwrap()) == id;
+        match call.method.as_str() {
+            "DELETE" => live.retain(|item| !id_matches(item)),
+            "PUT" => {
                 for item in live.iter_mut().filter(|i| id_matches(i)) {
                     item.insert("actual_status", Value::str("stopped"));
                 }
             }
-            _ => {}
+            _ => panic!("unexpected {}", call.route()),
         }
-        ok("ok")
+        http(200, r#"{"success": true}"#)
     })
 }
 
@@ -64,7 +64,7 @@ pub fn no_other(cmd: &Cmd) -> Result<Output, RunError> {
 
 /// The SSH readiness probe succeeds and any GUI editor CLI accepts.
 pub fn ssh_ready(cmd: &Cmd) -> Result<Output, RunError> {
-    match strs(&cmd.argv)[..] {
+    match strs(&words(cmd))[..] {
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", _, "true"] => {
             Ok(Output::status(0))
         }
@@ -105,7 +105,7 @@ fn test_picker_zero_one_many() {
             .pickers(&pickers)
             .build();
         assert_eq!(main(&ctx, &["stop"]), 0, "{}", err(&ctx));
-        let calls = runner.argvs();
+        let calls: Vec<Vec<String>> = runner.calls().iter().map(words).collect();
         if count == 0 {
             assert!(out(&ctx).contains("No instances"));
             assert_eq!(calls.len(), 1);
@@ -120,7 +120,7 @@ fn test_picker_zero_one_many() {
             let id = py_str(instances()[count - 1].get("id").unwrap());
             assert_eq!(
                 calls[calls.len() - 2],
-                ["vastai", "stop", "instance", id.as_str()]
+                ["PUT", format!("/api/v0/instances/{id}/").as_str()]
             );
             assert_eq!(ctx.ui.remaining(), 0);
         }
@@ -167,12 +167,12 @@ fn test_explicit_id_skips_picker() {
         assert_eq!(main(&ctx, &argv), 0, "{}", err(&ctx));
     }
     assert_eq!(
-        runner.argvs(),
+        runner.calls().iter().map(words).collect::<Vec<_>>(),
         [
-            vec!["vastai", "ssh-url", "12"],
-            vec!["vastai", "show", "instances", "--raw"],
-            vec!["vastai", "stop", "instance", "12"],
-            vec!["vastai", "show", "instances", "--raw"],
+            ["GET", "/api/v1/instances/"],
+            ["GET", "/api/v1/instances/"],
+            ["PUT", "/api/v0/instances/12/"],
+            ["GET", "/api/v1/instances/"],
         ]
     );
 }
@@ -210,11 +210,8 @@ fn test_down_selection_still_confirms_and_cancel_is_safe() {
         .pickers(&[RIGHT, "yes\r"])
         .build();
     assert_eq!(main(&ctx, &["down"]), 0, "{}", err(&ctx));
-    let calls = runner.argvs();
-    assert_eq!(
-        calls[calls.len() - 2],
-        ["vastai", "destroy", "instance", "12", "--yes"]
-    );
+    let calls: Vec<Vec<String>> = runner.calls().iter().map(words).collect();
+    assert_eq!(calls[calls.len() - 2], ["DELETE", "/api/v0/instances/12/"]);
     assert!(!read(&managed).contains("Host vast-12\n"));
     assert!(read(&managed).contains("Host vast-34\n"));
     let ctx = t
@@ -342,12 +339,14 @@ fn test_up_offers_editor_on_success() {
         let instance = dict(
             r#"{"id": 12, "actual_status": "running", "label": "ThunderKittens", "ssh_host": "ssh6.vast.ai", "ssh_port": 12345}"#,
         );
-        let runner = FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
-            ["vastai", "search", "offers", ..] => {
-                ok(r#"[{"id": 9, "dph_total": 1, "gpu_name": "H100", "num_gpus": 1}]"#)
+        let runner = FakeRunner::new(move |cmd| match strs(&words(cmd))[..] {
+            ["POST", "/api/v0/bundles/"] => {
+                offers_reply(r#"[{"id": 9, "dph_total": 1, "gpu_name": "H100", "num_gpus": 1}]"#)
             }
-            ["vastai", "create", "instance", ..] => ok(r#"{"success": true, "new_contract": 12}"#),
-            ["vastai", "show", "instances", "--raw"] => ok(&pyjson::dumps(
+            ["PUT", path] if path.starts_with("/api/v0/asks/") => {
+                http(200, r#"{"success": true, "new_contract": 12}"#)
+            }
+            ["GET", "/api/v1/instances/"] => instances_page(&pyjson::dumps(
                 &Value::List(vec![Value::Dict(instance.clone())]),
                 None,
             )),
@@ -391,7 +390,7 @@ fn test_up_offers_editor_on_success() {
     }
 }
 
-/// A running instance as `vastai show instances --raw` lists it: proxy SSH
+/// A running instance as Vast lists it: proxy SSH
 /// on `ssh_host:ssh_port`, direct SSH on `public_ipaddr` and the host port
 /// mapped to 22 (fields from a live Vast VM, with documentation addresses).
 fn listed(image: &str, ports: &str) -> Dict {

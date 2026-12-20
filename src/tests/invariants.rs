@@ -10,8 +10,8 @@ const LARGE: &str = r#"{"id": 16, "machine_id": 160, "gpu_name": "RTX 5060 Ti", 
 /// A Vast that answers every search with both cards, as a stale cache, a
 /// changed query syntax or a server-side bug would. Nothing can rent.
 fn unfiltered_vast() -> Arc<FakeRunner> {
-    FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", "offers", ..] => ok(&format!("[{SMALL}, {LARGE}]")),
+    FakeRunner::new(|cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => offers_reply(&format!("[{SMALL}, {LARGE}]")),
         _ => panic!("unexpected command: {:?}", cmd.argv),
     })
 }
@@ -44,7 +44,7 @@ fn launched(extra: &[&str]) -> String {
     let args = up(extra);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     assert_eq!(main(&ctx, &args), 0, "{}", err(&ctx));
-    super::cli::dry_run_request(&out(&ctx))[3].clone()
+    super::cli::dry_run_request(&out(&ctx)).offer
 }
 
 /// INV-O1. `gpu up` passes `--min-gpu-ram` (and the GPU name, count,
@@ -76,8 +76,8 @@ fn a_named_offer_meets_min_gpu_ram_even_if_vast_does_not_filter() {
 #[test]
 fn offers_that_all_fail_a_filter_are_refused_by_name() {
     let t = TestEnv::new();
-    let runner = FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", "offers", ..] => ok(&format!("[{SMALL}]")),
+    let runner = FakeRunner::new(|cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => offers_reply(&format!("[{SMALL}]")),
         _ => panic!("unexpected command: {:?}", cmd.argv),
     });
     let ctx = t.ctx().runner(&runner).build();

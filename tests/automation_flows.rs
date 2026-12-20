@@ -35,12 +35,12 @@ fn signals_during_json_up_preserve_created_id_and_notice() {
         let s = Sandbox::new();
         s.stub("git", "#!/bin/sh\nexit 1\n");
         s.stub(
-            "vastai",
+            "vast-api",
             r#"#!/bin/sh
 case "$1 $2" in
-'search offers') echo '[{"id":42,"gpu_name":"T4","num_gpus":1,"dph_total":0.1}]';;
-'create instance') echo '{"success":true,"new_contract":123}';;
-'show instances') touch "$HOME/polling"; echo '[{"id":123,"actual_status":"loading"}]';;
+'POST /api/v0/bundles/') echo '[{"id":42,"gpu_name":"T4","num_gpus":1,"dph_total":0.1}]';;
+'PUT /api/v0/asks/'*) echo '{"success":true,"new_contract":123}';;
+'GET /api/v1/instances/') touch "$HOME/polling"; echo '[{"id":123,"actual_status":"loading"}]';;
 *) exit 97;;
 esac
 "#,
@@ -101,7 +101,7 @@ esac
 fn signal_during_timed_exec_stops_the_isolated_ssh_child() {
     use std::time::{Duration, Instant};
     let s = Sandbox::new();
-    s.stub("vastai", "#!/bin/sh\nprintf '%s\\n' '[{\"id\":123,\"actual_status\":\"running\",\"ssh_host\":\"ssh1.vast.ai\",\"ssh_port\":22}]'\n");
+    s.stub("vast-api", "#!/bin/sh\nprintf '%s\\n' '[{\"id\":123,\"actual_status\":\"running\",\"ssh_host\":\"ssh1.vast.ai\",\"ssh_port\":22}]'\n");
     s.stub(
         "ssh",
         r#"#!/bin/sh
@@ -147,7 +147,7 @@ while [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
 
 fn ready() -> Sandbox {
     let s = Sandbox::new();
-    s.stub("vastai", "#!/bin/sh\nprintf '%s\\n' '[{\"id\":123,\"actual_status\":\"running\",\"ssh_host\":\"ssh1.vast.ai\",\"ssh_port\":22}]'\n");
+    s.stub("vast-api", "#!/bin/sh\nprintf '%s\\n' '[{\"id\":123,\"actual_status\":\"running\",\"ssh_host\":\"ssh1.vast.ai\",\"ssh_port\":22}]'\n");
     s.stub(
         "ssh",
         r#"#!/bin/sh
@@ -295,10 +295,9 @@ exit 9
 fn unknown_down_id_cannot_claim_that_it_stopped_billing() {
     let s = Sandbox::new();
     s.stub(
-        "vastai",
+        "vast-api",
         r#"#!/bin/sh
-printf '%s\n' "$*" >> "$FAKE_CLI_LOG"
-[ "$*" = 'show instances --raw' ] || exit 97
+[ "$1 $2" = 'GET /api/v1/instances/' ] || exit 97
 printf '[]\n'
 "#,
     );
@@ -328,7 +327,7 @@ printf '[]\n'
     assert!(!text.contains("destroyed") && !text.contains("billing stopped"));
     assert_eq!(
         std::fs::read_to_string(&s.log).unwrap(),
-        "show instances --raw\n"
+        "vast\tGET\t/api/v1/instances/\t\n"
     );
 }
 

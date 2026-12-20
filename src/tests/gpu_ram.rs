@@ -1,6 +1,6 @@
 //! `--min-gpu-ram`: the Vast query term, the `--offer` refusal and the shown
-//! memory. The fake `vastai` honors `gpu_ram>=` as Vast does (GB in the query,
-//! MB in the offers); nothing can rent.
+//! memory. The fake Vast honors the `gpu_ram` filter as Vast does (MB in the
+//! search body, as in the offers); nothing can rent.
 use crate::pyjson::Value;
 use crate::testing::*;
 use std::sync::Arc;
@@ -10,22 +10,19 @@ const SMALL: &str = r#"{"id": 8, "gpu_name": "RTX 5060 Ti", "num_gpus": 1, "gpu_
 const LARGE: &str = r#"{"id": 16, "gpu_name": "RTX 5060 Ti", "num_gpus": 1, "gpu_ram": 16311, "dph_total": 0.09, "reliability": 0.99, "geolocation": "B", "verification": "verified"}"#;
 
 fn fake_vast() -> Arc<FakeRunner> {
-    FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", "offers", query, ..] => {
-            let minimum = query
-                .split_whitespace()
-                .find_map(|term| term.strip_prefix("gpu_ram>="))
-                .map(|gb| gb.parse::<f64>().unwrap() * 1000.0);
+    FakeRunner::new(|cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => {
+            let body = vast_call(cmd).unwrap().body.unwrap();
+            let minimum = match body.get("gpu_ram").and_then(|ram| ram.get("gte")) {
+                Some(Value::Float(mb)) => Some(*mb),
+                _ => None,
+            };
             let offers: Vec<&str> = [(SMALL, 8151.0), (LARGE, 16311.0)]
                 .into_iter()
                 .filter(|(_, mb)| minimum.is_none_or(|min| *mb >= min))
                 .map(|(offer, _)| offer)
                 .collect();
-            Ok(crate::process::Output {
-                code: 0,
-                stdout: format!("[{}]", offers.join(", ")),
-                stderr: String::new(),
-            })
+            offers_reply(&format!("[{}]", offers.join(", ")))
         }
         _ => panic!("unexpected command: {:?}", cmd.argv),
     })
@@ -49,12 +46,11 @@ fn up(extra: &[&'static str]) -> Vec<&'static str> {
     args
 }
 
-fn queries(runner: &FakeRunner) -> Vec<String> {
-    runner
-        .argvs()
-        .into_iter()
-        .filter(|argv| argv[1] == "search")
-        .map(|argv| argv[3].clone())
+/// The `gpu_ram` filter of each offer search.
+fn ram_filters(runner: &FakeRunner) -> Vec<Option<Value>> {
+    searches(runner)
+        .iter()
+        .map(|body| body.get("gpu_ram").cloned())
         .collect()
 }
 
@@ -75,10 +71,10 @@ fn minimum_goes_into_the_vast_query_and_the_cheapest_pick_respects_it() {
         err(&ctx)
     );
     let output = out(&ctx);
-    assert!(queries(&runner)
-        .last()
-        .unwrap()
-        .ends_with(" gpu_name=RTX_5060_Ti gpu_ram>=15.0"));
+    assert_eq!(
+        ram_filters(&runner).last().unwrap(),
+        &Some(json(r#"{"gte": 15000.0}"#))
+    );
     assert!(output.contains("1. id=16 RTX 5060 Ti x1 gpu_ram=16.3GB $0.090/hr"));
     assert!(!output.contains("id=8 "));
     assert_eq!(dry_run_offer(&output), "16");
@@ -86,7 +82,7 @@ fn minimum_goes_into_the_vast_query_and_the_cheapest_pick_respects_it() {
 
 /// The offer ID in the dry run's create request.
 fn dry_run_offer(output: &str) -> String {
-    super::cli::dry_run_request(output)[3].clone()
+    super::cli::dry_run_request(output).offer
 }
 
 #[test]
@@ -102,10 +98,10 @@ fn an_offer_below_the_minimum_is_refused_with_its_memory() {
     );
     assert!(!out(&ctx).contains("DRY RUN"));
     // The explanation reads the same search without the minimum; no create.
-    let queries = queries(&runner);
-    assert!(queries[0].contains("gpu_ram>=15.0"));
-    assert!(!queries[1].contains("gpu_ram"));
-    assert!(runner.argvs().iter().all(|argv| argv[1] == "search"));
+    let filters = ram_filters(&runner);
+    assert_eq!(filters[0], Some(json(r#"{"gte": 15000.0}"#)));
+    assert_eq!(filters[1], None);
+    assert_eq!(routed(&runner, "POST ").len(), runner.calls().len());
 
     // An offer that meets the minimum is accepted.
     assert_eq!(

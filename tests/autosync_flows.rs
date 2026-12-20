@@ -1,7 +1,7 @@
 //! Background autosync with the real binary: the detached process starts,
 //! outlives the command that started it, is found and stopped by later
-//! commands, and ends itself when its instance is gone. `ssh` and `vastai`
-//! are stubs that act like one healthy (or destroyed) instance with no files.
+//! commands, and ends itself when its instance is gone. `ssh` and the Vast
+//! API are stubs that act like one healthy (or destroyed) instance with no files.
 
 mod common;
 
@@ -49,17 +49,10 @@ impl Project {
         project
     }
 
-    /// What `vastai show instances` lists.
+    /// What Vast's instance list holds.
     fn instances(&self, json: &str) {
-        self.sandbox.stub(
-            "vastai",
-            &common::FAKE_CLI.replace(
-                "case \"$tool $1 $2\" in",
-                &format!(
-                    "case \"$tool $1 $2\" in\n    \"vastai show instances\") echo '{json}' ;;"
-                ),
-            ),
-        );
+        self.sandbox
+            .vast_api(&format!("\"GET /api/v1/instances/\") echo '{json}' ;;"));
     }
 
     fn gpu(&self, args: &[&str]) -> (i32, String, String) {

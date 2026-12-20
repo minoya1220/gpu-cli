@@ -78,15 +78,23 @@ fn dry_run_with_flags_prints_the_exact_request() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("DRY RUN: no instance created\n[\n  \"vastai\",\n  \"create\",\n  \"instance\",\n  \"100\","));
+    assert!(stdout.contains(
+        "DRY RUN: no instance created\n{\n  \"method\": \"PUT\",\n  \"path\": \"/api/v0/asks/100/\","
+    ));
     assert!(stdout.contains("\"docker.io/vastai/kvm:cuda-12.8.1-auto\""));
     assert!(stdout.contains("\"no-repo\""));
     let calls = sandbox.calls();
     assert_eq!(calls[0][..3], ["gh", "api", "user"]);
     let calls = &calls[1..];
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0][..3], ["vastai", "search", "offers"]);
-    assert!(calls[0][3].ends_with("disk_space>=130 vms_enabled=true gpu_name=Tesla_T4"));
+    assert_eq!(calls[0][..3], ["vast", "POST", "/api/v0/bundles/"]);
+    assert!(
+        calls[0][3].contains(r#""disk_space": {"gte": "130"}"#),
+        "{}",
+        calls[0][3]
+    );
+    assert!(calls[0][3].contains(r#""vms_enabled": {"eq": true}"#));
+    assert!(calls[0][3].contains(r#""gpu_name": {"eq": "Tesla T4"}"#));
     assert!(!sandbox.history_path().exists());
 }
 
@@ -94,29 +102,29 @@ fn dry_run_with_flags_prints_the_exact_request() {
 fn handled_errors_are_redacted_and_exit_1() {
     let sandbox = Sandbox::new();
     sandbox.stub(
-        "vastai",
-        "#!/bin/sh\necho 'failure token=abc123secret' >&2\nexit 3\n",
+        "vast-api",
+        "#!/bin/sh\necho '{\"error\": \"bad\", \"msg\": \"failure token=abc123secret\"}'\nexit 100\n",
     );
     let output = run(&sandbox, &["ls"]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        "gpu: failure token=REDACTED\n"
+        "gpu: Vast refused the request (HTTP 400): failure token=REDACTED\n"
     );
 }
 
 #[test]
 fn launch_names_one_connection_command() {
     let sandbox = Sandbox::new();
-    sandbox.stub("vastai", r#"#!/bin/sh
+    sandbox.stub("vast-api", r#"#!/bin/sh
 case "$1 $2" in
-    'search offers')
+    'POST /api/v0/bundles/')
         echo '[{"id": 100, "gpu_name": "RTX 4090", "num_gpus": 1, "dph_total": 0.3, "reliability": 0.99, "geolocation": "Test, XX", "verification": "verified"}]'
         ;;
-    'create instance')
+    'PUT /api/v0/asks/100/')
         echo '{"success": true, "new_contract": 123, "instance_api_key": "secret-instance-key"}'
         ;;
-    'show instances')
+    'GET /api/v1/instances/')
         echo '[{"id":123,"actual_status":"running","ssh_host":"ssh1.vast.ai","ssh_port":22}]'
         ;;
     *) exit 97 ;;
@@ -155,7 +163,7 @@ esac
 #[test]
 fn broken_pipe_on_stdout_is_a_handled_error() {
     let sandbox = Sandbox::new();
-    sandbox.stub("vastai", "#!/bin/sh\nsleep 0.2\necho '[{\"id\": 1}]'\n");
+    sandbox.stub("vast-api", "#!/bin/sh\nsleep 0.2\necho '[{\"id\": 1}]'\n");
     let mut child = sandbox
         .command(&["ls", "--json"])
         .stdout(Stdio::piped())

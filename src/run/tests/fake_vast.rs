@@ -121,6 +121,16 @@ fn offer_json(o: &Offer) -> String {
     )
 }
 
+/// The ID that ends a Vast path such as `/api/v0/asks/42/`.
+fn path_id(path: &str) -> i64 {
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
 fn instance_of(cmd: &Cmd) -> Option<i64> {
     cmd.argv
         .iter()
@@ -146,21 +156,21 @@ impl Fake {
             };
             match cmd.program() {
                 "git" => testing::status(128),
-                "vastai" => match (cmd.argv[1].as_str(), cmd.argv[2].as_str()) {
-                    ("search", "offers") => {
+                "curl" => match testing::strs(&testing::words(cmd))[..] {
+                    ["POST", "/api/v0/bundles/"] => {
                         state.searches += 1;
                         let rows: Vec<String> = offers.iter().map(offer_json).collect();
-                        testing::ok(&format!("[{}]", rows.join(",")))
+                        testing::offers_reply(&format!("[{}]", rows.join(",")))
                     }
-                    ("create", "instance") => {
-                        let offer: i64 = cmd.argv[3].parse().unwrap();
+                    ["PUT", path] if path.starts_with("/api/v0/asks/") => {
+                        let offer: i64 = path_id(path);
                         let id = 1000 + state.created.len() as i64 + 1;
                         state.created.insert(id, offer);
                         state.created_at.insert(id, time.elapsed());
                         state.max_live = state.max_live.max(state.live().len());
-                        testing::ok(&format!(r#"{{"success":true,"new_contract":{id}}}"#))
+                        testing::http(200, &format!(r#"{{"success":true,"new_contract":{id}}}"#))
                     }
-                    ("show", "instances") => {
+                    ["GET", "/api/v1/instances/"] => {
                         let live = state.live();
                         for id in &live {
                             *state.listed.entry(*id).or_default() += 1;
@@ -192,18 +202,18 @@ impl Fake {
                                 ),
                             })
                             .collect();
-                        testing::ok(&format!("[{}]", rows.join(",")))
+                        testing::instances_page(&format!("[{}]", rows.join(",")))
                     }
-                    ("destroy", "instance") => {
-                        let id: i64 = cmd.argv[3].parse().unwrap();
+                    ["DELETE", path] if path.starts_with("/api/v0/instances/") => {
+                        let id: i64 = path_id(path);
                         if host(&state, id) == Host::DropsUploadAndDestroyFails {
-                            return testing::status(1);
+                            return testing::http(500, "");
                         }
                         if !state.destroyed.contains(&id) {
                             state.destroyed.push(id);
                             state.destroyed_at.insert(id, time.elapsed());
                         }
-                        testing::ok("")
+                        testing::http(200, "{}")
                     }
                     _ => panic!("unexpected {:?}", cmd.argv),
                 },

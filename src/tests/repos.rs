@@ -159,11 +159,11 @@ fn test_cli_dry_run_skips_github_and_prompts() {
         .unwrap();
         let runner = FakeRunner::new(|cmd| {
             assert_eq!(
-                cmd.argv[..3],
-                ["vastai", "search", "offers"],
+                words(cmd),
+                ["POST", "/api/v0/bundles/"],
                 "only read-only search allowed"
             );
-            ok(
+            offers_reply(
                 r#"[{"id": 42, "gpu_name": "Tesla T4", "num_gpus": 1, "dph_total": 0.1, "reliability": 0.99, "verification": "verified"}]"#,
             )
         });
@@ -187,9 +187,17 @@ fn test_cli_dry_run_skips_github_and_prompts() {
         } else {
             flags[1]
         };
-        let label = &request[request.iter().position(|a| a == "--label").unwrap() + 1];
-        assert_eq!(*label, resolve_repo(repo, "sampleuser").unwrap().1);
-        let script = &request[request.iter().position(|a| a == "--onstart-cmd").unwrap() + 1];
+        let label = request
+            .body
+            .get("label")
+            .and_then(crate::pyjson::Value::as_str)
+            .unwrap();
+        assert_eq!(label, resolve_repo(repo, "sampleuser").unwrap().1);
+        let script = request
+            .body
+            .get("onstart")
+            .and_then(crate::pyjson::Value::as_str)
+            .unwrap();
         // `--expire 2h` starts the boot-time guard with the absolute deadline.
         let deadline: i64 = script
             .split_once(" boot ")

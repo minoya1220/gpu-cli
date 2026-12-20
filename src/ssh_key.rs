@@ -118,6 +118,11 @@ impl SshKey {
         PathBuf::from(name)
     }
 
+    /// The public key line, when the `.pub` file can be read.
+    pub(crate) fn public_key(&self) -> Option<String> {
+        std::fs::read_to_string(self.public()).ok()
+    }
+
     /// The public key path as the owner wrote it, for messages.
     pub(crate) fn public_text(&self) -> String {
         format!("{}.pub", self.text)

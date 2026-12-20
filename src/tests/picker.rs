@@ -98,7 +98,7 @@ fn three(a: &str, b: &str, c: &str) -> Outcome<Three> {
     Outcome::Done((a.into(), b.into(), c.into()))
 }
 
-/// Blocks a loader until released, like a slow gh or vastai call.
+/// Blocks a loader until released, like a slow gh or Vast API call.
 #[derive(Clone, Default)]
 pub struct Gate(Arc<(Mutex<bool>, Condvar)>);
 

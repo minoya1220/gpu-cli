@@ -37,8 +37,8 @@ fn enveloped_mixed_listing_retains_reachable_instances_on_provider_failure() {
     state.lock().unwrap().nodes.push(node(false));
     let relay = native.clone();
     let runner = FakeRunner::new(move |cmd| {
-        if cmd.program() == "vastai" {
-            return Ok(Output::failed(1, "Connection reset by peer"));
+        if vast_call(cmd).is_some() {
+            return Ok(Output::failed(56, "Connection reset by peer"));
         }
         relay.run(cmd)
     });

@@ -1,6 +1,6 @@
 //! Background work for picker screens.
 //!
-//! A `Job` runs a blocking call (a `gh` or `vastai` subprocess) on a detached
+//! A `Job` runs a blocking call (a `gh` or Vast API subprocess) on a detached
 //! thread, so quitting never waits for it, and settles on the picker thread:
 //! state, result and listeners are only touched there. Listeners run in
 //! registration order, which the repository re-validation flow relies on.

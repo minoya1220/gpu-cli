@@ -1,6 +1,6 @@
 //! `gpu job` across separate processes: every command is a fresh `gpu` binary
-//! sharing only the sandbox HOME and state directories, with stub `vastai` and
-//! `ssh` that keep the remote job's state in files. No cloud call is possible.
+//! sharing only the sandbox HOME and state directories, with a stub Vast API
+//! and `ssh` that keep the remote job's state in files. No cloud call is possible.
 mod common;
 use common::Sandbox;
 use gpu::pyjson::{self, Dict, Value};
@@ -13,14 +13,14 @@ fn sandbox() -> Sandbox {
     std::fs::write(s.home.join("outputs/checkpoint"), b"checkpoint").unwrap();
     std::fs::write(s.root.join("project/train.py"), b"print('hello')").unwrap();
     s.stub(
-        "vastai",
+        "vast-api",
         r#"#!/bin/sh
-printf '%s\n' "$*" >>"$HOME/vast-calls"
+printf '%s %s %s\n' "$1" "$2" "$(cat)" >>"$HOME/vast-calls"
 case "$1 $2" in
- 'search offers') printf '[{"id":100,"gpu_name":"RTX 4090","dph_total":0.3,"num_gpus":1,"reliability":0.99}]\n';;
- 'create instance') touch "$HOME/created"; printf '{"success":true,"new_contract":123}\n';;
- 'show instances') if [ -e "$HOME/destroyed" ] || [ -e "$HOME/vanished" ]; then echo '[]'; elif [ -e "$HOME/exited" ]; then echo '[{"id":123,"actual_status":"exited","intended_status":"running"}]'; elif [ -e "$HOME/loading" ]; then echo '[{"id":123,"actual_status":"loading","intended_status":"running"}]'; else echo '[{"id":123,"actual_status":"running","ssh_host":"fake","ssh_port":1234}]'; fi;;
- 'destroy instance') touch "$HOME/destroyed"; echo ok;;
+ 'POST /api/v0/bundles/') printf '[{"id":100,"gpu_name":"RTX 4090","dph_total":0.3,"num_gpus":1,"reliability":0.99}]\n';;
+ 'PUT /api/v0/asks/'*) touch "$HOME/created"; printf '{"success":true,"new_contract":123}\n';;
+ 'GET /api/v1/instances/') if [ -e "$HOME/destroyed" ] || [ -e "$HOME/vanished" ]; then echo '[]'; elif [ -e "$HOME/exited" ]; then echo '[{"id":123,"actual_status":"exited","intended_status":"running"}]'; elif [ -e "$HOME/loading" ]; then echo '[{"id":123,"actual_status":"loading","intended_status":"running"}]'; else echo '[{"id":123,"actual_status":"running","ssh_host":"fake","ssh_port":1234}]'; fi;;
+ 'DELETE /api/v0/instances/'*) touch "$HOME/destroyed"; echo '{"success": true}';;
  *) exit 97;;
 esac
 "#,
@@ -649,15 +649,15 @@ fn unknown_and_damaged_job_ids_are_clear_errors() {
 #[test]
 fn start_and_run_search_with_the_gpu_ram_minimum_and_report_the_offer_memory() {
     let s = sandbox();
-    // Vast filters `gpu_ram>=GB` itself; this stub records each query and
+    // Vast filters on `gpu_ram` itself; this stub records each search and
     // answers with the 8 GB card only when no minimum excludes it.
     s.stub(
-        "vastai",
+        "vast-api",
         r#"#!/bin/sh
 case "$1 $2" in
- 'search offers') printf '%s\n' "$3" >>"$HOME/queries"
-   case "$3" in
-    *gpu_ram\>=15.0*) printf '[{"id":16,"gpu_name":"RTX 5060 Ti","gpu_ram":16311,"dph_total":0.09,"num_gpus":1,"reliability":0.99}]\n';;
+ 'POST /api/v0/bundles/') body=$(cat); printf '%s\n' "$body" >>"$HOME/queries"
+   case "$body" in
+    *'"gpu_ram": {"gte": 15000.0}'*) printf '[{"id":16,"gpu_name":"RTX 5060 Ti","gpu_ram":16311,"dph_total":0.09,"num_gpus":1,"reliability":0.99}]\n';;
     *) printf '[{"id":8,"gpu_name":"RTX 5060 Ti","gpu_ram":8151,"dph_total":0.05,"num_gpus":1,"reliability":0.99}]\n';;
    esac;;
  *) exit 97;;
@@ -686,26 +686,26 @@ esac
         );
         let result = result(&out);
         assert_eq!(result.get("gpu_ram_gb"), Some(&Value::Float(16.311)));
-        let request = result.get("request").unwrap().as_list().unwrap();
-        assert_eq!(request[3], Value::str("16"));
+        let request = result.get("request").unwrap();
+        assert_eq!(request.get("path"), Some(&Value::str("/api/v0/asks/16/")));
     }
     let queries = std::fs::read_to_string(s.home.join("queries")).unwrap();
     assert_eq!(queries.lines().count(), 2, "{queries}");
     assert!(queries
         .lines()
-        .all(|q| q.ends_with(" gpu_name=RTX_5060_Ti gpu_ram>=15.0")));
+        .all(|q| q.contains(r#""gpu_name": {"eq": "RTX 5060 Ti"}, "gpu_ram": {"gte": 15000.0}"#)));
 }
 
 #[test]
 fn start_and_run_search_with_the_power_bounds_and_launch_only_inside_them() {
     let s = sandbox();
-    // This stub records each query and ignores the bounds, as if Vast did
+    // This stub records each search and ignores the bounds, as if Vast did
     // not filter: the cheaper 250 W card must still be passed over.
     s.stub(
-        "vastai",
+        "vast-api",
         r#"#!/bin/sh
 case "$1 $2" in
- 'search offers') printf '%s\n' "$3" >>"$HOME/queries"
+ 'POST /api/v0/bundles/') cat >>"$HOME/queries"; echo >>"$HOME/queries"
    printf '[{"id":25,"gpu_name":"RTX 3090","gpu_ram":24576,"gpu_max_power":250.0,"dph_total":0.05,"num_gpus":1,"reliability":0.99},{"id":35,"gpu_name":"RTX 3090","gpu_ram":24576,"gpu_max_power":350.0,"dph_total":0.09,"num_gpus":1,"reliability":0.99}]\n';;
  *) exit 97;;
 esac
@@ -733,32 +733,27 @@ esac
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let request = result(&out)
-            .get("request")
-            .unwrap()
-            .as_list()
-            .unwrap()
-            .clone();
-        assert_eq!(request[3], Value::str("35"));
+        let request = result(&out).get("request").unwrap().clone();
+        assert_eq!(request.get("path"), Some(&Value::str("/api/v0/asks/35/")));
     }
     let queries = std::fs::read_to_string(s.home.join("queries")).unwrap();
     assert_eq!(queries.lines().count(), 2, "{queries}");
-    assert!(queries
-        .lines()
-        .all(|q| q.ends_with(" gpu_name=RTX_3090 gpu_max_power>=300 gpu_max_power<=400")));
+    assert!(queries.lines().all(|q| q.contains(
+        r#""gpu_name": {"eq": "RTX 3090"}, "gpu_max_power": {"gte": "300", "lte": "400"}"#
+    )));
 }
 
 #[test]
 fn an_offer_listed_by_gpu_offers_is_accepted_by_run_and_job_start_with_the_same_flags() {
     let s = sandbox();
-    // Vast filters `gpu_ram>=GB` itself; this stub records each query.
+    // Vast filters on `gpu_ram` itself; this stub records each search.
     s.stub(
-        "vastai",
+        "vast-api",
         r#"#!/bin/sh
 case "$1 $2" in
- 'search offers') printf '%s\n' "$3" >>"$HOME/queries"
-   case "$3" in
-    *gpu_ram\>=15.0*) printf '[{"id":17,"gpu_name":"RTX 5060 Ti","gpu_ram":16311,"dph_total":0.11,"num_gpus":1,"reliability":0.99},{"id":16,"gpu_name":"RTX 5060 Ti","gpu_ram":16311,"dph_total":0.09,"num_gpus":1,"reliability":0.99}]\n';;
+ 'POST /api/v0/bundles/') body=$(cat); printf '%s\n' "$body" >>"$HOME/queries"
+   case "$body" in
+    *'"gpu_ram": {"gte": 15000.0}'*) printf '[{"id":17,"gpu_name":"RTX 5060 Ti","gpu_ram":16311,"dph_total":0.11,"num_gpus":1,"reliability":0.99},{"id":16,"gpu_name":"RTX 5060 Ti","gpu_ram":16311,"dph_total":0.09,"num_gpus":1,"reliability":0.99}]\n';;
     *) printf '[{"id":8,"gpu_name":"RTX 5060 Ti","gpu_ram":8151,"dph_total":0.05,"num_gpus":1,"reliability":0.99}]\n';;
    esac;;
  *) exit 97;;
@@ -807,8 +802,8 @@ esac
         );
         let result = result(&out);
         assert_eq!(result.get("price_per_hour"), Some(&Value::Float(0.11)));
-        let request = result.get("request").unwrap().as_list().unwrap();
-        assert_eq!(request[3], Value::str("17"));
+        let request = result.get("request").unwrap();
+        assert_eq!(request.get("path"), Some(&Value::str("/api/v0/asks/17/")));
     }
     let queries = std::fs::read_to_string(s.home.join("queries")).unwrap();
     let queries: Vec<&str> = queries.lines().collect();
@@ -824,13 +819,21 @@ fn a_vm_job_rents_a_vm_and_keeps_the_whole_job_flow() {
     let calls = std::fs::read_to_string(s.home.join("vast-calls")).unwrap();
     let search = calls
         .lines()
-        .find(|line| line.starts_with("search offers "))
+        .find(|line| line.starts_with("POST /api/v0/bundles/ "))
         .unwrap();
-    assert!(search.contains(" vms_enabled=true"), "{search}");
     assert!(
-        calls.contains(" --image docker.io/vastai/kvm:cuda-12.8.1-auto --disk 130 "),
-        "{calls}"
+        search.contains(r#""vms_enabled": {"eq": true}"#),
+        "{search}"
     );
+    let create = calls
+        .lines()
+        .find(|line| line.starts_with("PUT /api/v0/asks/100/ "))
+        .unwrap();
+    assert!(
+        create.contains(r#""image": "docker.io/vastai/kvm:cuda-12.8.1-auto""#),
+        "{create}"
+    );
+    assert!(create.contains(r#""disk": 130.0"#), "{create}");
     // The record keeps the mode for every later command.
     let record = s.root.join(format!("state/gpu/jobs/{id}.json"));
     let saved = pyjson::loads(&std::fs::read_to_string(&record).unwrap()).unwrap();
@@ -932,17 +935,13 @@ fn run_and_job_start_dry_runs_show_the_vm_request() {
         );
         let r = result(&out);
         assert_eq!(r.get("mode"), Some(&Value::str("vm")));
-        let request = r.get("request").unwrap().as_list().unwrap();
-        let after = |flag: &str| {
-            let at = request.iter().position(|w| w == &Value::str(flag)).unwrap();
-            request[at + 1].clone()
-        };
+        let body = r.get("request").unwrap().get("body").unwrap();
         assert_eq!(
-            after("--image"),
-            Value::str("docker.io/vastai/kvm:cuda-12.8.1-auto")
+            body.get("image"),
+            Some(&Value::str("docker.io/vastai/kvm:cuda-12.8.1-auto"))
         );
-        assert_eq!(after("--disk"), Value::str("130"));
-        assert!(!request.contains(&Value::str("--env")));
+        assert_eq!(body.get("disk"), Some(&Value::Float(130.0)));
+        assert_eq!(body.get("env"), Some(&Value::Dict(Dict::new())));
     }
     assert!(!s.home.join("created").exists());
 }

@@ -186,7 +186,7 @@ mod tests {
                 Error::usage("bad flag"),
                 Error::Cancelled(130),
                 Error::unavailable("Vast API down"),
-                Error::timeout("vastai timed out"),
+                Error::timeout("Vast did not answer in time"),
             ] {
                 assert!(!host_failed_before_start(&stage, &refused), "{refused:?}");
             }

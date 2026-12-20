@@ -1,6 +1,6 @@
 //! Directory sync against a fake instance: a temporary directory stands in
 //! for the instance's `/workspace`, the real remote worker runs under bash
-//! against it, and `ssh`, `rsync` and `vastai` are answered by the fake
+//! against it, and `ssh`, `rsync` and Vast's API are answered by the fake
 //! runner. No provider is ever contacted.
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -61,7 +61,7 @@ impl Instance {
             _ => Vec::new(),
         };
         match cmd.program() {
-            "vastai" => {
+            "curl" => {
                 let items = if self.destroyed.load(Ordering::SeqCst) {
                     "[]".to_string()
                 } else {
@@ -71,13 +71,13 @@ impl Instance {
                          "ssh_host": "ssh7.vast.ai", "ssh_port": 2223, "label": "no-repo"}]"#
                         .to_string()
                 };
-                match cmd.argv[1].as_str() {
-                    "show" => ok(&items),
-                    "destroy" => {
+                match crate::testing::words(cmd)[0].as_str() {
+                    "GET" => crate::testing::instances_page(&items),
+                    "DELETE" => {
                         self.destroyed.store(true, Ordering::SeqCst);
-                        ok("destroyed")
+                        crate::testing::http(200, "{}")
                     }
-                    other => panic!("unexpected vastai {other}"),
+                    other => panic!("unexpected Vast call {other}"),
                 }
             }
             "git" => {
@@ -576,8 +576,8 @@ fn a_provider_that_cannot_list_never_prunes() {
     let ctx = w.ctx();
     w.link(&ctx);
     let failing = FakeRunner::new(|cmd| {
-        assert_eq!(cmd.program(), "vastai");
-        Ok(Output::failed(1, "vast is down"))
+        assert_eq!(cmd.program(), "curl");
+        crate::testing::http(503, "vast is down")
     });
     let down = w.t.ctx().runner(&failing).build();
     let _ = w.gpu(&down, &["sync", "--list"]);
@@ -754,7 +754,7 @@ fn down_of_an_unlinked_instance_makes_no_sync_calls() {
     let w = Twin::new();
     let ctx = w.ctx();
     assert_eq!(w.gpu(&ctx, &["down", ID, "--yes"]), 0, "{}", err(&ctx));
-    assert!(w.runner.argvs().iter().all(|a| a[0] == "vastai"));
+    assert!(w.runner.argvs().iter().all(|a| a[0] == "curl"));
 }
 
 #[test]
@@ -1289,8 +1289,8 @@ fn the_background_loop_keeps_trying_while_the_provider_cannot_say() {
     w.instance.up.store(false, Ordering::SeqCst);
     let fake = w.instance.clone();
     let runner = FakeRunner::new(move |cmd| {
-        if cmd.program() == "vastai" && cmd.argv[1] == "show" {
-            return Ok(Output::failed(1, "rate limited"));
+        if crate::testing::words(cmd)[0] == "GET" {
+            return crate::testing::http(429, "");
         }
         fake.answer(cmd)
     });
@@ -1699,12 +1699,12 @@ fn down_pulls_then_destroys_then_stops_the_syncer() {
     assert_eq!(w.gpu(&ctx, &["down", ID, "--yes"]), 0, "{}", err(&ctx));
     assert_eq!(w.local("a.py"), "last words\n");
     let order: Vec<String> = runner
-        .argvs()
+        .calls()
         .iter()
-        .filter_map(|a| match a[0].as_str() {
+        .filter_map(|cmd| match crate::testing::words(cmd)[0].as_str() {
             "rsync" => Some("pull".to_string()),
             "kill" => Some("stop".into()),
-            "vastai" if a[1] == "destroy" => Some("destroy".into()),
+            "DELETE" => Some("destroy".into()),
             _ => None,
         })
         .collect();
@@ -1996,7 +1996,7 @@ fn up_dir_asks_about_autosync_unless_told_not_to() {
     ];
     assert_eq!(w.gpu(&ctx, &args), 130, "{}", err(&ctx));
     assert_eq!(ctx.ui.remaining(), 0);
-    assert!(w.runner.argvs().iter().all(|a| a[0] != "vastai"));
+    assert!(w.runner.argvs().iter().all(|a| a[0] != "curl"));
 }
 
 #[test]

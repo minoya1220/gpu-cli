@@ -134,20 +134,37 @@ pub fn run(ctx: &Ctx, cfg: &Dict, flags: &SetupFlags) -> Result<()> {
         return crate::modal::check(ctx);
     }
     if provider == Provider::Vast {
-        crate::vast::list_instances(ctx, None).map_err(|error| match error {
+        let key = crate::ssh_key::SshKey::from_config(cfg, &ctx.env)?;
+        key.check()?;
+        let registered = crate::vast::api::ssh_keys(ctx).map_err(|error| match error {
             Error::Status(_, _) => error,
             _ => Error::status(
                 crate::error::ExitCode::NotSetup,
-                "Set up Vast.ai authentication",
+                "Set up Vast.ai authentication: set VAST_API_KEY or save the key in ~/.config/vastai/vast_api_key",
             )
-            .next("vastai login"),
+            .next("gpu setup --provider vast"),
         })?;
-        let key = crate::ssh_key::SshKey::from_config(cfg, &ctx.env)?;
-        key.check()?;
+        // Vast puts the account's keys on every instance, so the one ssh
+        // will offer must be among them. The default key may be absent when
+        // ssh uses an agent; then only the account read is checked.
+        let registered = match key.public_key() {
+            Some(public) if !registered.iter().any(|item| same_key(item, &public)) => {
+                return Err(Error::status(
+                    crate::error::ExitCode::NotSetup,
+                    format!(
+                        "Vast has no copy of SSH key {}. Add it under SSH Keys on the Keys page of the Vast console",
+                        key.public_text()
+                    ),
+                )
+                .next("gpu setup --provider vast"));
+            }
+            Some(_) => "is registered with Vast",
+            None => "must be registered with Vast",
+        };
         ctx.result("ready", Value::Bool(true));
         ctx.result("ssh_key", Value::str(key.text()));
         return ctx.println(&format!(
-            "{}  {READY}\nSSH key: {} (Vast must have {} registered)\nNext: gpu up",
+            "{}  {READY}\nSSH key: {} ({} {registered})\nNext: gpu up",
             Provider::Vast.label(),
             key.text(),
             key.public_text()
@@ -195,4 +212,14 @@ pub fn run(ctx: &Ctx, cfg: &Dict, flags: &SetupFlags) -> Result<()> {
         let text = error.text().to_string();
         error.with_text(text)
     })
+}
+
+/// Whether two OpenSSH public key lines name the same key: their type and
+/// base64 fields match, whatever the comments say.
+fn same_key(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<&str>, Vec<&str>) = (
+        a.split_whitespace().take(2).collect(),
+        b.split_whitespace().take(2).collect(),
+    );
+    a.len() == 2 && a == b
 }

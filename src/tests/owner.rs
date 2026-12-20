@@ -53,8 +53,8 @@ fn label_round_trips_and_keeps_the_repo_name() {
 
 fn launch_label(t: &TestEnv, env: crate::ctx::Env, flags: &[&str]) -> String {
     let runner = FakeRunner::new(|cmd| {
-        assert_eq!(cmd.argv[..3], ["vastai", "search", "offers"]);
-        ok(
+        assert_eq!(words(cmd), ["POST", "/api/v0/bundles/"]);
+        offers_reply(
             r#"[{"id": 42, "gpu_name": "Tesla T4", "num_gpus": 1, "dph_total": 0.1, "reliability": 0.99, "verification": "verified"}]"#,
         )
     });
@@ -74,7 +74,7 @@ fn launch_label(t: &TestEnv, env: crate::ctx::Env, flags: &[&str]) -> String {
     argv.extend_from_slice(flags);
     assert_eq!(main(&ctx, &argv), 0, "{}", err(&ctx));
     let request = dry_run_request(&out(&ctx));
-    request[request.iter().position(|a| a == "--label").unwrap() + 1].clone()
+    crate::pyfmt::py_str(request.body.get("label").unwrap())
 }
 
 #[test]
@@ -96,7 +96,7 @@ fn launch_label_carries_the_owner() {
 #[test]
 fn ls_shows_filters_and_reports_owners() {
     let t = TestEnv::new();
-    let runner = FakeRunner::new(|_| ok(LIVE));
+    let runner = FakeRunner::new(|_| instances_page(LIVE));
     let ctx = t.ctx().runner(&runner).build();
     assert_eq!(main(&ctx, &["ls"]), 0);
     let table = out(&ctx);
@@ -134,8 +134,8 @@ fn owned(name: &str) -> crate::pyjson::Dict {
 fn duplicate_warning_counts_unended_instances_of_the_same_owner_on_one_provider() {
     let t = TestEnv::new();
     let runner = FakeRunner::new(|cmd| {
-        assert_eq!(cmd.argv[..3], ["vastai", "show", "instances"]);
-        ok(LIVE)
+        assert_eq!(words(cmd), ["GET", "/api/v1/instances/"]);
+        instances_page(LIVE)
     });
     let ctx = t.ctx().runner(&runner).build().for_command(true);
     owner::warn_duplicate(&ctx, &owned("firstmate"), Provider::Vast).unwrap();

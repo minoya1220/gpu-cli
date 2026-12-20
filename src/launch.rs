@@ -20,7 +20,7 @@ use crate::vast::instance::expire_instance;
 use crate::vast::offers::{
     gpu_stats, known_gpu_models, offer_label, offer_price, OfferSearch, NO_OFFERS,
 };
-use crate::vast::{argv, RequestArgs, Vast};
+use crate::vast::{CreateRequest, RequestArgs, Vast};
 use crate::wizard::{Choice, LaunchWizard, Picks, TpuOptions, WizardOptions, MODES};
 
 const CLONE_URL: &str = ":clone-url:";
@@ -497,7 +497,7 @@ fn confirmation(
                 }
                 None => return Err(Error::msg("Choose an offer before confirming")),
             };
-            let request = Vast::new(&worker).request(
+            Vast::new(&worker).request(
                 &offer,
                 &RequestArgs {
                     repo: &repo,
@@ -508,7 +508,6 @@ fn confirmation(
                 },
                 &cfg,
             )?;
-            argv(&request)?;
             let gpu = offer
                 .get("gpu_name")
                 .map(py_str)
@@ -650,10 +649,10 @@ fn launch_offer(
     ctx.result("gpu_ram_gb", crate::vast::offers::gpu_ram_value(&offer));
     if args.dry_run {
         crate::guardrails::dry_run_budget(ctx, cfg)?;
-        ctx.result("request", Value::List(request.clone()));
+        ctx.result("request", request.to_value());
         ctx.result("ssh_key", Value::str(key.text()));
         ctx.println("DRY RUN: no instance created")?;
-        ctx.println(&pyjson::dumps(&Value::List(request), Some(2)))?;
+        ctx.println(&pyjson::dumps(&request.to_value(), Some(2)))?;
         ctx.println(&format!("SSH alias IdentityFile: {}", key.identity_file()))?;
         if let Some(expire) = args.expire() {
             ctx.println(&format!(
@@ -945,12 +944,18 @@ fn launch_wizard(
 fn create(
     ctx: &Ctx,
     vast: &Vast,
-    request: &[Value],
+    request: &CreateRequest,
     deadline: Option<Timestamp>,
 ) -> Result<(String, Option<String>)> {
     ctx.result("created", Value::Null);
     ctx.set_interrupt_notice(Some(interrupt_notice(ctx, None, deadline)));
-    let reply = vast.create(request)?;
+    // A refusal means Vast rented nothing.
+    let reply = vast.create(request).inspect_err(|error| {
+        if error.is_rejection() {
+            ctx.result("created", Value::Bool(false));
+            ctx.set_interrupt_notice(None);
+        }
+    })?;
     ctx.result(
         "created",
         reply

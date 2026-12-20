@@ -14,7 +14,7 @@ Tools: `search_offers` (the matching Vast offers from `gpu offers --provider vas
 
 Setup:
 
-1. Create a macOS user for the server, e.g. `gpumcp`, as a Standard user. Install `gpu` and `vastai` for it, run `vastai set api-key` as that user, and give it a gpu config with `max_daily_spend`. It holds only the Vast key: public repos need nothing more; for private repos give it a fine-grained read-only GitHub token limited to those repos (for example with `gh auth login` as that user), never your own credentials.
+1. Create a macOS user for the server, e.g. `gpumcp`, as a Standard user. Install `gpu` for it, save the Vast key as that user (`VAST_API_KEY` in the server's environment, or `~/.config/vastai/vast_api_key`), and give it a gpu config with `max_daily_spend`. It holds only the Vast key: public repos need nothing more; for private repos give it a fine-grained read-only GitHub token limited to those repos (for example with `gh auth login` as that user), never your own credentials.
 2. Create a GitHub OAuth app (Settings → Developer settings → OAuth Apps) with homepage `https://MACHINE.TAILNET.ts.net` and callback `https://MACHINE.TAILNET.ts.net/github/callback`. Keep its client ID and secret in the server's environment only, as `GPU_MCP_GITHUB_CLIENT_ID` and `GPU_MCP_GITHUB_CLIENT_SECRET`.
 3. Install the server as that user, from this checkout: `uv sync --locked --directory mcp`. Write `~/.config/gpu-mcp/config.toml` (or pass `--config`, or set `GPU_MCP_CONFIG`) and check it with `mcp/.venv/bin/gpu-mcp --check`:
 

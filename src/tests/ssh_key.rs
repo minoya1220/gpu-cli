@@ -216,10 +216,7 @@ fn rsa_config(t: &TestEnv, files: bool) -> Dict {
 }
 
 fn no_create(runner: &crate::testing::FakeRunner) {
-    assert!(runner
-        .calls()
-        .iter()
-        .all(|cmd| !cmd.argv.iter().any(|word| word == "create")));
+    assert!(crate::testing::routed(runner, "PUT /api/v0/asks/").is_empty());
 }
 
 #[test]
@@ -271,11 +268,12 @@ fn vast_up_refuses_a_missing_configured_key_before_create_even_in_a_dry_run() {
     for dry_run in [true, false] {
         let t = TestEnv::new();
         let cfg = rsa_config(&t, false);
-        let runner =
-            crate::testing::FakeRunner::new(|cmd| match crate::testing::strs(&cmd.argv)[..] {
-                ["vastai", "search", "offers", ..] => crate::testing::ok(OFFER),
+        let runner = crate::testing::FakeRunner::new(|cmd| {
+            match crate::testing::strs(&crate::testing::words(cmd))[..] {
+                ["POST", "/api/v0/bundles/"] => crate::testing::offers_reply(OFFER),
                 _ => panic!("unexpected command: {:?}", cmd.argv),
-            });
+            }
+        });
         let ctx = t.ctx().runner(&runner).build();
         let args = crate::launch::UpArgs {
             gpu: Some("RTX 4090".into()),
@@ -305,9 +303,11 @@ fn vast_up_refuses_a_missing_configured_key_before_create_even_in_a_dry_run() {
 fn a_vast_dry_run_names_the_key_the_alias_will_use() {
     let t = TestEnv::new();
     let cfg = rsa_config(&t, true);
-    let runner = crate::testing::FakeRunner::new(|cmd| match crate::testing::strs(&cmd.argv)[..] {
-        ["vastai", "search", "offers", ..] => crate::testing::ok(OFFER),
-        _ => panic!("unexpected command: {:?}", cmd.argv),
+    let runner = crate::testing::FakeRunner::new(|cmd| {
+        match crate::testing::strs(&crate::testing::words(cmd))[..] {
+            ["POST", "/api/v0/bundles/"] => crate::testing::offers_reply(OFFER),
+            _ => panic!("unexpected command: {:?}", cmd.argv),
+        }
     });
     let ctx = t.ctx().runner(&runner).build();
     let args = crate::launch::UpArgs {
@@ -340,8 +340,10 @@ fn vast_run_refuses_a_missing_configured_key_before_create() {
         std::fs::write(cwd.join("train.py"), b"pass").unwrap();
         let runner = crate::testing::FakeRunner::new(|cmd| match cmd.program() {
             "git" => crate::testing::status(128),
-            "vastai" if cmd.argv[1] == "search" => {
-                crate::testing::ok(r#"[{"id":42,"gpu_name":"T4","dph_total":0.1,"num_gpus":1}]"#)
+            "curl" if crate::testing::words(cmd) == ["POST", "/api/v0/bundles/"] => {
+                crate::testing::offers_reply(
+                    r#"[{"id":42,"gpu_name":"T4","dph_total":0.1,"num_gpus":1}]"#,
+                )
             }
             _ => panic!("{:?}", cmd.argv),
         });
@@ -359,12 +361,18 @@ fn vast_run_refuses_a_missing_configured_key_before_create() {
 }
 
 #[test]
-fn vast_setup_checks_a_configured_key() {
+fn vast_setup_checks_a_configured_key_and_that_vast_has_it() {
     let t = TestEnv::new();
     rsa_config(&t, false);
-    let runner = crate::testing::FakeRunner::new(|cmd| match crate::testing::strs(&cmd.argv)[..] {
-        ["vastai", "show", "instances", ..] => crate::testing::ok("[]"),
-        _ => panic!("unexpected command: {:?}", cmd.argv),
+    let keys = std::sync::Arc::new(std::sync::Mutex::new(
+        r#"[{"id": 1, "key": "ssh-rsa AAAA added-in-the-console"}]"#,
+    ));
+    let account = keys.clone();
+    let runner = crate::testing::FakeRunner::new(move |cmd| {
+        match crate::testing::strs(&crate::testing::words(cmd))[..] {
+            ["GET", "/api/v0/ssh/"] => crate::testing::http(200, &account.lock().unwrap()),
+            _ => panic!("unexpected command: {:?}", cmd.argv),
+        }
     });
     let ctx = t.ctx().runner(&runner).build();
     assert_eq!(
@@ -383,9 +391,21 @@ fn vast_setup_checks_a_configured_key() {
         0
     );
     assert!(
-        crate::testing::out(&ctx).contains("~/.ssh/id_rsa_gpu.pub"),
+        crate::testing::out(&ctx).contains("~/.ssh/id_rsa_gpu.pub is registered with Vast"),
         "{}",
         crate::testing::out(&ctx)
+    );
+    // A key Vast does not have would be refused by every instance.
+    *keys.lock().unwrap() = r#"[{"id": 1, "key": "ssh-ed25519 BBBB other"}]"#;
+    let ctx = t.ctx().runner(&runner).build();
+    assert_eq!(
+        crate::testing::main(&ctx, &["setup", "--provider", "vast"]),
+        ExitCode::NotSetup as i32
+    );
+    assert!(
+        crate::testing::err(&ctx).contains("Vast has no copy of SSH key ~/.ssh/id_rsa_gpu.pub"),
+        "{}",
+        crate::testing::err(&ctx)
     );
 }
 

@@ -235,8 +235,10 @@ fn run_uploads_the_commit_not_the_callers_folder_and_applies_the_rails() {
     let vast = {
         let git = git.clone();
         FakeRunner::new(move |cmd| match cmd.program() {
-            "vastai" if cmd.argv[1] == "search" => {
-                crate::testing::ok(r#"[{"id":42,"gpu_name":"T4","dph_total":0.1,"num_gpus":1}]"#)
+            "curl" if crate::testing::words(cmd) == ["POST", "/api/v0/bundles/"] => {
+                crate::testing::offers_reply(
+                    r#"[{"id":42,"gpu_name":"T4","dph_total":0.1,"num_gpus":1}]"#,
+                )
             }
             _ => {
                 use crate::process::Runner;

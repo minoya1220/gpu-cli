@@ -1,8 +1,7 @@
 //! Port of tests/test_cli.py.
 
-use crate::config::CONTAINER_ENV;
 use crate::launch::{launch, UpArgs};
-use crate::process::{run, Output};
+use crate::process::run;
 use crate::prompt::{choose, choose_gpu, Choices, Pick};
 use crate::pyjson::Value;
 use crate::repos::Repo;
@@ -12,7 +11,7 @@ use crate::vast::offers::{
     gpu_cache_path, gpu_category, known_gpu_models, read_gpu_cache, update_gpu_cache,
 };
 use crate::vast::startup::startup_script;
-use crate::vast::{argv, request, RequestArgs, Vast};
+use crate::vast::{request, search_body, RequestArgs, Vast};
 
 pub const EXPECTED_CONTAINER_SCRIPT: &str = r#"#!/bin/bash
 (
@@ -71,10 +70,12 @@ pub fn bash_n(script: &str) -> std::process::Output {
 }
 
 fn search_answer(offers: &'static str) -> std::sync::Arc<FakeRunner> {
-    FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", "offers", ..] => ok(offers),
-        _ => panic!("unexpected command: {:?}", cmd.argv),
-    })
+    FakeRunner::new(
+        move |cmd| match vast_call(cmd).map(|call| call.route()).as_deref() {
+            Some("POST /api/v0/bundles/") => offers_reply(offers),
+            _ => panic!("unexpected command: {:?}", cmd.argv),
+        },
+    )
 }
 
 #[test]
@@ -91,7 +92,8 @@ fn test_container_script_uses_selected_repo_directory_only() {
     assert_eq!(script.lines().last(), Some("entrypoint.sh"));
     assert!(script.contains("set -e"));
     assert!(!script.contains("72299") && !script.contains("741641"));
-    assert!(!CONTAINER_ENV.contains("72299") && !CONTAINER_ENV.contains("741641"));
+    let env = crate::pyjson::dumps(&Value::Dict(crate::config::container_env()), None);
+    assert!(!env.contains("72299") && !env.contains("741641"));
 }
 
 #[test]
@@ -132,30 +134,20 @@ fn test_launch_request_exact_image_env_script_and_offer() {
         disk: None,
         deadline: None,
     };
-    let actual = argv(&request(&offer, &args, &defaults()).unwrap()).unwrap();
-    assert_eq!(
-        strs(&actual),
-        [
-            "vastai",
-            "create",
-            "instance",
-            "45669333",
-            "--image",
-            "vastai/base-image:@vastai-automatic-tag",
-            "--disk",
-            "20",
-            "--onstart-cmd",
-            EXPECTED_CONTAINER_SCRIPT,
-            "--ssh",
-            "--direct",
-            "--cancel-unavail",
-            "--label",
-            "gpu-kernels",
-            "--env",
-            r#"-p 1111:1111 -p 6006:6006 -p 8080:8080 -p 8384:8384 -e OPEN_BUTTON_PORT=1111 -e OPEN_BUTTON_TOKEN=1 -e JUPYTER_DIR=/ -e DATA_DIRECTORY=/workspace/ -e PORTAL_CONFIG="localhost:1111:11111:/:Instance Portal|localhost:8080:18080:/:Jupyter|localhost:8080:8080:/terminals/1:Jupyter Terminal|localhost:8384:18384:/:Syncthing|localhost:6006:16006:/:Tensorboard""#,
-            "--raw",
-        ]
+    let actual = request(&offer, &args, &defaults()).unwrap();
+    assert_eq!(actual.offer, "45669333");
+    let mut expected = dict(
+        r#"{"client_id": "me", "image": "vastai/base-image:@vastai-automatic-tag",
+        "env": {"-p 1111:1111": "1", "-p 6006:6006": "1", "-p 8080:8080": "1", "-p 8384:8384": "1",
+        "OPEN_BUTTON_PORT": "1111", "OPEN_BUTTON_TOKEN": "1", "JUPYTER_DIR": "/", "DATA_DIRECTORY": "/workspace/",
+        "PORTAL_CONFIG": "localhost:1111:11111:/:Instance Portal|localhost:8384:18384:/:Syncthing|localhost:6006:16006:/:Tensorboard"},
+        "price": null, "disk": 20.0, "label": "gpu-kernels", "extra": null, "onstart": "",
+        "image_login": null, "python_utf8": false, "lang_utf8": false, "use_jupyter_lab": false,
+        "jupyter_dir": null, "force": false, "cancel_unavail": true, "template_hash_id": null,
+        "user": null, "runtype": "ssh_direc ssh_proxy"}"#,
     );
+    expected.insert("onstart", Value::str(EXPECTED_CONTAINER_SCRIPT));
+    assert_eq!(actual.body, expected);
     let vm_offer = dict(r#"{"id": 123, "min_bid": 0.2}"#);
     let vm_args = RequestArgs {
         repo: &gpu_kernels,
@@ -164,55 +156,41 @@ fn test_launch_request_exact_image_env_script_and_offer() {
         disk: Some(130),
         deadline: None,
     };
-    let request = argv(&request(&vm_offer, &vm_args, &defaults()).unwrap()).unwrap();
+    let vm = request(&vm_offer, &vm_args, &defaults()).unwrap();
+    assert_eq!(vm.offer, "123");
+    let field = |key| vm.body.get(key).unwrap().clone();
     assert_eq!(
-        strs(&request[..8]),
-        [
-            "vastai",
-            "create",
-            "instance",
-            "123",
-            "--image",
-            "docker.io/vastai/kvm:cuda-12.8.1-auto",
-            "--disk",
-            "130"
-        ]
+        field("image"),
+        Value::str("docker.io/vastai/kvm:cuda-12.8.1-auto")
     );
-    assert!(!request.contains(&"--env".to_string()));
-    assert_eq!(
-        strs(&request[request.len() - 3..]),
-        ["--bid_price", "0.2", "--raw"]
-    );
-    let script = &request[request.iter().position(|a| a == "--onstart-cmd").unwrap() + 1];
-    assert!(script.contains("source /etc/environment"));
+    assert_eq!(field("disk"), Value::Float(130.0));
+    assert_eq!(field("env"), Value::Dict(Default::default()));
+    assert_eq!(field("price"), Value::Float(0.2));
+    assert!(field("onstart")
+        .as_str()
+        .unwrap()
+        .contains("source /etc/environment"));
 }
 
 #[test]
-fn test_adapter_search_generates_exact_read_only_cli_call() {
+fn test_adapter_search_sends_one_read_only_bundles_query() {
     let t = TestEnv::new();
-    let runner = FakeRunner::new(|_| ok("[]"));
+    let runner = FakeRunner::new(|_| offers_reply("[]"));
     let ctx = t.ctx().runner(&runner).build();
     assert_eq!(
         Vast::new(&ctx).offers("rentable=true", true, "20").unwrap(),
         Value::List(vec![])
     );
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 1);
+    let call = vast_call(&calls[0]).unwrap();
+    assert_eq!(call.route(), "POST /api/v0/bundles/");
     assert_eq!(
-        runner.argvs(),
-        [[
-            "vastai",
-            "search",
-            "offers",
-            "rentable=true",
-            "--no-default",
-            "--limit",
-            "1000",
-            "--order",
-            "min_bid",
-            "--storage",
-            "20",
-            "--interruptible",
-            "--raw"
-        ]]
+        call.body.unwrap(),
+        json(
+            r#"{"rentable": {"eq": true}, "order": [["min_bid", "asc"]], "type": "bid",
+            "limit": 1000, "allocated_storage": 20.0}"#
+        )
     );
 }
 
@@ -257,7 +235,7 @@ fn test_non_string_git_identity_is_quoted_like_shlex() {
 }
 
 #[test]
-fn test_non_string_image_is_printed_raw_and_never_reaches_vastai() {
+fn test_non_string_image_is_refused_before_any_create() {
     let mut cfg = defaults();
     cfg.insert("container_image", Value::Null);
     let args = UpArgs {
@@ -273,18 +251,18 @@ fn test_non_string_image_is_printed_raw_and_never_reaches_vastai() {
         dry_run: true,
         ..args.clone()
     };
-    launch(&ctx, &dry, &cfg, None).unwrap();
-    assert!(out(&ctx).contains("  \"--image\",\n  null,\n  \"--disk\","));
+    let expected = "Image must be text, got null. Check image config.";
+    assert_eq!(launch(&ctx, &dry, &cfg, None).unwrap_err().text(), expected);
 
     let t = TestEnv::new();
     let runner = search_answer(RTX_OFFER);
     let ctx = t.ctx().runner(&runner).build();
     let err = launch(&ctx, &args, &cfg, None).unwrap_err();
-    assert_eq!(
-        err.text(),
-        "Request argument must be text, got null. Check image and repository config."
-    );
-    assert!(runner.argvs().iter().all(|argv| argv[1] != "create"));
+    assert_eq!(err.text(), expected);
+    assert!(runner
+        .calls()
+        .iter()
+        .all(|cmd| vast_call(cmd).unwrap().method != "PUT"));
 }
 
 #[test]
@@ -301,20 +279,14 @@ fn test_up_validates_before_network_calls() {
 
 const RTX_OFFER: &str = r#"[{"id": 42, "gpu_name": "RTX 4090", "num_gpus": 1, "dph_total": 0.4, "reliability": 0.99, "geolocation": "Test, XX", "verification": "verified"}]"#;
 
-/// The JSON request printed after `DRY RUN: no instance created`.
-pub fn dry_run_request(output: &str) -> Vec<String> {
+/// The create request printed after `DRY RUN: no instance created`.
+pub fn dry_run_request(output: &str) -> crate::vast::CreateRequest {
     let text = output
         .split("DRY RUN: no instance created\n")
         .nth(1)
         .expect("dry run output");
-    let end = text.find("\n]").map(|i| i + 2).unwrap_or(text.len());
-    match json(&text[..end]) {
-        Value::List(items) => items
-            .into_iter()
-            .map(|v| v.as_str().unwrap().to_string())
-            .collect(),
-        other => panic!("not a list: {other:?}"),
-    }
+    let end = text.find("\n}").map(|i| i + 2).unwrap_or(text.len());
+    crate::vast::CreateRequest::from_value(&json(&text[..end])).expect("a create request")
 }
 
 #[test]
@@ -330,39 +302,35 @@ fn test_dry_run_launch_path_uses_mocked_api_and_exact_request() {
         ..up_args()
     };
     launch(&ctx, &args, &defaults(), None).unwrap();
-    let searches: Vec<String> = runner.argvs().into_iter().map(|a| a[3].clone()).collect();
+    let searches: Vec<Value> = runner
+        .calls()
+        .iter()
+        .map(|cmd| vast_call(cmd).unwrap().body.unwrap())
+        .collect();
+    let query = "external=false rentable=true verified=true num_gpus=1 reliability>=0.95 disk_space>=20 gpu_name=RTX_4090";
     assert_eq!(
         searches,
-        ["external=false rentable=true verified=true num_gpus=1 reliability>=0.95 disk_space>=20 gpu_name=RTX_4090"]
+        [Value::Dict(search_body(query, false, "20").unwrap())]
     );
-    assert!(!runner.argvs()[0].contains(&"--interruptible".to_string()));
     let output = out(&ctx);
-    assert_eq!(
-        dry_run_request(&output),
-        [
-            "vastai",
-            "create",
-            "instance",
-            "42",
-            "--image",
-            "vastai/base-image:@vastai-automatic-tag",
-            "--disk",
-            "20",
-            "--onstart-cmd",
-            EXPECTED_CONTAINER_SCRIPT,
-            "--ssh",
-            "--direct",
-            "--cancel-unavail",
-            "--label",
-            "gpu-kernels",
-            "--env",
-            CONTAINER_ENV,
-            "--raw",
-        ]
-    );
+    let request = dry_run_request(&output);
+    let gpu_kernels = repo("gpu-kernels");
+    let expected = crate::vast::request(
+        &dict(r#"{"id": 42, "dph_total": 0.4}"#),
+        &RequestArgs {
+            repo: &gpu_kernels,
+            mode: "container",
+            interruptible: false,
+            disk: None,
+            deadline: None,
+        },
+        &defaults(),
+    )
+    .unwrap();
+    assert_eq!(request, expected);
     assert!(output.contains("DRY RUN: no instance created"));
     assert!(!output.contains('\u{2014}'));
-    assert!(output.contains("\"create\""));
+    assert!(output.contains("\"PUT\""));
 }
 
 const T4_OFFERS: &str = r#"[
@@ -383,7 +351,7 @@ fn test_yes_without_offer_auto_selects_cheapest_without_prompt() {
         ..up_args()
     };
     launch(&ctx, &args, &defaults(), None).unwrap();
-    assert_eq!(dry_run_request(&out(&ctx))[3], "10");
+    assert_eq!(dry_run_request(&out(&ctx)).offer, "10");
 }
 
 #[test]
@@ -416,7 +384,7 @@ fn test_interactive_offer_selection_does_not_print_second_list() {
 fn test_ls_table_and_json_output() {
     let t = TestEnv::new();
     let payload = r#"[{"id": "123", "gpu_name": "RTX 4090", "actual_status": "running", "dph_total": 0.4, "duration": 7342.81}]"#;
-    let runner = FakeRunner::new(move |_| ok(payload));
+    let runner = FakeRunner::new(move |_| instances_page(payload));
     let ctx = t.ctx().runner(&runner).build();
     assert_eq!(main(&ctx, &["ls"]), 0);
     let output = out(&ctx);
@@ -429,7 +397,7 @@ fn test_ls_table_and_json_output() {
         r#"7342.81, "provider": "vast", "owner": null}"#,
     );
     assert_eq!(json(&out(&ctx)), json(&listed));
-    let empty = FakeRunner::new(|_| ok("[]"));
+    let empty = FakeRunner::new(|_| instances_page("[]"));
     let ctx = t.ctx().runner(&empty).build();
     assert_eq!(main(&ctx, &["ls"]), 0);
     assert_eq!(out(&ctx).trim(), "No instances. Launch one: gpu up");
@@ -607,11 +575,13 @@ const T4_ONE: &str = r#"[{"id": 42, "gpu_name": "Tesla T4", "num_gpus": 1, "dph_
 #[test]
 fn test_history_is_written_only_after_successful_confirmed_launch() {
     let t = TestEnv::new();
-    let runner = FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", "offers", ..] => ok(T4_ONE),
-        ["vastai", "create", "instance", ..] => ok("created"),
-        _ => panic!("unexpected command: {:?}", cmd.argv),
-    });
+    let runner = FakeRunner::new(
+        |cmd| match vast_call(cmd).map(|call| call.route()).as_deref() {
+            Some("POST /api/v0/bundles/") => offers_reply(T4_ONE),
+            Some("PUT /api/v0/asks/42/") => http(200, "created"),
+            _ => panic!("unexpected command: {:?}", cmd.argv),
+        },
+    );
     let ctx = t.ctx().runner(&runner).input(&["yes"]).build();
     let args = UpArgs {
         gpu: Some("Tesla T4".into()),
@@ -645,7 +615,8 @@ fn test_unverified_flag_removes_verified_filter_and_lists_all_hosts() {
         ..up_args()
     };
     launch(&ctx, &args, &defaults(), None).unwrap();
-    assert!(!runner.argvs()[0][3].contains("verified="));
+    let search = vast_call(&runner.calls()[0]).unwrap();
+    assert!(search.body.unwrap().get("verified").is_none());
     let output = out(&ctx);
     let listing = output.split("DRY RUN").next().unwrap();
     assert_eq!(listing.matches("Tesla T4").count(), 3);
@@ -656,17 +627,19 @@ fn test_unverified_flag_removes_verified_filter_and_lists_all_hosts() {
 
 const FAKE_INSTANCE_KEY: &str = "fake-instance-key-8c1f0e";
 
-/// `_confirmed_launch`: a confirmed, flag-driven launch answered by `response`.
-fn confirmed_launch(t: &TestEnv, response: Result<Output, String>) -> (i32, String) {
-    let runner = FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", "offers", ..] => {
-            ok(r#"[{"id": 42, "gpu_name": "Tesla T4", "num_gpus": 1, "dph_total": 0.1}]"#)
-        }
-        ["vastai", "create", "instance", ..] => Ok(response
-            .clone()
-            .unwrap_or_else(|stderr| Output::failed(1, stderr))),
-        _ => panic!("unexpected command: {:?}", cmd.argv),
-    });
+/// `_confirmed_launch`: a confirmed, flag-driven launch whose create Vast
+/// answers with `(status, body)`.
+fn confirmed_launch(t: &TestEnv, response: (u16, String)) -> (i32, String) {
+    let runner =
+        FakeRunner::new(
+            move |cmd| match vast_call(cmd).map(|call| call.route()).as_deref() {
+                Some("POST /api/v0/bundles/") => offers_reply(
+                    r#"[{"id": 42, "gpu_name": "Tesla T4", "num_gpus": 1, "dph_total": 0.1}]"#,
+                ),
+                Some("PUT /api/v0/asks/42/") => http(response.0, &response.1),
+                _ => panic!("unexpected command: {:?}", cmd.argv),
+            },
+        );
     let ctx = t.ctx().runner(&runner).build();
     let args = UpArgs {
         gpu: Some("Tesla T4".into()),
@@ -692,7 +665,7 @@ fn test_up_never_prints_instance_api_key() {
     let unparseable = format!("Started. {{'success': True, 'new_contract': 31337, 'instance_api_key': '{FAKE_INSTANCE_KEY}'}}");
     for response in [raw, unparseable] {
         let t = TestEnv::new();
-        let (status, captured) = confirmed_launch(&t, Ok(Output::ok(response.clone())));
+        let (status, captured) = confirmed_launch(&t, (200, response.clone()));
         assert_eq!(status, 0);
         assert!(!captured.contains(FAKE_INSTANCE_KEY));
         if response.starts_with('{') {
@@ -705,34 +678,21 @@ fn test_up_never_prints_instance_api_key() {
 
 #[test]
 fn test_up_errors_never_print_instance_api_key() {
-    let unsuccessful = Ok(Output::ok(format!(
-        r#"{{"success": false, "msg": "bad api_key={FAKE_INSTANCE_KEY}"}}"#
-    )));
-    let command_failed = Err(format!(
-        r#"{{"error": "boom", "instance_api_key": "{FAKE_INSTANCE_KEY}"}}"#
-    ));
-    for response in [unsuccessful, command_failed] {
+    let unsuccessful = (
+        200,
+        format!(r#"{{"success": false, "msg": "bad api_key={FAKE_INSTANCE_KEY}"}}"#),
+    );
+    let refused = (
+        400,
+        format!(r#"{{"error": "invalid_args", "msg": "instance_api_key: {FAKE_INSTANCE_KEY}"}}"#),
+    );
+    for response in [unsuccessful, refused] {
         let t = TestEnv::new();
         let (status, captured) = confirmed_launch(&t, response);
         assert_eq!(status, 1);
         assert!(!captured.contains(FAKE_INSTANCE_KEY), "{captured}");
         assert!(!t.history_path().exists());
     }
-}
-
-#[test]
-fn test_run_redacts_secrets_from_failed_command_output() {
-    let t = TestEnv::new();
-    let runner = FakeRunner::new(|_| {
-        Ok(Output::failed(
-            1,
-            format!("'instance_api_key': '{FAKE_INSTANCE_KEY}', id 7"),
-        ))
-    });
-    let ctx = t.ctx().runner(&runner).build();
-    let err = crate::vast::run(&ctx, &["vastai", "create", "instance", "7"], None).unwrap_err();
-    assert!(!err.text().contains(FAKE_INSTANCE_KEY));
-    assert!(err.text().contains("id 7"));
 }
 
 #[test]
@@ -785,17 +745,15 @@ fn test_real_timeout_bounds_the_pipe_drain_after_the_child_exits() {
 fn test_ls_ssh_and_stop_redact_secrets() {
     let t = TestEnv::new();
     let instances = format!(
-        r#"[{{"id": 31337, "actual_status": "stopped", "gpu_name": "RTX 4090", "instance_api_key": "{k}", "jupyter_token": "{k}", "extra_env": [["VAST_API_KEY", "{k}"]]}}]"#,
+        r#"[{{"id": 31337, "actual_status": "stopped", "gpu_name": "RTX 4090", "ssh_host": "31337.example", "ssh_port": 22, "instance_api_key": "{k}", "jupyter_token": "{k}", "extra_env": [["VAST_API_KEY", "{k}"]]}}]"#,
         k = FAKE_INSTANCE_KEY
     );
-    let runner = FakeRunner::new(move |cmd| match cmd.argv[1].as_str() {
-        "show" => ok(&instances),
-        "ssh-url" => ok(&format!(
-            "ssh://root@31337.example:22?token={FAKE_INSTANCE_KEY}"
-        )),
-        "stop" => ok(&format!(
-            "stopping instance 31337. api_key: {FAKE_INSTANCE_KEY}"
-        )),
+    let runner = FakeRunner::new(move |cmd| match vast_call(cmd).unwrap().route().as_str() {
+        "GET /api/v1/instances/" => instances_page(&instances),
+        "PUT /api/v0/instances/31337/" => http(
+            200,
+            &format!(r#"{{"success": true, "msg": "api_key: {FAKE_INSTANCE_KEY}"}}"#),
+        ),
         _ => panic!("unexpected command: {:?}", cmd.argv),
     });
     for argv in [
@@ -825,12 +783,9 @@ fn test_dry_run_request_contains_no_credentials() {
         disk: None,
         deadline: None,
     };
-    let request =
-        argv(&request(&dict(r#"{"id": 42, "dph_total": 0.1}"#), &args, &defaults()).unwrap())
-            .unwrap();
-    for part in &request {
-        for secret in ["api_key", "ghp_", "gho_"] {
-            assert!(!part.contains(secret));
-        }
+    let request = request(&dict(r#"{"id": 42, "dph_total": 0.1}"#), &args, &defaults()).unwrap();
+    let text = crate::pyjson::dumps(&request.to_value(), None);
+    for secret in ["api_key", "ghp_", "gho_"] {
+        assert!(!text.contains(secret));
     }
 }

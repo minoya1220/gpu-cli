@@ -23,25 +23,26 @@ const UP: &[&str] = &[
 fn fixture() -> (TestEnv, Ctx, Arc<FakeRunner>) {
     let t = TestEnv::new();
     let state = Arc::new(Mutex::new("running"));
-    let runner = FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", "offers", ..] => ok(OFFER),
-        ["vastai", "create", "instance", ..] => {
-            ok(r#"{"success":true,"new_contract":123,"instance_api_key":"private-sentinel"}"#)
-        }
-        ["vastai", "show", "instances", "--raw"] => match *state.lock().unwrap() {
-            "destroyed" => ok("[]"),
-            "stopped" => ok(r#"[{"id":123,"actual_status":"stopped"}]"#),
-            _ => ok(LIVE),
+    let runner = FakeRunner::new(move |cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => offers_reply(OFFER),
+        ["PUT", path] if path.starts_with("/api/v0/asks/") => http(
+            200,
+            r#"{"success":true,"new_contract":123,"instance_api_key":"private-sentinel"}"#,
+        ),
+        ["GET", "/api/v1/instances/"] => match *state.lock().unwrap() {
+            "destroyed" => instances_page("[]"),
+            "stopped" => instances_page(r#"[{"id":123,"actual_status":"stopped"}]"#),
+            _ => instances_page(LIVE),
         },
-        ["vastai", "destroy", "instance", ..] => {
+        ["DELETE", path] if path.starts_with("/api/v0/instances/") => {
             *state.lock().unwrap() = "destroyed";
-            ok("")
+            http(200, "{}")
         }
-        ["vastai", "stop", "instance", ..] => {
+        ["PUT", path] if path.starts_with("/api/v0/instances/") => {
             *state.lock().unwrap() = "stopped";
-            ok("")
+            http(200, "{}")
         }
-        ["vastai", "ssh-url", ..] => ok("ssh://root@ssh1.vast.ai:22"),
+        ["GET", "/api/v0/ssh/"] => http(200, "[]"),
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ..] => {
             ok(r#"{"status":"armed","deadline":4102444800}"#)
         }
@@ -195,10 +196,12 @@ fn nonterminal_missing_choices_refuse_before_any_dependency_or_prompt() {
 #[test]
 fn bounded_wait_reports_a_reason_and_post_create_timeout_keeps_id() {
     let t = TestEnv::new();
-    let runner = FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", ..] => ok(OFFER),
-        ["vastai", "create", ..] => ok(r#"{"success":true,"new_contract":123}"#),
-        ["vastai", "show", ..] => ok(LIVE),
+    let runner = FakeRunner::new(|cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => offers_reply(OFFER),
+        ["PUT", path] if path.starts_with("/api/v0/asks/") => {
+            http(200, r#"{"success":true,"new_contract":123}"#)
+        }
+        ["GET", "/api/v1/instances/"] => instances_page(LIVE),
         ["ssh", ..] => Ok(Output::failed(255, "connection refused")),
         _ => panic!("unexpected command"),
     });
@@ -232,10 +235,14 @@ fn bounded_wait_reports_a_reason_and_post_create_timeout_keeps_id() {
 #[test]
 fn up_reports_no_ssh_alias_until_its_stanza_is_written() {
     let t = TestEnv::new();
-    let runner = FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", ..] => ok(OFFER),
-        ["vastai", "create", ..] => ok(r#"{"success":true,"new_contract":123}"#),
-        ["vastai", "show", ..] => ok(r#"[{"id":123,"actual_status":"running"}]"#),
+    let runner = FakeRunner::new(|cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => offers_reply(OFFER),
+        ["PUT", path] if path.starts_with("/api/v0/asks/") => {
+            http(200, r#"{"success":true,"new_contract":123}"#)
+        }
+        ["GET", "/api/v1/instances/"] => {
+            instances_page(r#"[{"id":123,"actual_status":"running"}]"#)
+        }
         _ => panic!("unexpected command: {:?}", cmd.argv),
     });
     let clock = FakeClock::now_real();
@@ -252,22 +259,23 @@ fn up_reports_no_ssh_alias_until_its_stanza_is_written() {
 
 fn transient_then(states: &'static [&'static str]) -> Arc<FakeRunner> {
     let polls = Arc::new(Mutex::new(0usize));
-    FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", ..] => ok(OFFER),
-        ["vastai", "create", ..] => ok(r#"{"success":true,"new_contract":123}"#),
-        ["vastai", "show", "instances", "--raw"] => {
+    FakeRunner::new(move |cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => offers_reply(OFFER),
+        ["PUT", path] if path.starts_with("/api/v0/asks/") => {
+            http(200, r#"{"success":true,"new_contract":123}"#)
+        }
+        ["GET", "/api/v1/instances/"] => {
             let mut polls = polls.lock().unwrap();
             let state = states[(*polls).min(states.len() - 1)];
             *polls += 1;
             if state == "running" {
-                ok(LIVE)
+                instances_page(LIVE)
             } else {
-                ok(&format!(
+                instances_page(&format!(
                     r#"[{{"id":123,"actual_status":"{state}","intended_status":"running"}}]"#
                 ))
             }
         }
-        ["vastai", "ssh-url", ..] => ok("ssh://root@ssh1.vast.ai:22"),
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ..] => {
             ok(r#"{"status":"armed","deadline":4102444800}"#)
         }
@@ -319,8 +327,8 @@ fn terminal_vast_states_fail_wait_immediately() {
         r#"[{"id":123,"actual_status":"exited","intended_status":"stopped"}]"#,
     ] {
         let t = TestEnv::new();
-        let runner = FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
-            ["vastai", "show", "instances", "--raw"] => ok(listing),
+        let runner = FakeRunner::new(move |cmd| match strs(&words(cmd))[..] {
+            ["GET", "/api/v1/instances/"] => instances_page(listing),
             _ => panic!("unexpected command: {:?}", cmd.argv),
         });
         let clock = FakeClock::now_real();
@@ -337,31 +345,26 @@ fn terminal_vast_states_fail_wait_immediately() {
 
 #[test]
 fn stable_failure_codes_and_json_errors_do_not_expose_provider_secrets() {
-    for (reply, max_price, expected, name) in [
-        ("[]", false, 10, "no_capacity"),
-        (OFFER, true, 11, "over_max_price"),
-        (
-            "missing api key token=private-sentinel",
-            false,
-            12,
-            "not_setup",
-        ),
-        (
-            "invalid api key token=private-sentinel",
-            false,
-            13,
-            "auth_expired",
-        ),
+    let refused = r#"{"error": "auth_error", "msg": "invalid api key token=private-sentinel"}"#;
+    // (search status, reply, key present, --max-price, exit, code)
+    for (status, reply, key, max_price, expected, name) in [
+        (200, "[]", true, false, 10, "no_capacity"),
+        (200, OFFER, true, true, 11, "over_max_price"),
+        (200, OFFER, false, false, 12, "not_setup"),
+        (401, refused, true, false, 13, "auth_expired"),
     ] {
         let t = TestEnv::new();
-        let runner = FakeRunner::new(move |_| {
-            if reply.starts_with('[') {
-                ok(reply)
-            } else {
-                Ok(Output::failed(1, reply))
-            }
+        let runner = FakeRunner::new(move |cmd| match strs(&words(cmd))[..] {
+            ["POST", "/api/v0/bundles/"] if status == 200 => offers_reply(reply),
+            ["POST", "/api/v0/bundles/"] => http(status, reply),
+            _ => panic!("unexpected command: {:?}", cmd.argv),
         });
-        let ctx = t.ctx().runner(&runner).build();
+        let env = if key {
+            t.env()
+        } else {
+            t.env().without("VAST_API_KEY")
+        };
+        let ctx = t.ctx().env(env).runner(&runner).build();
         let mut args = UP.to_vec();
         if max_price {
             args.extend(["--max-price", "0.01"]);
@@ -383,9 +386,14 @@ fn stable_failure_codes_and_json_errors_do_not_expose_provider_secrets() {
 fn an_on_demand_cap_is_checked_by_gpu_not_by_vasts_price_filter() {
     let t = TestEnv::new();
     let runner = FakeRunner::new(|cmd| {
-        assert_eq!(cmd.argv[1..3], ["search", "offers"]);
-        assert!(!cmd.argv[3].contains("dph<="), "{:?}", cmd.argv);
-        ok(OFFER)
+        let call = vast_call(cmd).unwrap();
+        assert_eq!(call.route(), "POST /api/v0/bundles/");
+        let body = call.body.unwrap();
+        assert!(
+            body.get("dph_total").is_none() && body.get("dph").is_none(),
+            "{body:?}"
+        );
+        offers_reply(OFFER)
     });
     let ctx = t.ctx().runner(&runner).build();
     let mut flags = UP.to_vec();
@@ -417,10 +425,7 @@ fn default_expiry_and_opt_in_session_spend_cap_are_local_guardrails() {
             assert!(matches!(result.get("expires_at"), Some(Value::Str(_))));
             assert_eq!(result.get("created"), Some(&Value::Bool(false)));
         }
-        assert!(!runner
-            .argvs()
-            .iter()
-            .any(|a| a.get(1).is_some_and(|s| s == "create")));
+        assert!(routed(&runner, "PUT /api/v0/asks/").is_empty());
         drop(t);
     }
 }
@@ -442,22 +447,25 @@ fn nonterminal_dry_run_without_an_offer_choice_refuses_before_searching() {
 
 #[test]
 fn vast_ids_containing_401_are_not_authentication_failures() {
-    for (args, reply, expected, name) in [
+    for (args, status, reply, expected, name) in [
         (
             vec!["stop", "24015678"],
+            404,
             "no such instance 24015678",
             16,
             "not_found",
         ),
         (
             vec!["down", "24015678", "--yes"],
-            "failed with error 401: please log in again",
+            401,
+            "please log in again",
             13,
             "auth_expired",
         ),
     ] {
         let t = TestEnv::new();
-        let runner = FakeRunner::new(move |_| Ok(Output::failed(1, reply)));
+        let body = format!(r#"{{"success": false, "error": "e", "msg": "{reply}"}}"#);
+        let runner = FakeRunner::new(move |_| http(status, &body));
         let ctx = t.ctx().runner(&runner).build();
         let mut args = args.clone();
         args.push("--json");
@@ -472,11 +480,14 @@ fn vast_ids_containing_401_are_not_authentication_failures() {
 #[test]
 fn vast_offer_gone_with_401_digits_reports_no_capacity_with_detail() {
     let t = TestEnv::new();
-    let runner = FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", ..] => {
-            ok(r#"[{"id":14012345,"gpu_name":"Tesla T4","num_gpus":1,"dph_total":0.1}]"#)
+    let runner = FakeRunner::new(|cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => {
+            offers_reply(r#"[{"id":14012345,"gpu_name":"Tesla T4","num_gpus":1,"dph_total":0.1}]"#)
         }
-        ["vastai", "create", ..] => Ok(Output::failed(1, "offer 14012345 is no longer available")),
+        ["PUT", "/api/v0/asks/14012345/"] => http(
+            400,
+            r#"{"success": false, "error": "invalid_args", "msg": "offer 14012345 is no longer available"}"#,
+        ),
         _ => panic!("unexpected command: {:?}", cmd.argv),
     });
     let ctx = t.ctx().runner(&runner).build();

@@ -146,7 +146,7 @@ fn live_success_failure_and_preemption() {
 #[test]
 fn modal_ls_down_and_unsupported_commands_route_only_to_uv() {
     let s = sandbox();
-    s.stub("vastai", "#!/bin/sh\necho '[]'\n");
+    s.stub("vast-api", "#!/bin/sh\necho '[]'\n");
     std::fs::write(s.home.join(".modal.toml"), "# auth presence hint only\n").unwrap();
     let out = s.command(&["ls", "--json", "--envelope"]).output().unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -187,7 +187,10 @@ fn modal_ls_down_and_unsupported_commands_route_only_to_uv() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(16));
-    assert!(s.calls().iter().all(|call| call[0] == "uv"));
+    assert!(s
+        .calls()
+        .iter()
+        .all(|call| call[0] == "uv" || call[..3] == ["vast", "GET", "/api/v1/instances/"]));
     for args in [
         vec!["stop", "modal:sb-offline"],
         vec!["wait", "modal:sb-offline"],
@@ -201,7 +204,7 @@ fn modal_ls_down_and_unsupported_commands_route_only_to_uv() {
 #[test]
 fn unconfigured_modal_never_breaks_vast_inventory() {
     let s = sandbox();
-    s.stub("vastai", "#!/bin/sh\necho '[]'\n");
+    s.stub("vast-api", "#!/bin/sh\necho '[]'\n");
     for envelope in [false, true] {
         let mut cmd = s.command(&["ls", "--json"]);
         if envelope {
@@ -209,7 +212,10 @@ fn unconfigured_modal_never_breaks_vast_inventory() {
         }
         assert!(cmd.output().unwrap().status.success());
     }
-    assert!(s.calls().is_empty());
+    assert!(s
+        .calls()
+        .iter()
+        .all(|call| call[..3] == ["vast", "GET", "/api/v1/instances/"]));
     // Config presence is only a hint: no token/runtime remains optional on an
     // unfiltered listing, but is an actionable error with --provider modal.
     std::fs::write(s.home.join(".modal.toml"), "# no credentials\n").unwrap();

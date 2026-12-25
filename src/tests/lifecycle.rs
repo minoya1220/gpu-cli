@@ -94,6 +94,58 @@ fn test_lifecycle_verifies_before_reporting() {
     }
 }
 
+/// A key revoked between the ownership check and the destroy, or before the
+/// check, gets a 404. Neither may read as "the instance is gone".
+#[test]
+fn a_wrong_key_on_destroy_or_stop_never_reads_as_done() {
+    for refused_from in ["GET", "mutation", "verification"] {
+        for args in [
+            ["down", "12", "--yes", "--json"],
+            ["stop", "12", "--json", ""],
+        ] {
+            let t = TestEnv::new();
+            update_host(
+                &t.env(),
+                &default_ssh_key(),
+                &dict(r#"{"id": 12, "ssh_host": "ssh6.vast.ai", "ssh_port": 2222}"#),
+            )
+            .unwrap();
+            let mutated = AtomicBool::new(false);
+            let runner = FakeRunner::new(move |cmd| {
+                let read = words(cmd)[0] == "GET";
+                let after = mutated.load(Ordering::SeqCst);
+                if !read {
+                    mutated.store(true, Ordering::SeqCst);
+                }
+                match (refused_from, read) {
+                    ("GET", _) | ("mutation", false) => wrong_key(),
+                    ("verification", true) if after => wrong_key(),
+                    (_, true) => instances_page(r#"[{"id": 12, "actual_status": "running"}]"#),
+                    (_, false) => http(200, r#"{"success": true}"#),
+                }
+            });
+            let ctx = t
+                .ctx()
+                .runner(&runner)
+                .clock(&FakeClock::now_real())
+                .build();
+            let args: Vec<&str> = args.into_iter().filter(|arg| !arg.is_empty()).collect();
+            let code = main(&ctx, &args);
+            let text = out(&ctx);
+            if refused_from == "verification" {
+                assert_ne!(code, 0, "{text}");
+            } else {
+                assert_eq!(code, 13, "{refused_from} {args:?}: {text}");
+            }
+            let reply = dict(&text);
+            assert_eq!(reply.get("ok"), Some(&crate::pyjson::Value::Bool(false)));
+            let result = reply.get("result").unwrap().as_dict().unwrap();
+            assert!(result.get("state").is_none(), "{text}");
+            assert!(crate::vast::ssh_config::has_host(&t.env(), "12").unwrap());
+        }
+    }
+}
+
 fn down_once(record: &str, json: bool) -> String {
     let t = TestEnv::new();
     let asked = Arc::new(AtomicBool::new(false));

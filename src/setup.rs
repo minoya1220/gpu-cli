@@ -137,7 +137,8 @@ pub fn run(ctx: &Ctx, cfg: &Dict, flags: &SetupFlags) -> Result<()> {
         let key = crate::ssh_key::SshKey::from_config(cfg, &ctx.env)?;
         key.check()?;
         let registered = crate::vast::api::ssh_keys(ctx).map_err(|error| match error {
-            Error::Status(_, _) => error,
+            // An unreadable reply or an outage says nothing about the key.
+            Error::Status(_, _) | Error::ProviderUnavailable(_) => error,
             _ => Error::status(
                 crate::error::ExitCode::NotSetup,
                 "Set up Vast.ai authentication: set VAST_API_KEY or save the key in ~/.config/vastai/vast_api_key",

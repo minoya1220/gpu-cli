@@ -100,16 +100,21 @@ pub(crate) fn vast(status: u16, error: &str, detail: &str, create: bool) -> Erro
         )
         .throttled();
     }
-    // 410 is the `cancel_unavail` refusal; 404 on a create is a missing offer.
-    if error == "no_such_ask" || status == 410 || (create && status == 404) {
-        return capacity();
-    }
-    if status == 401 || has(&["invalid api key", "invalid_api_key", "not authenticated"]) {
+    // Vast answers a wrong or revoked key with 404 and `auth_error` on every
+    // call, so this comes before 404 can mean a missing offer or instance.
+    if status == 401
+        || error == "auth_error"
+        || has(&["invalid api key", "invalid_api_key", "not authenticated"])
+    {
         return with_detail(
             ExitCode::AuthExpired,
             "Vast authentication failed or expired",
             "gpu setup --provider vast",
         );
+    }
+    // 410 is the `cancel_unavail` refusal; 404 on a create is a missing offer.
+    if error == "no_such_ask" || status == 410 || (create && status == 404) {
+        return capacity();
     }
     if has(&[
         "no capacity",

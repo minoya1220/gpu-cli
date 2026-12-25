@@ -39,6 +39,8 @@ pub(crate) enum Host {
     StuckPull,
     /// Listed as loading twice, then gone from the account.
     Vanishes,
+    /// Vast refuses the account key when this offer is rented.
+    WrongKey,
 }
 
 #[derive(Default)]
@@ -49,6 +51,8 @@ pub(crate) struct State {
     /// Instances that received the start request.
     pub(crate) started: Vec<i64>,
     pub(crate) searches: usize,
+    /// Create requests sent, refused ones included.
+    pub(crate) creates: usize,
     /// The most instances ever live at once.
     pub(crate) max_live: usize,
     /// Seconds on the fake clock when each instance was created and destroyed.
@@ -164,6 +168,13 @@ impl Fake {
                     }
                     ["PUT", path] if path.starts_with("/api/v0/asks/") => {
                         let offer: i64 = path_id(path);
+                        state.creates += 1;
+                        if offers
+                            .iter()
+                            .any(|o| o.id == offer && o.host == Host::WrongKey)
+                        {
+                            return testing::wrong_key();
+                        }
                         let id = 1000 + state.created.len() as i64 + 1;
                         state.created.insert(id, offer);
                         state.created_at.insert(id, time.elapsed());

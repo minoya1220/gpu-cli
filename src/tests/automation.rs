@@ -345,13 +345,13 @@ fn terminal_vast_states_fail_wait_immediately() {
 
 #[test]
 fn stable_failure_codes_and_json_errors_do_not_expose_provider_secrets() {
-    let refused = r#"{"error": "auth_error", "msg": "invalid api key token=private-sentinel"}"#;
+    let refused = r#"{"success": false, "error": "auth_error", "msg": "invalid api key token=private-sentinel"}"#;
     // (search status, reply, key present, --max-price, exit, code)
     for (status, reply, key, max_price, expected, name) in [
         (200, "[]", true, false, 10, "no_capacity"),
         (200, OFFER, true, true, 11, "over_max_price"),
         (200, OFFER, false, false, 12, "not_setup"),
-        (401, refused, true, false, 13, "auth_expired"),
+        (404, refused, true, false, 13, "auth_expired"),
     ] {
         let t = TestEnv::new();
         let runner = FakeRunner::new(move |cmd| match strs(&words(cmd))[..] {

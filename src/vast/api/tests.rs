@@ -102,6 +102,29 @@ fn the_key_reaches_curl_only_on_stdin_and_never_output_or_errors() {
 fn http_statuses_and_error_bodies_map_to_typed_errors() {
     // (status, body, create, exit code name, rejected)
     let cases = [
+        // Seen in real replies: a rented offer, and a wrong key on any call.
+        (
+            404,
+            r#"{"success":false,"error":"no_such_ask","msg":"Instance type by id 7 is not available."}"#,
+            true,
+            "no_capacity",
+            true,
+        ),
+        (
+            404,
+            r#"{"success":false,"error":"auth_error","msg":"Invalid user key"}"#,
+            true,
+            "auth_expired",
+            true,
+        ),
+        (
+            404,
+            r#"{"success":false,"error":"auth_error","msg":"Invalid user key"}"#,
+            false,
+            "auth_expired",
+            false,
+        ),
+        // Assumed.
         (
             410,
             r#"{"error": "no_such_ask", "msg": "gone"}"#,
@@ -179,6 +202,63 @@ fn http_statuses_and_error_bodies_map_to_typed_errors() {
                 error.text()
             );
         }
+    }
+}
+
+#[test]
+fn a_wrong_key_is_failed_authentication_on_every_call() {
+    let env = TestEnv::new();
+    let runner = FakeRunner::new(|_| testing::wrong_key());
+    let ctx = ctx_with(&env, &runner);
+    let results = [
+        search(&ctx, &search_body()).map(|_| ()),
+        instances(&ctx, 30.0).map(|_| ()),
+        crate::vast::api::create(&ctx, "7", &Dict::new()).map(|_| ()),
+        destroy(&ctx, "12", 30.0),
+        stop(&ctx, "12", 30.0),
+        ssh_keys(&ctx).map(|_| ()),
+    ];
+    let calls = results.len();
+    for result in results {
+        let error = result.unwrap_err();
+        assert_eq!(error.code_name(), "auth_expired", "{}", error.text());
+        assert_eq!(error.exit_code(), 13);
+        assert!(!error.text().contains("not found"), "{}", error.text());
+    }
+    assert_eq!(runner.calls().len(), calls, "a refused key is not retried");
+}
+
+#[test]
+fn ssh_keys_reads_live_public_keys_and_refuses_rows_it_cannot_read() {
+    let env = TestEnv::new();
+    let read = |reply: std::result::Result<crate::process::Output, RunError>| {
+        let runner = FakeRunner::new(move |_| reply.clone());
+        ssh_keys(&ctx_with(&env, &runner))
+    };
+    let (a, b) = (r#""ssh-ed25519 AAAA a""#, r#""ssh-ed25519 BBBB b""#);
+    let deleted = "1700000001.5";
+    for (rows, keys) in [
+        (vec![], vec![]),
+        (vec![(a, "null"), (b, deleted)], vec!["ssh-ed25519 AAAA a"]),
+        (vec![(b, deleted)], vec![]),
+        (
+            vec![("null", "null"), (a, "null")],
+            vec!["ssh-ed25519 AAAA a"],
+        ),
+    ] {
+        assert_eq!(read(testing::ssh_keys_reply(&rows)).unwrap(), keys);
+    }
+    for reply in [
+        testing::ssh_keys_reply(&[("null", "null")]),
+        testing::ssh_keys_reply(&[(r#""  ""#, "null")]),
+        testing::ssh_keys_reply(&[(b, deleted), ("7", "null")]),
+        // The field gpu read before it was checked against a real reply.
+        http(200, r#"[{"id": 1, "key": "ssh-ed25519 AAAA a"}]"#),
+        http(200, r#"{"keys": []}"#),
+    ] {
+        let error = read(reply).unwrap_err();
+        assert_eq!(error.code_name(), "provider_unavailable");
+        assert!(error.text().contains("unreadable SSH key list"));
     }
 }
 

@@ -364,13 +364,14 @@ fn vast_run_refuses_a_missing_configured_key_before_create() {
 fn vast_setup_checks_a_configured_key_and_that_vast_has_it() {
     let t = TestEnv::new();
     rsa_config(&t, false);
-    let keys = std::sync::Arc::new(std::sync::Mutex::new(
-        r#"[{"id": 1, "key": "ssh-rsa AAAA added-in-the-console"}]"#,
-    ));
+    let keys = std::sync::Arc::new(std::sync::Mutex::new(vec![(
+        r#""ssh-rsa AAAA added-in-the-console""#,
+        "null",
+    )]));
     let account = keys.clone();
     let runner = crate::testing::FakeRunner::new(move |cmd| {
         match crate::testing::strs(&crate::testing::words(cmd))[..] {
-            ["GET", "/api/v0/ssh/"] => crate::testing::http(200, &account.lock().unwrap()),
+            ["GET", "/api/v0/ssh/"] => crate::testing::ssh_keys_reply(&account.lock().unwrap()),
             _ => panic!("unexpected command: {:?}", cmd.argv),
         }
     });
@@ -395,18 +396,50 @@ fn vast_setup_checks_a_configured_key_and_that_vast_has_it() {
         "{}",
         crate::testing::out(&ctx)
     );
-    // A key Vast does not have would be refused by every instance.
-    *keys.lock().unwrap() = r#"[{"id": 1, "key": "ssh-ed25519 BBBB other"}]"#;
+    // A key Vast does not have, or no longer has, would be refused by every
+    // instance.
+    for account in [
+        vec![],
+        vec![(r#""ssh-ed25519 BBBB other""#, "null")],
+        vec![(r#""ssh-rsa AAAA deleted""#, "1700000001.5")],
+    ] {
+        *keys.lock().unwrap() = account;
+        let ctx = t.ctx().runner(&runner).build();
+        assert_eq!(
+            crate::testing::main(&ctx, &["setup", "--provider", "vast"]),
+            ExitCode::NotSetup as i32
+        );
+        assert!(
+            crate::testing::err(&ctx).contains("Vast has no copy of SSH key ~/.ssh/id_rsa_gpu.pub"),
+            "{}",
+            crate::testing::err(&ctx)
+        );
+    }
+    // Rows gpu cannot read say nothing about which keys Vast has.
+    *keys.lock().unwrap() = vec![("null", "null")];
     let ctx = t.ctx().runner(&runner).build();
     assert_eq!(
         crate::testing::main(&ctx, &["setup", "--provider", "vast"]),
-        ExitCode::NotSetup as i32
+        1
     );
-    assert!(
-        crate::testing::err(&ctx).contains("Vast has no copy of SSH key ~/.ssh/id_rsa_gpu.pub"),
-        "{}",
-        crate::testing::err(&ctx)
+    let error = crate::testing::err(&ctx);
+    assert!(error.contains("unreadable SSH key list"), "{error}");
+    assert!(!error.contains("no copy"), "{error}");
+}
+
+#[test]
+fn vast_setup_reports_a_wrong_api_key_as_failed_authentication() {
+    let t = TestEnv::new();
+    rsa_config(&t, true);
+    let runner = crate::testing::FakeRunner::new(|_| crate::testing::wrong_key());
+    let ctx = t.ctx().runner(&runner).build();
+    assert_eq!(
+        crate::testing::main(&ctx, &["setup", "--provider", "vast"]),
+        ExitCode::AuthExpired as i32
     );
+    let error = crate::testing::err(&ctx);
+    assert!(error.contains("authentication failed"), "{error}");
+    assert!(!error.contains("not found"), "{error}");
 }
 
 #[test]

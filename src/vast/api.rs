@@ -430,18 +430,35 @@ pub(crate) fn stop(ctx: &Ctx, id: &str, deadline: f64) -> Result<()> {
     request(ctx, &Call::Stop(id), deadline).map(|_| ())
 }
 
-/// The SSH public keys registered with the account.
+/// The SSH public keys registered with the account, without deleted ones.
+/// Rows that hold no readable `public_key` are an unreadable reply, never an
+/// account without keys.
 pub(crate) fn ssh_keys(ctx: &Ctx) -> Result<Vec<String>> {
     let reply = request(ctx, &Call::SshKeys, REQUEST_SECONDS * 2.0)?;
-    let Value::List(items) = reply else {
-        return Err(Error::unavailable(
+    let unreadable = || {
+        Error::unavailable(
             "Vast returned an unreadable SSH key list. Retry: gpu setup --provider vast",
-        ));
+        )
     };
-    Ok(items
-        .iter()
-        .filter_map(|item| item.get("key").and_then(Value::as_str).map(String::from))
-        .collect())
+    let Value::List(items) = reply else {
+        return Err(unreadable());
+    };
+    let mut keys = Vec::new();
+    let mut skipped = false;
+    for item in &items {
+        match item.get("public_key").and_then(Value::as_str) {
+            Some(key) if !key.trim().is_empty() => {
+                if matches!(item.get("deleted_at"), None | Some(Value::Null)) {
+                    keys.push(key.to_string());
+                }
+            }
+            _ => skipped = true,
+        }
+    }
+    if keys.is_empty() && skipped {
+        return Err(unreadable());
+    }
+    Ok(keys)
 }
 
 #[cfg(test)]

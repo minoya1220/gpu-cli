@@ -150,6 +150,24 @@ fn a_refusal_before_create_is_not_retried() {
 }
 
 #[test]
+fn a_wrong_key_on_create_is_failed_authentication_and_tries_no_other_machine() {
+    for detached in [false, true] {
+        let fake = Fake::new(&[
+            offer(1, 11, 0.3, Host::WrongKey),
+            offer(2, 12, 0.4, Host::Good),
+        ]);
+        let ctx = fake.ctx("{}");
+        let (outcome, envelope) = fake.run(&ctx, &flags(&["--expire", "1h"]), detached);
+        let error = outcome.unwrap_err();
+        assert_eq!(error.code_name(), "auth_expired", "{}", error.text());
+        assert_eq!(error.exit_code(), 13);
+        assert_eq!(fake.state().creates, 1);
+        assert!(rented(&fake).is_empty());
+        assert_eq!(result(&envelope).get("created"), Some(&Value::Bool(false)));
+    }
+}
+
+#[test]
 fn a_destroy_that_cannot_be_confirmed_stops_the_retries() {
     let fake = Fake::new(&[
         offer(1, 11, 0.3, Host::DropsUploadAndDestroyFails),

@@ -62,8 +62,8 @@ fn failed_or_unreadable_inventory_is_not_proof_of_absence() {
             assert_eq!(words(cmd), ["GET", "/api/v1/instances/"]);
             if mode == "auth" {
                 http(
-                    401,
-                    r#"{"error": "auth_error", "msg": "invalid api key token=private"}"#,
+                    404,
+                    r#"{"success": false, "error": "auth_error", "msg": "invalid api key token=private"}"#,
                 )
             } else {
                 http(200, "unreadable inventory")

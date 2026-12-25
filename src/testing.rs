@@ -492,6 +492,29 @@ pub fn http(status: u16, body: &str) -> Result<Output, RunError> {
     Ok(Output::ok(format!("{body}\n{status}")))
 }
 
+/// Vast's reply to any call made with a wrong or revoked key: a 404, not a 401.
+pub fn wrong_key() -> Result<Output, RunError> {
+    http(
+        404,
+        r#"{"success":false,"error":"auth_error","msg":"Invalid user key"}"#,
+    )
+}
+
+/// `GET /api/v0/ssh/` answered with one row per `(public_key, deleted_at)`,
+/// both written as JSON.
+pub fn ssh_keys_reply(keys: &[(&str, &str)]) -> Result<Output, RunError> {
+    let rows: Vec<String> = keys
+        .iter()
+        .enumerate()
+        .map(|(n, (key, deleted))| {
+            format!(
+                r#"{{"id":{n},"user_id":1,"default":null,"public_key":{key},"private_key":null,"created_at":1700000000.5,"deleted_at":{deleted}}}"#
+            )
+        })
+        .collect();
+    http(200, &format!("[{}]", rows.join(",")))
+}
+
 /// One page of `GET /api/v1/instances/` holding `rows`, a JSON list.
 pub fn instances_page(rows: &str) -> Result<Output, RunError> {
     http(

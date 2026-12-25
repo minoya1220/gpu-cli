@@ -348,6 +348,53 @@ esac
 }
 
 #[test]
+fn interrupt_during_a_rate_limited_create_is_cancelled_and_releases_the_spend() {
+    let s = sandbox();
+    let config = s.root.join("config/gpu");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("config.json"), r#"{"max_daily_spend":50}"#).unwrap();
+    s.stub(
+        "vast-api",
+        r#"#!/bin/sh
+case "$1 $2" in
+ 'POST /api/v0/bundles/') echo '[{"id":100,"gpu_name":"RTX 4090","dph_total":0.3,"num_gpus":1,"reliability":0.99}]';;
+ 'PUT /api/v0/asks/'*) echo create >>"$HOME/creates"; cp "$HOME/../state/gpu/spend.json" "$HOME/reserved.json"; touch "$HOME/limited"; echo '{"error":"HTTPTooManyRequests","msg":"API requests too frequent","retry_after":3}'; exit 129;;
+ *) touch "$HOME/unexpected"; exit 97;;
+esac
+"#,
+    );
+    let mut child = s
+        .command(&[
+            "run", "--gpu", "RTX 4090", "--expire", "30m", "--yes", "--json", "--", "python",
+            "train.py",
+        ])
+        .current_dir(s.root.join("project"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_file(&s, "limited", &mut child);
+    signal(&child, rustix::process::Signal::INT);
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(130), "{stderr}");
+    let reply = pyjson::loads(&String::from_utf8(output.stdout).unwrap()).unwrap();
+    assert_eq!(
+        reply.get("result").unwrap().get("created"),
+        Some(&Value::Bool(false))
+    );
+    let creates = std::fs::read_to_string(s.home.join("creates")).unwrap();
+    assert_eq!(creates.lines().count(), 1);
+    assert!(!s.home.join("unexpected").exists());
+    let launches = |path: std::path::PathBuf| {
+        let ledger = pyjson::loads(&std::fs::read_to_string(path).unwrap()).unwrap();
+        ledger.get("launches").unwrap().as_list().unwrap().len()
+    };
+    assert_eq!(launches(s.home.join("reserved.json")), 1);
+    assert_eq!(launches(s.root.join("state/gpu/spend.json")), 0);
+}
+
+#[test]
 fn terminal_interrupts_to_the_foreground_group_do_not_kill_cleanup() {
     use std::os::unix::process::CommandExt;
     let s = sandbox();

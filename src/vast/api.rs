@@ -19,6 +19,10 @@ const CREATE_SECONDS: f64 = 120.0;
 /// The vastai CLI's retry policy: three attempts, 0.15 s apart, growing 1.5x.
 const ATTEMPTS: usize = 3;
 const FIRST_PAUSE: f64 = 0.15;
+/// The pause before retrying a 429 that names no usable `retry_after`: what
+/// Vast asked for in a live reply. The limit is shared by everything that
+/// uses the account, so a faster retry also hurts other running jobs.
+const RATE_LIMIT_PAUSE: f64 = 3.0;
 /// Vast returns at most 25 instances a page; 40 pages is 1000 instances.
 const PAGE_SIZE: usize = 25;
 const MAX_PAGES: usize = 40;
@@ -144,6 +148,15 @@ impl Call<'_> {
         }
     }
 
+    /// The least time a retry after a rate limit must have left. A create cut
+    /// short leaves an instance unverified, so waiting may not use up its time.
+    fn least_seconds(&self) -> f64 {
+        match self {
+            Call::Create { .. } => CREATE_SECONDS / 2.0,
+            _ => 1.0,
+        }
+    }
+
     fn seconds(&self) -> f64 {
         match self {
             Call::Create { .. } => CREATE_SECONDS,
@@ -167,6 +180,8 @@ pub(crate) enum Reply {
         status: u16,
         error: String,
         msg: String,
+        /// The body's `retry_after`: seconds to wait, as Vast sends on 429.
+        retry_after: Option<f64>,
     },
     /// A 2xx reply whose body is not JSON.
     Unreadable,
@@ -257,10 +272,22 @@ fn send(ctx: &Ctx, call: &Call, key: Option<&str>, seconds: f64) -> Result<Reply
         status,
         error: hide(field("error")),
         msg: hide(msg),
+        retry_after: json
+            .as_ref()
+            .and_then(|value| value.get("retry_after"))
+            .and_then(|value| crate::pyfmt::py_float(value).ok()),
     })
 }
 
-/// Send `call`, retrying as the vastai CLI did, within `deadline` seconds.
+/// How long to wait before retrying a 429.
+fn rate_limit_pause(retry_after: Option<f64>) -> f64 {
+    retry_after
+        .filter(|seconds| *seconds > 0.0)
+        .unwrap_or(RATE_LIMIT_PAUSE)
+}
+
+/// Send `call`, retrying as the vastai CLI did but waiting out a rate limit
+/// for as long as Vast asks, within `deadline` seconds.
 pub(crate) fn request(ctx: &Ctx, call: &Call, deadline: f64) -> Result<Value> {
     for id in call.ids() {
         if !crate::pyfmt::is_digits(id) {
@@ -284,14 +311,34 @@ pub(crate) fn request(ctx: &Ctx, call: &Call, deadline: f64) -> Result<Value> {
         } else {
             Reply::TimedOut
         };
-        let again = attempt < ATTEMPTS && call.retried(&reply);
-        if again && end - ctx.clock.monotonic() > pause {
+        if attempt == ATTEMPTS || !call.retried(&reply) {
+            return outcome(call, reply);
+        }
+        let left = end - ctx.clock.monotonic();
+        if let Reply::Refused {
+            status: 429,
+            retry_after,
+            ..
+        } = &reply
+        {
+            let wait = rate_limit_pause(*retry_after);
+            if left < wait + call.least_seconds() {
+                return outcome(call, reply);
+            }
+            ctx.clock.sleep(wait);
+            // Ctrl-C during the wait: rent nothing more. Other calls go on,
+            // because cleanup must still destroy after an interrupt.
+            if matches!(call, Call::Create { .. }) && ctx.check_cancelled().is_err() {
+                return outcome(call, reply);
+            }
+        } else {
+            if left <= pause {
+                return outcome(call, reply);
+            }
             ctx.clock.sleep(pause);
             pause *= 1.5;
-            attempt += 1;
-            continue;
         }
-        return outcome(call, reply);
+        attempt += 1;
     }
 }
 
@@ -300,7 +347,9 @@ fn outcome(call: &Call, reply: Reply) -> Result<Value> {
     let create = matches!(call, Call::Create { .. });
     match reply {
         Reply::Ok(value) => Ok(value),
-        Reply::Refused { status, error, msg } => {
+        Reply::Refused {
+            status, error, msg, ..
+        } => {
             let detail = crate::redact::redact_text(if msg.is_empty() { &error } else { &msg });
             let refused = crate::provider_errors::vast(status, &error, &detail, create);
             // Vast answers a 4xx before acting, so nothing was rented.

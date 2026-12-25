@@ -25,7 +25,9 @@ fn poll_instances(ctx: &Ctx, timeout: f64) -> Result<Vec<Dict>> {
     list_instances(ctx, Some(timeout.min(45.0)))
 }
 
-/// Verify provider state, not just acceptance of a lifecycle request.
+/// Verify provider state, not just acceptance of a lifecycle request. Call it
+/// for a stop only after Vast accepted the request: a stopped container is
+/// listed as `exited`, and so is one that ended by itself.
 pub fn wait_for_lifecycle(ctx: &Ctx, instance_id: &str, action: &str, timeout: f64) -> Result<()> {
     let poll = ctx.polling(timeout, 2.0);
     loop {
@@ -54,7 +56,12 @@ pub fn wait_for_lifecycle(ctx: &Ctx, instance_id: &str, action: &str, timeout: f
             return Ok(());
         }
         if action == "stop"
-            && instance.is_some_and(|i| i.get("actual_status") == Some(&Value::str("stopped")))
+            && instance.is_some_and(|i| {
+                matches!(
+                    i.get("actual_status").and_then(Value::as_str),
+                    Some("stopped" | "exited")
+                )
+            })
         {
             return Ok(());
         }

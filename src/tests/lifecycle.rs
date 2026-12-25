@@ -193,6 +193,41 @@ fn test_destroy_without_a_running_estimate_keeps_the_plain_message() {
     }
 }
 
+/// Vast lists a stopped container as `exited`, as it does one that ended by
+/// itself, so `exited` counts only once Vast accepted the stop.
+#[test]
+fn an_exited_container_is_stopped_only_after_an_accepted_stop() {
+    for (accepted, before) in [(true, "running"), (true, "exited"), (false, "exited")] {
+        let t = TestEnv::new();
+        let asked = AtomicBool::new(false);
+        let runner = FakeRunner::new(move |cmd| {
+            if words(cmd)[0] == "PUT" {
+                asked.store(true, Ordering::SeqCst);
+                return if accepted {
+                    http(200, r#"{"success": true}"#)
+                } else {
+                    http(400, r#"{"msg": "provider refused request"}"#)
+                };
+            }
+            let status = if asked.load(Ordering::SeqCst) {
+                "exited"
+            } else {
+                before
+            };
+            instances_page(&format!(r#"[{{"id": 12, "actual_status": "{status}"}}]"#))
+        });
+        let clock = FakeClock::now_real();
+        let ctx = t.ctx().runner(&runner).clock(&clock).build();
+        let code = main(&ctx, &["stop", "12", "--json"]);
+        let reply = dict(&out(&ctx));
+        let result = reply.get("result").unwrap().as_dict().unwrap();
+        let state = accepted.then(|| crate::pyjson::Value::str("stopped"));
+        assert_eq!(code, i32::from(!accepted));
+        assert_eq!(result.get("state"), state.as_ref());
+        assert_eq!(clock.elapsed(), 0.0);
+    }
+}
+
 #[test]
 fn test_stop_disappearance_is_not_stopped() {
     let t = TestEnv::new();

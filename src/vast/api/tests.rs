@@ -409,13 +409,12 @@ fn a_rate_limited_call_waits_as_long_as_vast_asks_and_then_succeeds() {
     for (retry_after, waited) in [
         (r#""retry_after":3,"#, 3.0),
         (r#""retry_after":7.5,"#, 7.5),
-        // Missing or absurd.
+        // Missing or not a positive number.
         ("", 3.0),
         (r#""retry_after":null,"#, 3.0),
         (r#""retry_after":"soon","#, 3.0),
         (r#""retry_after":0,"#, 3.0),
         (r#""retry_after":-5,"#, 3.0),
-        (r#""retry_after":1e12,"#, 3.0),
         (r#""retry_after":NaN,"#, 3.0),
     ] {
         for create in [false, true] {
@@ -445,17 +444,23 @@ fn a_rate_limited_call_waits_as_long_as_vast_asks_and_then_succeeds() {
 fn rate_limit_waits_are_bounded_by_attempts_and_the_deadline() {
     // (retry_after, create, deadline of the other calls, requests, waited)
     for (seconds, create, deadline, requests, waited) in [
-        (3, false, 30.0, 3, 6.0),
-        (3, true, 0.0, 3, 6.0),
+        ("3", false, 30.0, 3, 6.0),
+        ("3", true, 0.0, 3, 6.0),
         // The second wait would pass the deadline.
-        (3, false, 5.0, 2, 3.0),
+        ("3", false, 5.0, 2, 3.0),
         // The first one would, or would leave no time for a request.
-        (3, false, 2.0, 1, 0.0),
-        (3, false, 3.5, 1, 0.0),
-        (45, false, 30.0, 1, 0.0),
+        ("3", false, 2.0, 1, 0.0),
+        ("3", false, 3.5, 1, 0.0),
+        ("45", false, 30.0, 1, 0.0),
+        ("1e12", false, 30.0, 1, 0.0),
+        ("1e12", true, 0.0, 1, 0.0),
+        ("Infinity", false, 30.0, 1, 0.0),
+        ("Infinity", true, 0.0, 1, 0.0),
+        ("1e999", false, 30.0, 1, 0.0),
+        (r#""inf""#, false, 30.0, 1, 0.0),
         // A create keeps at least half its 120 s for the request itself.
-        (40, true, 0.0, 2, 40.0),
-        (61, true, 0.0, 1, 0.0),
+        ("40", true, 0.0, 2, 40.0),
+        ("61", true, 0.0, 1, 0.0),
     ] {
         let env = TestEnv::new();
         let clock = FakeClock::now_real();

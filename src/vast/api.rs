@@ -23,8 +23,6 @@ const FIRST_PAUSE: f64 = 0.15;
 /// Vast asked for in a live reply. The limit is shared by everything that
 /// uses the account, so a faster retry also hurts other running jobs.
 const RATE_LIMIT_PAUSE: f64 = 3.0;
-/// A longer `retry_after` than this is not believed.
-const MAX_RETRY_AFTER: f64 = 3600.0;
 /// Vast returns at most 25 instances a page; 40 pages is 1000 instances.
 const PAGE_SIZE: usize = 25;
 const MAX_PAGES: usize = 40;
@@ -284,7 +282,7 @@ fn send(ctx: &Ctx, call: &Call, key: Option<&str>, seconds: f64) -> Result<Reply
 /// How long to wait before retrying a 429.
 fn rate_limit_pause(retry_after: Option<f64>) -> f64 {
     retry_after
-        .filter(|seconds| *seconds > 0.0 && *seconds <= MAX_RETRY_AFTER)
+        .filter(|seconds| *seconds > 0.0)
         .unwrap_or(RATE_LIMIT_PAUSE)
 }
 

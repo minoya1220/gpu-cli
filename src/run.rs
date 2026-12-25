@@ -1191,6 +1191,7 @@ fn execute(
     let id = match launched {
         Err(error) if error.is_rejection() && session.stage.id().is_none() => {
             crate::spend::release_best_effort(ctx, reservation.take());
+            ctx.check_cancelled()?;
             return Err(error);
         }
         launched => launched?,

@@ -21,13 +21,14 @@ const UP: &[&str] = &[
 
 fn fixture(cap: &str) -> (TestEnv, Ctx, Arc<FakeRunner>) {
     let t = TestEnv::new();
-    let runner = FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", "offers", ..] => ok(OFFER),
-        ["vastai", "create", "instance", ..] => ok(r#"{"success":true,"new_contract":123}"#),
-        ["vastai", "show", "instances", "--raw"] => {
-            ok(r#"[{"id":123,"actual_status":"running","ssh_host":"ssh1.vast.ai","ssh_port":22}]"#)
+    let runner = FakeRunner::new(|cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => offers_reply(OFFER),
+        ["PUT", path] if path.starts_with("/api/v0/asks/") => {
+            http(200, r#"{"success":true,"new_contract":123}"#)
         }
-        ["vastai", "ssh-url", ..] => ok("ssh://root@ssh1.vast.ai:22"),
+        ["GET", "/api/v1/instances/"] => instances_page(
+            r#"[{"id":123,"actual_status":"running","ssh_host":"ssh1.vast.ai","ssh_port":22}]"#,
+        ),
         ["ssh", ..] | ["scp", ..] => ok(r#"{"status":"armed","deadline":4102444800}"#),
         _ => panic!("unexpected command: {:?}", cmd.argv),
     });
@@ -53,10 +54,7 @@ fn ledger(ctx: &Ctx) -> String {
 }
 
 fn created(runner: &FakeRunner) -> bool {
-    runner
-        .argvs()
-        .iter()
-        .any(|a| a.get(1).is_some_and(|s| s == "create"))
+    !routed(runner, "PUT /api/v0/asks/").is_empty()
 }
 
 #[test]
@@ -119,9 +117,9 @@ fn an_unwritable_ledger_refuses_the_launch() {
 
 fn failing_create(create: fn() -> Result<Output, crate::process::RunError>) -> (TestEnv, Ctx) {
     let t = TestEnv::new();
-    let runner = FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", "offers", ..] => ok(OFFER),
-        ["vastai", "create", "instance", ..] => create(),
+    let runner = FakeRunner::new(move |cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => offers_reply(OFFER),
+        ["PUT", path] if path.starts_with("/api/v0/asks/") => create(),
         _ => panic!("unexpected command: {:?}", cmd.argv),
     });
     let ctx = t.ctx().runner(&runner).build();
@@ -133,7 +131,12 @@ fn failing_create(create: fn() -> Result<Output, crate::process::RunError>) -> (
 
 #[test]
 fn a_rejected_create_releases_its_reservation() {
-    let (_t, ctx) = failing_create(|| ok(r#"{"success":false,"msg":"bad image"}"#));
+    let (_t, ctx) = failing_create(|| {
+        http(
+            400,
+            r#"{"success":false,"error":"invalid_args","msg":"bad image"}"#,
+        )
+    });
     assert_ne!(main(&ctx, UP), 0);
     assert_eq!(crate::spend::window_total(&ctx).unwrap(), 0.0);
 }
@@ -223,13 +226,14 @@ fn an_invalid_cap_is_a_usage_error() {
 #[test]
 fn without_the_cap_nothing_is_recorded() {
     let t = TestEnv::new();
-    let runner = FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", "offers", ..] => ok(OFFER),
-        ["vastai", "create", "instance", ..] => ok(r#"{"success":true,"new_contract":123}"#),
-        ["vastai", "show", "instances", "--raw"] => {
-            ok(r#"[{"id":123,"actual_status":"running","ssh_host":"h","ssh_port":22}]"#)
+    let runner = FakeRunner::new(|cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => offers_reply(OFFER),
+        ["PUT", path] if path.starts_with("/api/v0/asks/") => {
+            http(200, r#"{"success":true,"new_contract":123}"#)
         }
-        ["vastai", "ssh-url", ..] => ok("ssh://root@h:22"),
+        ["GET", "/api/v1/instances/"] => {
+            instances_page(r#"[{"id":123,"actual_status":"running","ssh_host":"h","ssh_port":22}]"#)
+        }
         _ => ok(r#"{"status":"armed","deadline":4102444800}"#),
     });
     let ctx = t.ctx().runner(&runner).build();
@@ -244,18 +248,16 @@ fn destroying_a_launch_replaces_its_estimate_with_the_billed_amount() {
     let started = clock.now().as_second() - 3600;
     let destroyed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = destroyed.clone();
-    let runner = FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "show", "instances", "--raw"]
-            if flag.load(std::sync::atomic::Ordering::SeqCst) =>
-        {
-            ok("[]")
+    let runner = FakeRunner::new(move |cmd| match strs(&words(cmd))[..] {
+        ["GET", "/api/v1/instances/"] if flag.load(std::sync::atomic::Ordering::SeqCst) => {
+            instances_page("[]")
         }
-        ["vastai", "show", "instances", "--raw"] => ok(&format!(
+        ["GET", "/api/v1/instances/"] => instances_page(&format!(
             r#"[{{"id":12,"gpu_name":"RTX 4090","actual_status":"running","dph_total":0.36,"start_date":{started}}}]"#
         )),
-        ["vastai", "destroy", ..] => {
+        ["DELETE", path] if path.starts_with("/api/v0/instances/") => {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            ok("ok")
+            http(200, "{}")
         }
         _ => Ok(Output::failed(1, "unexpected")),
     });

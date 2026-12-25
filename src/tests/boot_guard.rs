@@ -13,7 +13,7 @@ use super::instances::{editor_stubs, ssh_ready};
 use crate::ctx::Clock;
 use crate::expiry::local_time;
 use crate::process::{Output, RunError};
-use crate::pyjson::{Dict, Value};
+use crate::pyjson::Value;
 use crate::redact::redact_text;
 use crate::repos::Repo;
 use crate::testing::fixture_config as defaults;
@@ -25,7 +25,8 @@ const DEADLINE: i64 = 4_102_444_800;
 const CREATED: &str =
     r#"{"success": true, "new_contract": 123, "instance_api_key": "private-sentinel"}"#;
 const ARMED: &str = r#"{"status": "armed", "deadline": 4102444800}"#;
-const REFUSED: &str = r#"{"error": true, "status_code": 410, "msg": "error 410/3907: no_such_ask Instance type 42 is no longer available."}"#;
+/// Vast's answer, with HTTP 410, when `cancel_unavail` finds the host cannot start it.
+const REFUSED: &str = r#"{"success": false, "error": "no_such_ask", "msg": "error 410/3907: no_such_ask Instance type 42 is no longer available."}"#;
 const UP: [&str; 11] = [
     "up",
     "--no-repo",
@@ -208,12 +209,12 @@ fn test_guard_survives_dry_run_redaction_unchanged() {
 
 /// A launch that answers create with `create` and the expiry SSH with ARMED.
 fn launch(create: Result<Output, RunError>) -> Arc<FakeRunner> {
-    FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", "offers", ..] => {
-            ok(r#"[{"id": 42, "gpu_name": "Tesla T4", "num_gpus": 1, "dph_total": 0.1}]"#)
+    FakeRunner::new(move |cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => {
+            offers_reply(r#"[{"id": 42, "gpu_name": "Tesla T4", "num_gpus": 1, "dph_total": 0.1}]"#)
         }
-        ["vastai", "create", "instance", ..] => create.clone(),
-        ["vastai", "show", "instances", "--raw"] => ok(
+        ["PUT", path] if path.starts_with("/api/v0/asks/") => create.clone(),
+        ["GET", "/api/v1/instances/"] => instances_page(
             r#"[{"id": 123, "actual_status": "running", "ssh_host": "ssh1.vast.ai", "ssh_port": 22}]"#,
         ),
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ..] => ok(ARMED),
@@ -221,42 +222,31 @@ fn launch(create: Result<Output, RunError>) -> Arc<FakeRunner> {
     })
 }
 
-/// vastai 1.8.2 under `--raw`: the refusal on stderr, exit 0, no stdout.
-fn refused(stderr: &str) -> Result<Output, RunError> {
-    Ok(Output {
-        code: 0,
-        stdout: String::new(),
-        stderr: stderr.into(),
-    })
+fn create_calls(runner: &FakeRunner) -> Vec<VastCall> {
+    routed(runner, "PUT /api/v0/asks/")
 }
 
-fn create_calls(runner: &FakeRunner) -> Vec<Vec<String>> {
-    runner
-        .argvs()
-        .into_iter()
-        .filter(|a| a.starts_with(&["vastai".into(), "create".into()]))
-        .collect()
+/// The onstart script a create request carried.
+fn onstart(create: &VastCall) -> &str {
+    create.field("onstart").as_str().unwrap()
 }
 
 #[test]
 fn test_create_passes_cancel_unavail_and_the_guard() {
     let t = TestEnv::new();
-    let runner = launch(ok(CREATED));
+    let runner = launch(http(200, CREATED));
     let ctx = t.ctx().runner(&runner).build();
     assert_eq!(main(&ctx, &UP), 0, "{}", err(&ctx));
     let create = &create_calls(&runner)[0];
-    assert!(create.contains(&"--cancel-unavail".to_string()));
-    let onstart = &create[create.iter().position(|a| a == "--onstart-cmd").unwrap() + 1];
-    assert!(onstart.contains("/guard.sh\" boot "));
+    assert_eq!(create.field("cancel_unavail"), &Value::Bool(true));
+    assert!(onstart(create).contains("/guard.sh\" boot "));
 }
 
 #[test]
 fn test_cancel_unavail_refusal_is_no_capacity_and_creates_nothing() {
     for json in [false, true] {
         let t = TestEnv::new();
-        let runner = launch(refused(&format!(
-            "Update available: vastai 1.9.0\n{REFUSED}\n"
-        )));
+        let runner = launch(http(410, REFUSED));
         let ctx = t.ctx().runner(&runner).build();
         let mut argv = UP.to_vec();
         if json {
@@ -287,14 +277,15 @@ fn test_cancel_unavail_refusal_is_no_capacity_and_creates_nothing() {
 #[test]
 fn test_other_create_refusals_report_vast_message() {
     let t = TestEnv::new();
-    let runner = launch(refused(
-        r#"{"error": true, "status_code": 400, "msg": "Insufficient credit; api_key=secret-sentinel"}"#,
+    let runner = launch(http(
+        400,
+        r#"{"success": false, "error": "invalid_args", "msg": "Insufficient credit; api_key=secret-sentinel"}"#,
     ));
     let ctx = t.ctx().runner(&runner).build();
     assert_eq!(main(&ctx, &UP), 1);
     let error = err(&ctx);
     assert!(
-        error.contains("Vast did not create the instance: Insufficient credit"),
+        error.contains("Vast did not create the instance (HTTP 400): Insufficient credit"),
         "{error}"
     );
     assert!(!error.contains("secret-sentinel"), "{error}");
@@ -304,7 +295,7 @@ fn test_other_create_refusals_report_vast_message() {
 #[test]
 fn test_unreadable_create_reply_without_refusal_still_points_to_ls() {
     let t = TestEnv::new();
-    let runner = launch(refused("Update available: vastai 1.9.0\n"));
+    let runner = launch(http(200, "<html>Accepted</html>"));
     let ctx = t.ctx().runner(&runner).build();
     assert_eq!(main(&ctx, &UP), 1);
     assert!(out(&ctx).contains("response was unreadable; run `gpu ls`"));
@@ -318,14 +309,13 @@ fn test_unreadable_create_reply_without_refusal_still_points_to_ls() {
 /// The boot deadline the create request carried.
 fn boot_deadline(runner: &FakeRunner) -> Timestamp {
     let create = &create_calls(runner)[0];
-    let onstart = &create[create.iter().position(|a| a == "--onstart-cmd").unwrap() + 1];
-    Timestamp::from_second(guard_payload(onstart).1.parse().unwrap()).unwrap()
+    Timestamp::from_second(guard_payload(onstart(create)).1.parse().unwrap()).unwrap()
 }
 
 #[test]
 fn test_interrupt_after_create_names_instance_and_self_destroy_time() {
     let t = TestEnv::new();
-    let runner = launch(ok(CREATED));
+    let runner = launch(http(200, CREATED));
     let clock = FakeClock::now_real();
     let ctx = t.ctx().runner(&runner).clock(&clock).build();
     let now = clock.now().as_second();
@@ -344,7 +334,7 @@ fn test_interrupt_after_create_names_instance_and_self_destroy_time() {
 #[test]
 fn test_interrupt_without_expire_says_no_auto_destroy() {
     let t = TestEnv::new();
-    let runner = launch(ok(CREATED));
+    let runner = launch(http(200, CREATED));
     // Without --expire, past the non-terminal guardrail that requires it.
     let ctx = t.ctx().runner(&runner).build();
     let args = crate::launch::UpArgs {
@@ -357,9 +347,7 @@ fn test_interrupt_without_expire_says_no_auto_destroy() {
         ..Default::default()
     };
     crate::launch::launch(&ctx, &args, &defaults(), None).unwrap();
-    let create = &create_calls(&runner)[0];
-    let onstart = &create[create.iter().position(|a| a == "--onstart-cmd").unwrap() + 1];
-    assert!(!onstart.contains("guard.sh"));
+    assert!(!onstart(&create_calls(&runner)[0]).contains("guard.sh"));
     assert_eq!(
         ctx.interrupt_notice().unwrap(),
         "Instance 123 keeps running and billing, with no auto-destroy. Stop billing: gpu down 123"
@@ -369,7 +357,7 @@ fn test_interrupt_without_expire_says_no_auto_destroy() {
 #[test]
 fn test_dry_run_sets_no_interrupt_notice() {
     let t = TestEnv::new();
-    let runner = launch(ok(CREATED));
+    let runner = launch(http(200, CREATED));
     let ctx = t.ctx().runner(&runner).build();
     let mut argv = UP.to_vec();
     argv.push("--dry-run");
@@ -382,7 +370,7 @@ fn test_dry_run_sets_no_interrupt_notice() {
 fn test_ctrl_c_in_editor_picker_after_up_reports_running_instance() {
     let t = TestEnv::new();
     editor_stubs(&t);
-    let runner = launch(ok(CREATED));
+    let runner = launch(http(200, CREATED));
     let ctx = t
         .ctx()
         .runner(&runner)
@@ -404,12 +392,12 @@ fn test_ctrl_c_in_editor_picker_after_up_reports_running_instance() {
 #[test]
 fn test_ssh_arm_failure_names_boot_guard_time() {
     let t = TestEnv::new();
-    let runner = FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", "offers", ..] => {
-            ok(r#"[{"id": 42, "gpu_name": "Tesla T4", "num_gpus": 1, "dph_total": 0.1}]"#)
+    let runner = FakeRunner::new(move |cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => {
+            offers_reply(r#"[{"id": 42, "gpu_name": "Tesla T4", "num_gpus": 1, "dph_total": 0.1}]"#)
         }
-        ["vastai", "create", "instance", ..] => ok(CREATED),
-        ["vastai", "show", "instances", "--raw"] => ok(
+        ["PUT", path] if path.starts_with("/api/v0/asks/") => http(200, CREATED),
+        ["GET", "/api/v1/instances/"] => instances_page(
             r#"[{"id": 123, "actual_status": "running", "ssh_host": "ssh1.vast.ai", "ssh_port": 22}]"#,
         ),
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ..] => {
@@ -427,25 +415,6 @@ fn test_ssh_arm_failure_names_boot_guard_time() {
         )),
         "{error}"
     );
-}
-
-#[test]
-fn test_request_dict_shape_for_refusal_is_redacted() {
-    let ctx = TestEnv::new()
-        .ctx()
-        .runner(&FakeRunner::new(|_| {
-            refused(r#"{"error": true, "status_code": 400, "msg": "token=abc"}"#)
-        }))
-        .build();
-    let reply = crate::vast::Vast::new(&ctx)
-        .create(&[Value::str("vastai"), Value::str("create")])
-        .unwrap()
-        .unwrap();
-    let expected: Dict = Dict::from_iter([
-        ("success".into(), Value::Bool(false)),
-        ("msg".into(), Value::str("token=REDACTED")),
-    ]);
-    assert_eq!(reply, expected);
 }
 
 const PICK: [&str; 8] = [
@@ -467,9 +436,9 @@ fn gone_then_created() -> Arc<FakeRunner> {
 /// The first `refusals` creates are refused as gone; later ones succeed.
 fn gone_for(refusals: usize) -> Arc<FakeRunner> {
     let creates = std::sync::atomic::AtomicUsize::new(0);
-    FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", "offers", ..] => {
-            ok(r#"[{"id": 42, "gpu_name": "Tesla T4", "num_gpus": 1, "dph_total": 0.1}]"#)
+    FakeRunner::new(move |cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => {
+            offers_reply(r#"[{"id": 42, "gpu_name": "Tesla T4", "num_gpus": 1, "dph_total": 0.1}]"#)
         }
         ["gh", "repo", "list", ..] => ok(&format!(
             "[{}]",
@@ -481,14 +450,14 @@ fn gone_for(refusals: usize) -> Arc<FakeRunner> {
         ["git", "-C", _, "rev-parse", "--show-toplevel"] => {
             Ok(Output::failed(128, "fatal: not a git repository"))
         }
-        ["vastai", "create", "instance", ..] => {
+        ["PUT", path] if path.starts_with("/api/v0/asks/") => {
             if creates.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < refusals {
-                refused(REFUSED)
+                http(410, REFUSED)
             } else {
-                ok(CREATED)
+                http(200, CREATED)
             }
         }
-        ["vastai", "show", "instances", "--raw"] => ok(
+        ["GET", "/api/v1/instances/"] => instances_page(
             r#"[{"id": 123, "actual_status": "running", "ssh_host": "ssh1.vast.ai", "ssh_port": 22}]"#,
         ),
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ..] => ok(ARMED),
@@ -510,11 +479,7 @@ fn test_picker_returns_to_the_offer_list_when_the_offer_is_gone() {
     assert_eq!(code, 0, "{}", err(&ctx));
     // Offers are searched again, and the second create succeeded.
     assert_eq!(create_calls(&runner).len(), 2);
-    let searches = runner
-        .argvs()
-        .iter()
-        .filter(|a| a[..3] == ["vastai", "search", "offers"])
-        .count();
+    let searches = routed(&runner, "POST /api/v0/bundles/").len();
     assert!(searches >= 2, "{searches}");
     assert!(!err(&ctx).contains("no capacity"), "{}", err(&ctx));
     let notice = "Vast has no capacity for this offer: error 410/3907: no_such_ask Instance type 42 is no longer available.";
@@ -530,16 +495,12 @@ fn test_picker_returns_to_the_offer_list_when_the_offer_is_gone() {
 #[test]
 fn test_picker_does_not_retry_once_the_instance_exists() {
     let t = TestEnv::new();
-    let runner = FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", "offers", ..] => {
-            ok(r#"[{"id": 42, "gpu_name": "Tesla T4", "num_gpus": 1, "dph_total": 0.1}]"#)
+    let runner = FakeRunner::new(move |cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => {
+            offers_reply(r#"[{"id": 42, "gpu_name": "Tesla T4", "num_gpus": 1, "dph_total": 0.1}]"#)
         }
-        ["vastai", "create", "instance", ..] => ok(CREATED),
-        ["vastai", "show", "instances", "--raw"] => Ok(Output {
-            code: 1,
-            stdout: String::new(),
-            stderr: "error: instance 123 host is no longer available\n".into(),
-        }),
+        ["PUT", path] if path.starts_with("/api/v0/asks/") => http(200, CREATED),
+        ["GET", "/api/v1/instances/"] => http(503, ""),
         _ => ssh_ready(cmd),
     });
     let ctx = t
@@ -574,7 +535,7 @@ fn test_picker_cancel_after_the_offer_is_gone_exits_cancelled() {
 #[test]
 fn test_explicit_offer_failure_still_exits_in_a_terminal() {
     let t = TestEnv::new();
-    let runner = launch(refused(REFUSED));
+    let runner = launch(http(410, REFUSED));
     let ctx = t.ctx().runner(&runner).interactive(true).build();
     assert_eq!(main(&ctx, &UP), 10, "{}", err(&ctx));
     assert_eq!(create_calls(&runner).len(), 1);
@@ -738,20 +699,20 @@ fn test_a_definite_launch_error_destroys_the_new_instance_and_settles_it() {
         let t = TestEnv::new();
         let destroyed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let gone = destroyed.clone();
-        let runner = FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
-            ["vastai", "search", "offers", ..] => {
-                ok(r#"[{"id": 42, "gpu_name": "Tesla T4", "num_gpus": 1, "dph_total": 0.1}]"#)
-            }
-            ["vastai", "create", "instance", ..] => ok(CREATED),
-            ["vastai", "destroy", "instance", "123", ..] => {
+        let runner = FakeRunner::new(move |cmd| match strs(&words(cmd))[..] {
+            ["POST", "/api/v0/bundles/"] => offers_reply(
+                r#"[{"id": 42, "gpu_name": "Tesla T4", "num_gpus": 1, "dph_total": 0.1}]"#,
+            ),
+            ["PUT", path] if path.starts_with("/api/v0/asks/") => http(200, CREATED),
+            ["DELETE", "/api/v0/instances/123/"] => {
                 gone.store(true, std::sync::atomic::Ordering::SeqCst);
-                ok("")
+                http(200, "{}")
             }
-            ["vastai", "show", "instances", "--raw"] => {
+            ["GET", "/api/v1/instances/"] => {
                 if gone.load(std::sync::atomic::Ordering::SeqCst) {
-                    ok("[]")
+                    instances_page("[]")
                 } else {
-                    ok(
+                    instances_page(
                         r#"[{"id": 123, "actual_status": "loading", "status_msg": "Error response from daemon: manifest for vastai/kvm:latest not found: manifest unknown"}]"#,
                     )
                 }

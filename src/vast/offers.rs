@@ -135,7 +135,7 @@ impl OfferSearch {
     }
 
     /// Matching offers, cheapest first; with `--offer`, just that offer.
-    /// Blocks on the Vast CLI.
+    /// Blocks on the Vast API.
     pub fn offers(&self, mode: &str, gpu: Option<&str>) -> Result<Vec<Dict>> {
         if let Some(wanted) = self.offer {
             return self.named_offer(mode, gpu, wanted).map(|offer| vec![offer]);
@@ -238,7 +238,7 @@ impl OfferSearch {
     /// sale. An offer missing from a fresh search is searched for on its
     /// machine, known from recent searches; when that search shows another
     /// offer meeting every filter instead, that offer is launched and
-    /// reported as `offer_id` beside `offer_requested`. Blocks on the Vast CLI.
+    /// reported as `offer_id` beside `offer_requested`. Blocks on the Vast API.
     fn named_offer(&self, mode: &str, gpu: Option<&str>, wanted: i64) -> Result<Dict> {
         let ctx = &self.vast.ctx;
         ctx.result("offer_requested", Value::Int(wanted));
@@ -288,7 +288,7 @@ impl OfferSearch {
 
     /// Refuse an offer gpu has no recent machine record for: name the filter
     /// it fails when a search without the GPU RAM, power and price limits still
-    /// shows it. Blocks on the Vast CLI.
+    /// shows it. Blocks on the Vast API.
     fn refuse_unknown(&self, mode: &str, gpu: Option<&str>, wanted: i64) -> Result<Error> {
         let mut relaxed = self.clone();
         relaxed.min_gpu_ram = None;
@@ -305,7 +305,7 @@ impl OfferSearch {
     }
 
     /// Refuse an offer that its machine no longer has with these flags.
-    /// Blocks on the Vast CLI.
+    /// Blocks on the Vast API.
     fn refuse_on_machine(
         &self,
         mode: &str,
@@ -451,7 +451,7 @@ impl OfferSearch {
         Ok(failed)
     }
 
-    /// Cheapest hourly price and offer count per GPU model. Blocks on the Vast CLI.
+    /// Cheapest hourly price and offer count per GPU model. Blocks on the Vast API.
     pub fn stats(&self, mode: &str) -> Result<Stats> {
         gpu_stats(&self.offers(mode, None)?)
     }

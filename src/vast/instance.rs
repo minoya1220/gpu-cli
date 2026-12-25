@@ -11,16 +11,16 @@ use crate::prompt::confirm;
 use crate::pyfmt::{general, py_str, truthy};
 use crate::pyjson::{Dict, Value};
 use crate::redact::redact_text;
+use crate::vast::api;
 use crate::vast::expiry::{expiry_summary, manage_expiry};
-use crate::vast::run;
 use crate::vast::ssh_config::{forget_host_key, has_host, remove_host, update_host, HostError};
 
 /// What ssh prints when a host's key differs from the one recorded for it.
 pub(crate) const HOST_KEY_CHANGED: &str = "Host key verification failed";
 use crate::vast::{find_instance, list_instances};
 
-/// Bounded provider read with typed retryability. `vastai show instances`
-/// can take tens of seconds; a read that runs out is retried by the caller.
+/// Bounded provider read with typed retryability; a read that runs out is
+/// retried by the caller.
 fn poll_instances(ctx: &Ctx, timeout: f64) -> Result<Vec<Dict>> {
     list_instances(ctx, Some(timeout.min(45.0)))
 }
@@ -507,8 +507,40 @@ pub(crate) fn expire_instance(
     Ok(alias)
 }
 
+/// The `ssh://root@HOST:PORT` the vastai CLI's `ssh-url` printed: the
+/// public address and the port Vast maps to 22 when there is one, else
+/// Vast's SSH proxy (one port higher for a Jupyter instance).
+fn ssh_url(instance: &Dict) -> Option<String> {
+    let text = |value: Option<&Value>| value.map(py_str).filter(|text| !text.is_empty());
+    let direct = instance
+        .get("ports")
+        .and_then(|ports| ports.get("22/tcp"))
+        .filter(|mapping| !matches!(mapping, Value::Null));
+    let (host, port) = match direct {
+        Some(mapping) => (
+            text(instance.get("public_ipaddr"))?,
+            text(mapping.as_list()?.first()?.get("HostPort"))?
+                .parse::<i64>()
+                .ok()?,
+        ),
+        None => {
+            let port = text(instance.get("ssh_port"))?.parse::<i64>().ok()?;
+            let jupyter =
+                text(instance.get("image_runtype")).is_some_and(|r| r.contains("jupyter"));
+            (text(instance.get("ssh_host"))?, port + i64::from(jupyter))
+        }
+    };
+    (port > 0).then(|| format!("ssh://root@{host}:{port}"))
+}
+
 pub fn ssh(ctx: &Ctx, instance_id: &str, exec: bool) -> Result<()> {
-    let url = run(ctx, &["vastai", "ssh-url", instance_id], None)?;
+    let live = list_instances(ctx, None)?;
+    let instance =
+        find_instance(&live, instance_id).ok_or_else(|| Error::not_found(instance_id))?;
+    let url = ssh_url(instance).ok_or_else(|| {
+        Error::msg(format!("Instance {instance_id} has no SSH port yet"))
+            .next(format!("gpu wait {instance_id}"))
+    })?;
     if exec {
         let words = shlex::split(&url).ok_or_else(|| Error::msg("No closing quotation"))?;
         let mut argv = vec!["ssh".to_string()];
@@ -537,12 +569,12 @@ pub fn ssh(ctx: &Ctx, instance_id: &str, exec: bool) -> Result<()> {
 }
 
 /// Ask Vast to `destroy` or `stop` an instance; completion is not verified.
-fn request(ctx: &Ctx, instance_id: &str, action: &str, timeout: f64) -> Result<String> {
-    let mut command = vec!["vastai", action, "instance", instance_id];
+fn request(ctx: &Ctx, instance_id: &str, action: &str, timeout: f64) -> Result<()> {
     if action == "destroy" {
-        command.push("--yes");
+        api::destroy(ctx, instance_id, timeout)
+    } else {
+        api::stop(ctx, instance_id, timeout)
     }
-    run(ctx, &command, Some(timeout))
 }
 
 const DESTROY_ATTEMPTS: usize = 3;

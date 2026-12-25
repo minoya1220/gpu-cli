@@ -1,7 +1,7 @@
 //! Invariants of the job record. See docs/invariants-and-state-machines.md.
 
 use super::*;
-use crate::testing::{ok, out, strs, FakeRunner};
+use crate::testing::{http, instances_page, out, routed, strs, words, FakeRunner};
 use proptest::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
@@ -144,24 +144,22 @@ fn breaking_vast() -> (Arc<FakeRunner>, Arc<AtomicBool>) {
     let healed = Arc::new(AtomicBool::new(false));
     let gone = Arc::new(AtomicBool::new(false));
     let (h, g) = (healed.clone(), gone.clone());
-    let runner = FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "destroy", "instance", "123", "--yes"] if h.load(Relaxed) => {
+    let runner = FakeRunner::new(move |cmd| match strs(&words(cmd))[..] {
+        ["DELETE", "/api/v0/instances/123/"] if h.load(Relaxed) => {
             g.store(true, Relaxed);
-            ok("")
+            http(200, "{}")
         }
-        ["vastai", "show", "instances", ..] if g.load(Relaxed) => ok("[]"),
-        ["vastai", "show", "instances", ..] => ok(r#"[{"id":123,"actual_status":"running"}]"#),
+        ["GET", "/api/v1/instances/"] if g.load(Relaxed) => instances_page("[]"),
+        ["GET", "/api/v1/instances/"] => {
+            instances_page(r#"[{"id":123,"actual_status":"running"}]"#)
+        }
         _ => Err(crate::process::RunError::TimedOut),
     });
     (runner, healed)
 }
 
 fn destroys(runner: &FakeRunner) -> usize {
-    runner
-        .calls()
-        .iter()
-        .filter(|c| strs(&c.argv).starts_with(&["vastai", "destroy"]))
-        .count()
+    routed(runner, "DELETE /api/v0/instances/").len()
 }
 
 /// INV-2. A job whose outputs were collected but whose destroy failed is
@@ -273,8 +271,8 @@ fn a_destroyed_job_settles_its_spend_at_the_time_it_billed() {
 #[test]
 fn a_job_found_gone_settles_its_spend() {
     let env = TestEnv::new();
-    let runner = FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "show", "instances", ..] => ok("[]"),
+    let runner = FakeRunner::new(|cmd| match strs(&words(cmd))[..] {
+        ["GET", "/api/v1/instances/"] => instances_page("[]"),
         _ => Err(crate::process::RunError::TimedOut),
     });
     let ctx = env.ctx().runner(&runner).build();
@@ -352,8 +350,8 @@ fn a_live_record_reports_billing_only_until_its_deadline() {
 #[test]
 fn a_lingering_instance_found_gone_by_ls_is_recorded_and_settled() {
     let env = TestEnv::new();
-    let runner = FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "show", "instances", ..] => ok("[]"),
+    let runner = FakeRunner::new(|cmd| match strs(&words(cmd))[..] {
+        ["GET", "/api/v1/instances/"] => instances_page("[]"),
         _ => Err(crate::process::RunError::TimedOut),
     });
     let ctx = env.ctx().runner(&runner).build();
@@ -401,8 +399,8 @@ fn ls_reports_a_lingering_instance_that_stopped_and_a_list_it_cannot_read() {
         ("not a list", None, 1),
     ] {
         let env = TestEnv::new();
-        let runner = FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
-            ["vastai", "show", "instances", ..] => ok(reply),
+        let runner = FakeRunner::new(move |cmd| match strs(&words(cmd))[..] {
+            ["GET", "/api/v1/instances/"] => instances_page(reply),
             _ => Err(crate::process::RunError::TimedOut),
         });
         let ctx = env.ctx().runner(&runner).build();
@@ -442,8 +440,10 @@ fn ls_reports_a_lingering_instance_that_stopped_and_a_list_it_cannot_read() {
 #[test]
 fn ls_does_not_connect_to_a_lingering_instance_that_is_still_up() {
     let env = TestEnv::new();
-    let runner = FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "show", "instances", ..] => ok(r#"[{"id":123,"actual_status":"running"}]"#),
+    let runner = FakeRunner::new(|cmd| match strs(&words(cmd))[..] {
+        ["GET", "/api/v1/instances/"] => {
+            instances_page(r#"[{"id":123,"actual_status":"running"}]"#)
+        }
         _ => Err(crate::process::RunError::TimedOut),
     });
     let ctx = env.ctx().runner(&runner).build();
@@ -458,7 +458,7 @@ fn ls_does_not_connect_to_a_lingering_instance_that_is_still_up() {
     ls(&ctx, None).unwrap();
     assert_eq!(load(&ctx, &r.job_id).unwrap(), r);
     for call in runner.calls() {
-        let argv = strs(&call.argv);
-        assert!(argv.starts_with(&["vastai", "show"]), "{argv:?}");
+        let route = crate::testing::vast_call(&call).unwrap().route();
+        assert_eq!(route, "GET /api/v1/instances/");
     }
 }

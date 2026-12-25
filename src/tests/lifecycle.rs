@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::ctx::Clock;
-use crate::process::Output;
 use crate::testing::*;
 use crate::vast::instance::wait_for_lifecycle;
 use crate::vast::ssh_config::update_host;
@@ -23,29 +22,30 @@ fn test_lifecycle_verifies_before_reporting() {
             let runner = FakeRunner::new(move |cmd| {
                 let timeout = cmd.timeout.expect("every call has a timeout");
                 assert!(0.0 < timeout && timeout <= 60.0);
-                if cmd.argv[1] == action {
+                let method = if action == "destroy" { "DELETE" } else { "PUT" };
+                if words(cmd) == [method, "/api/v0/instances/12/"] {
                     asked.store(true, Ordering::SeqCst);
                     if outcome == "failure" {
-                        return Ok(Output::failed(1, "provider refused request"));
+                        return http(400, r#"{"msg": "provider refused request"}"#);
                     }
-                    return ok("success");
+                    return http(200, r#"{"success": true}"#);
                 }
-                assert_eq!(strs(&cmd.argv), ["vastai", "show", "instances", "--raw"]);
+                assert_eq!(words(cmd), ["GET", "/api/v1/instances/"]);
                 if asked.load(Ordering::SeqCst) {
                     counter.fetch_add(1, Ordering::SeqCst);
                     if outcome == "poll_failure" {
-                        return Ok(Output::failed(1, "provider unavailable"));
+                        return http(503, "provider unavailable");
                     }
                 }
                 let status = if outcome == "success" && counter.load(Ordering::SeqCst) >= 3 {
                     if action == "destroy" {
-                        return ok("[]");
+                        return instances_page("[]");
                     }
                     "stopped"
                 } else {
                     "running"
                 };
-                ok(&format!(
+                instances_page(&format!(
                     r#"[{{"id": 12, "gpu_name": "RTX 4090", "actual_status": "{status}", "dph_total": 0.36, "start_date": {started}}}]"#
                 ))
             });
@@ -94,20 +94,72 @@ fn test_lifecycle_verifies_before_reporting() {
     }
 }
 
+/// A key revoked between the ownership check and the destroy, or before the
+/// check, gets a 404. Neither may read as "the instance is gone".
+#[test]
+fn a_wrong_key_on_destroy_or_stop_never_reads_as_done() {
+    for refused_from in ["GET", "mutation", "verification"] {
+        for args in [
+            ["down", "12", "--yes", "--json"],
+            ["stop", "12", "--json", ""],
+        ] {
+            let t = TestEnv::new();
+            update_host(
+                &t.env(),
+                &default_ssh_key(),
+                &dict(r#"{"id": 12, "ssh_host": "ssh6.vast.ai", "ssh_port": 2222}"#),
+            )
+            .unwrap();
+            let mutated = AtomicBool::new(false);
+            let runner = FakeRunner::new(move |cmd| {
+                let read = words(cmd)[0] == "GET";
+                let after = mutated.load(Ordering::SeqCst);
+                if !read {
+                    mutated.store(true, Ordering::SeqCst);
+                }
+                match (refused_from, read) {
+                    ("GET", _) | ("mutation", false) => wrong_key(),
+                    ("verification", true) if after => wrong_key(),
+                    (_, true) => instances_page(r#"[{"id": 12, "actual_status": "running"}]"#),
+                    (_, false) => http(200, r#"{"success": true}"#),
+                }
+            });
+            let ctx = t
+                .ctx()
+                .runner(&runner)
+                .clock(&FakeClock::now_real())
+                .build();
+            let args: Vec<&str> = args.into_iter().filter(|arg| !arg.is_empty()).collect();
+            let code = main(&ctx, &args);
+            let text = out(&ctx);
+            if refused_from == "verification" {
+                assert_ne!(code, 0, "{text}");
+            } else {
+                assert_eq!(code, 13, "{refused_from} {args:?}: {text}");
+            }
+            let reply = dict(&text);
+            assert_eq!(reply.get("ok"), Some(&crate::pyjson::Value::Bool(false)));
+            let result = reply.get("result").unwrap().as_dict().unwrap();
+            assert!(result.get("state").is_none(), "{text}");
+            assert!(crate::vast::ssh_config::has_host(&t.env(), "12").unwrap());
+        }
+    }
+}
+
 fn down_once(record: &str, json: bool) -> String {
     let t = TestEnv::new();
     let asked = Arc::new(AtomicBool::new(false));
     let flag = asked.clone();
     let listed = format!("[{record}]");
     let runner = FakeRunner::new(move |cmd| {
-        if cmd.argv[1] == "destroy" {
+        if words(cmd)[0] == "DELETE" {
             flag.store(true, Ordering::SeqCst);
-            return ok("success");
+            return http(200, r#"{"success": true}"#);
         }
         if flag.load(Ordering::SeqCst) {
-            return ok("[]");
+            return instances_page("[]");
         }
-        ok(&listed)
+        instances_page(&listed)
     });
     let ctx = t
         .ctx()
@@ -144,7 +196,7 @@ fn test_destroy_without_a_running_estimate_keeps_the_plain_message() {
 #[test]
 fn test_stop_disappearance_is_not_stopped() {
     let t = TestEnv::new();
-    let runner = FakeRunner::new(|_| ok("[]"));
+    let runner = FakeRunner::new(|_| instances_page("[]"));
     let ctx = t
         .ctx()
         .runner(&runner)

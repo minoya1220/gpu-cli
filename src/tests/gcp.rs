@@ -77,12 +77,12 @@ fn fixture() -> (TestEnv, Ctx, Arc<FakeRunner>, Arc<Mutex<State>>) {
     let native = move |cmd: &Cmd| {
         let mut state = shared.lock().unwrap();
         let a = strs(&cmd.argv);
-        if a[0] == "vastai" {
-            assert_eq!(a, ["vastai", "show", "instances", "--raw"]);
+        if let Some(call) = vast_call(cmd) {
+            assert_eq!(call.route(), "GET /api/v1/instances/");
             if state.vast_fail {
-                return Ok(Output::failed(1, "private token=not-for-output"));
+                return http(503, "private token=not-for-output");
             }
-            return ok(
+            return instances_page(
                 r#"[{"id":123,"gpu_name":"RTX 4090","actual_status":"running","instance_api_key":"not-for-output"}]"#,
             );
         }
@@ -521,7 +521,9 @@ fn tpu_owner_is_stored_listed_and_warned_about_without_asking_vast() {
         "{}",
         err(&ctx)
     );
-    assert!(runner.argvs()[start..].iter().all(|a| a[0] != "vastai"));
+    assert!(runner.calls()[start..]
+        .iter()
+        .all(|c| vast_call(c).is_none()));
 }
 
 #[test]
@@ -619,7 +621,7 @@ fn short_tpu_ids_resolve_freshly_for_ssh_edit_expire_stop_and_down() {
     assert!(state.lock().unwrap().tasks.is_empty());
     assert_eq!(main(&ctx, &["ssh", "gpu-uwhcp7"]), 16);
     assert!(err(&ctx).contains("was not found in test-project"));
-    assert!(runner.argvs().iter().all(|a| a[0] != "vastai"));
+    assert!(runner.calls().iter().all(|c| vast_call(c).is_none()));
     assert!(runner
         .argvs()
         .iter()

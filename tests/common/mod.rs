@@ -1,13 +1,17 @@
 //! Runs the real `gpu` binary under a temp HOME and XDG directories with
 //! stub executables first on PATH. Every stub logs its argv and fails on an
 //! unexpected call, so a missing fake can never fall through to a real
-//! `vastai`, `gcloud`, `gh`, `ssh`, `rsync` or editor installed on the machine.
+//! `curl`, `gcloud`, `gh`, `ssh`, `rsync` or editor installed on the machine.
+//! `curl` is `vast_curl.py`, which answers Vast's API with the `vast-api` stub.
 
 #![allow(dead_code)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// The sentinel Vast key every sandbox carries; no real key is ever read.
+pub const VAST_KEY: &str = "sentinel-vast-key-0123456789";
 
 pub const FAKE_CLI: &str = r#"#!/bin/sh
 set -f
@@ -20,11 +24,19 @@ case "$tool $1 $2" in
     "gh repo list")
         echo '[{"name": "gpu-kernels"}, {"name": "other-repo"}]'
         ;;
-    "vastai search offers")
-        gpu=
-        for term in $3; do
-            case $term in gpu_name=*) gpu=$(printf '%s' "${term#gpu_name=}" | tr _ ' ') ;; esac
-        done
+    *)
+        echo "unexpected call: $tool $*" >&2
+        exit 97
+        ;;
+esac
+"#;
+
+/// The default fake Vast account behind `vast_curl.py`: it answers offer
+/// searches, with one offer for the searched GPU or two without one.
+pub const VAST_API: &str = r#"#!/bin/sh
+case "$1 $2" in
+    "POST /api/v0/bundles/")
+        gpu=$(sed -n 's/.*"gpu_name": {"eq": "\([^"]*\)"}.*/\1/p')
         offer() {
             printf '{"id": %s, "gpu_name": "%s", "num_gpus": 1, "dph_total": %s, "reliability": 0.99, "geolocation": "Test, XX", "verification": "verified"}' "$1" "$2" "$3"
         }
@@ -35,7 +47,7 @@ case "$tool $1 $2" in
         fi
         ;;
     *)
-        echo "unexpected call: $tool $*" >&2
+        echo "unexpected Vast call: $1 $2" >&2
         exit 97
         ;;
 esac
@@ -96,9 +108,9 @@ impl Sandbox {
             root,
             _dir: dir,
         };
-        for tool in ["gh", "vastai"] {
-            sandbox.stub(tool, FAKE_CLI);
-        }
+        sandbox.stub("gh", FAKE_CLI);
+        sandbox.stub("curl", include_str!("vast_curl.py"));
+        sandbox.stub("vast-api", VAST_API);
         sandbox.stub(
             "git",
             "#!/bin/sh\n[ \"$1\" = config ] && exit 1\nexec /usr/bin/git \"$@\"\n",
@@ -110,7 +122,6 @@ impl Sandbox {
             "cursor",
             "code",
             "zed",
-            "curl",
             "gcloud",
             "uv",
             "runpodctl",
@@ -119,6 +130,18 @@ impl Sandbox {
             sandbox.stub(tool, FORBIDDEN);
         }
         sandbox
+    }
+
+    /// The default `vast-api` stub with `arms`, `case` arms on "METHOD PATH",
+    /// tried before its own.
+    pub fn vast_api(&self, arms: &str) {
+        self.stub(
+            "vast-api",
+            &VAST_API.replace(
+                "case \"$1 $2\" in",
+                &format!("case \"$1 $2\" in\n    {arms}"),
+            ),
+        );
     }
 
     pub fn stub(&self, name: &str, script: &str) {
@@ -156,7 +179,7 @@ impl Sandbox {
             panic!("SKU id")
         };
         self.stub(
-            "curl",
+            "curl-google",
             &include_str!("gcp_reads.sh").replace("@SPOT_ID@", id),
         );
     }
@@ -167,13 +190,7 @@ impl Sandbox {
         std::fs::write(config.join("config.json"), gcp_config(None, None, None)).unwrap();
         self.gcp_reads("[]", true);
         self.stub("gcloud", include_str!("gcp_native.py"));
-        self.stub(
-            "vastai",
-            &FAKE_CLI.replace(
-                "case \"$tool $1 $2\" in",
-                "case \"$tool $1 $2\" in\n    \"vastai show instances\") echo '[]' ;;",
-            ),
-        );
+        self.vast_api("\"GET /api/v1/instances/\") echo '[]' ;;");
         for editor in ["cursor", "code", "zed"] {
             self.stub(editor,r#"#!/bin/sh
 { printf '%s' "$(basename "$0")"; for arg in "$@"; do printf '\t%s' "$arg"; done; printf '\n'; } >> "$FAKE_CLI_LOG"
@@ -192,10 +209,7 @@ impl Sandbox {
         std::fs::create_dir_all(&cache).unwrap();
         let at = now.as_second() - 1;
         std::fs::write(cache.join("tpu-prices-test-project.json"), format!(r#"{{"at":{at},"entries":[{{"id":"test-v5e-spot","at":{at},"sku":{{"description":"TPU v5 Lite Pod chip Spot","category":{{"usageType":"Preemptible"}},"serviceRegions":["us-east5"],"pricingInfo":[{{"effectiveTime":"2026-01-01T00:00:00Z","pricingExpression":{{"usageUnit":"chip.h","tieredRates":[{{"unitPrice":{{"currencyCode":"USD","nanos":359000000}}}}]}}}}]}}}}]}}"#)).unwrap();
-        self.stub("vastai", &FAKE_CLI.replace(
-            "case \"$tool $1 $2\" in",
-            "case \"$tool $1 $2\" in\n    \"vastai show instances\") echo '[{\"id\":30306428,\"gpu_name\":\"RTX 4090\",\"actual_status\":\"created\",\"dph_total\":0.10188888888888889,\"duration\":300}]' ;;",
-        ));
+        self.vast_api("\"GET /api/v1/instances/\") echo '[{\"id\":30306428,\"gpu_name\":\"RTX 4090\",\"actual_status\":\"created\",\"dph_total\":0.10188888888888889,\"duration\":300}]' ;;");
     }
 
     pub fn env(&self) -> Vec<(String, String)> {
@@ -209,6 +223,7 @@ impl Sandbox {
             ("TZ".into(), "UTC".into()),
             ("TERM".into(), "xterm-256color".into()),
             ("FAKE_CLI_LOG".into(), path(&self.log)),
+            ("VAST_API_KEY".into(), VAST_KEY.into()),
         ];
         // Keep instrumented subprocess coverage in cargo-llvm-cov's collector,
         // without inheriting any other host environment (especially credentials).

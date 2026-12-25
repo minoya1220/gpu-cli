@@ -1,7 +1,7 @@
-//! `gpu offers --provider vast`: the filtered offer list. The fake `vastai`
-//! applies the query terms gpu sends as Vast does (GB in `gpu_ram>=`, MB in the
-//! offers), so an ID from the list can be checked against a launch's `--offer`
-//! search with the same flags. Nothing can rent: any other command panics.
+//! `gpu offers --provider vast`: the filtered offer list. The fake Vast
+//! applies the filters of the search body gpu sends as Vast does, so an ID
+//! from the list can be checked against a launch's `--offer` search with the
+//! same flags. Nothing can rent: any other command panics.
 use crate::pyjson::{Dict, Value};
 use crate::testing::*;
 use std::sync::Arc;
@@ -19,47 +19,33 @@ fn number(offer: &Dict, key: &str) -> f64 {
     crate::pyfmt::py_float(offer.get(key).unwrap()).unwrap()
 }
 
-/// Whether `offer` satisfies one query term, as Vast reads it.
-fn satisfies(offer: &Dict, term: &str) -> bool {
-    if let Some(name) = term.strip_prefix("gpu_name=") {
-        return offer.get("gpu_name") == Some(&Value::str(name.replace('_', " ")));
-    }
-    if let Some(m) = term.strip_prefix("machine_id=") {
-        return number(offer, "machine_id") == m.parse::<f64>().unwrap();
-    }
-    if let Some(n) = term.strip_prefix("num_gpus=") {
-        return number(offer, "num_gpus") == n.parse::<f64>().unwrap();
-    }
-    if let Some(gb) = term.strip_prefix("gpu_ram>=") {
-        return number(offer, "gpu_ram") >= gb.parse::<f64>().unwrap() * 1000.0;
-    }
-    if let Some(price) = term.strip_prefix("dph<=") {
-        return number(offer, "dph_total") <= price.parse::<f64>().unwrap();
-    }
-    if let Some(price) = term.strip_prefix("min_bid<=") {
-        return number(offer, "min_bid") <= price.parse::<f64>().unwrap();
-    }
-    if let Some(r) = term.strip_prefix("reliability>=") {
-        return number(offer, "reliability") >= r.parse::<f64>().unwrap();
-    }
-    if term == "verified=true" {
-        return offer.get("verification") == Some(&Value::str("verified"));
-    }
-    true
+/// Whether `offer` meets every filter of a search body, as Vast reads them.
+fn satisfies(offer: &Dict, body: &Value) -> bool {
+    filters(body).iter().all(|(field, ops)| {
+        ops.as_dict().unwrap().iter().all(|(op, value)| {
+            let wanted = || crate::pyfmt::py_float(value).unwrap();
+            match (field.as_str(), op.as_str()) {
+                ("gpu_name", "eq") => offer.get("gpu_name") == Some(value),
+                ("verified", "eq") => offer.get("verification") == Some(&Value::str("verified")),
+                (_, "eq") if offer.contains_key(field) => number(offer, field) == wanted(),
+                (_, "gte") if offer.contains_key(field) => number(offer, field) >= wanted(),
+                (_, "lte") if offer.contains_key(field) => number(offer, field) <= wanted(),
+                _ => true,
+            }
+        })
+    })
 }
 
 fn fake_vast() -> Arc<FakeRunner> {
-    FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", "offers", query, ..] => {
+    FakeRunner::new(|cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => {
+            let body = vast_call(cmd).unwrap().body.unwrap();
             let offers: Vec<&str> = OFFERS
                 .iter()
                 .copied()
-                .filter(|offer| {
-                    let offer = dict(offer);
-                    query.split_whitespace().all(|term| satisfies(&offer, term))
-                })
+                .filter(|offer| satisfies(&dict(offer), &body))
                 .collect();
-            ok(&format!("[{}]", offers.join(", ")))
+            offers_reply(&format!("[{}]", offers.join(", ")))
         }
         _ => panic!("unexpected command: {:?}", cmd.argv),
     })
@@ -71,13 +57,14 @@ fn search(ctx: &crate::ctx::Ctx, extra: &[&str]) -> i32 {
     main(ctx, &args)
 }
 
-fn queries(runner: &FakeRunner) -> Vec<String> {
-    runner
-        .argvs()
-        .into_iter()
-        .filter(|argv| argv[1] == "search")
-        .map(|argv| argv[3].clone())
-        .collect()
+/// The filters of each offer search `runner` saw.
+fn queries(runner: &FakeRunner) -> Vec<Dict> {
+    searches(runner).iter().map(filters).collect()
+}
+
+/// Whether nothing but offer searches reached Vast, so nothing rented.
+fn only_searched(runner: &FakeRunner) -> bool {
+    routed(runner, "POST /api/v0/bundles/").len() == runner.calls().len()
 }
 
 fn listed(ctx: &crate::ctx::Ctx) -> (Dict, Vec<Dict>) {
@@ -130,14 +117,12 @@ fn every_launch_filter_reaches_the_vast_query() {
         ],
     );
     assert_eq!(code, 0, "{}", err(&ctx));
-    assert_eq!(
-        queries(&runner),
-        // --max-price is checked by gpu on the price it reports, not sent to Vast.
-        ["external=false rentable=true verified=true num_gpus=2 reliability>=0.98 disk_space>=55 gpu_name=RTX_4090 gpu_ram>=20.0"]
-    );
+    // --max-price is checked by gpu on the price it reports, not sent to Vast.
+    let query = "external=false rentable=true verified=true num_gpus=2 reliability>=0.98 disk_space>=55 gpu_name=RTX_4090 gpu_ram>=20.0";
+    assert_eq!(queries(&runner), [query_filters(query)]);
     let (result, offers) = listed(&ctx);
     assert_eq!(ids(&offers), [2]);
-    assert_eq!(result.get("query"), Some(&Value::str(&queries(&runner)[0])));
+    assert_eq!(result.get("query"), Some(&Value::str(query)));
 
     // --unverified drops verified=true; --mode vm and --interruptible change
     // the disk default, vms_enabled and the price field exactly as gpu up does.
@@ -155,11 +140,11 @@ fn every_launch_filter_reaches_the_vast_query() {
     );
     assert_eq!(code, 0, "{}", err(&ctx));
     let query = queries(&runner).pop().unwrap();
-    assert!(!query.contains("verified=true"), "{query}");
-    assert!(query.contains(" vms_enabled=true"), "{query}");
-    assert!(query.ends_with(" min_bid<=0.1"), "{query}");
-    let argv = runner.argvs().pop().unwrap();
-    assert!(argv.contains(&"--interruptible".to_string()), "{argv:?}");
+    assert!(query.get("verified").is_none(), "{query:?}");
+    assert_eq!(query.get("vms_enabled"), Some(&json(r#"{"eq": true}"#)));
+    assert_eq!(query.get("min_bid"), Some(&json(r#"{"lte": "0.1"}"#)));
+    let body = searches(&runner).pop().unwrap();
+    assert_eq!(body.get("type"), Some(&Value::str("bid")));
 }
 
 #[test]
@@ -168,7 +153,7 @@ fn without_gpu_every_model_is_listed_cheapest_first_with_the_json_shape() {
     let runner = fake_vast();
     let ctx = t.ctx().runner(&runner).build();
     assert_eq!(search(&ctx, &["--json"]), 0, "{}", err(&ctx));
-    assert!(!queries(&runner)[0].contains("gpu_name"));
+    assert!(queries(&runner)[0].get("gpu_name").is_none());
     let (result, offers) = listed(&ctx);
     assert_eq!(result.get("provider"), Some(&Value::str("vast")));
     assert_eq!(result.get("mode"), Some(&Value::str("container")));
@@ -329,8 +314,8 @@ fn a_listed_offer_passes_the_launch_offer_check_with_the_same_flags() {
     assert_eq!(main(&ctx, &args), 0, "{}", err(&ctx));
     let object = dict(&out(&ctx));
     let result = object.get("result").unwrap().as_dict().unwrap();
-    let request = result.get("request").unwrap().as_list().unwrap();
-    assert_eq!(request[3], Value::str("16"));
+    let request = result.get("request").unwrap();
+    assert_eq!(request.get("path"), Some(&Value::str("/api/v0/asks/16/")));
     assert_eq!(result.get("price_per_hour"), Some(&Value::Float(0.09)));
     assert_eq!(result.get("gpu_ram_gb"), Some(&Value::Float(16.311)));
     // The launch searched exactly the listed query.
@@ -368,7 +353,7 @@ fn a_listed_offer_passes_the_launch_offer_check_with_the_same_flags() {
         error.contains("re-run gpu offers --provider vast with the same flags"),
         "{error}"
     );
-    assert!(runner.argvs().iter().all(|argv| argv[1] == "search"));
+    assert!(only_searched(&runner));
 }
 
 #[test]
@@ -420,13 +405,13 @@ const SIBLING: &str = r#"{"id": 17, "machine_id": 2, "gpu_name": "RTX 5060 Ti", 
 /// asks. The first broad search shows 16 for machine 2, later ones 17.
 fn unstable_vast() -> Arc<FakeRunner> {
     let broad = std::sync::atomic::AtomicUsize::new(0);
-    FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", "offers", query, ..] => {
-            let terms: Vec<&str> = query.split_whitespace().collect();
-            if terms.iter().any(|t| t.starts_with("id=")) {
-                return ok("[]");
+    FakeRunner::new(move |cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => {
+            let body = vast_call(cmd).unwrap().body.unwrap();
+            if body.get("id").is_some() {
+                return offers_reply("[]");
             }
-            let on_machine = terms.iter().any(|t| t.starts_with("machine_id="));
+            let on_machine = body.get("machine_id").is_some();
             let first = !on_machine && broad.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
             let offers: Vec<&str> = OFFERS
                 .iter()
@@ -436,12 +421,9 @@ fn unstable_vast() -> Arc<FakeRunner> {
                     let id = crate::pyfmt::py_str(dict(offer).get("id").unwrap());
                     on_machine || id != if first { "17" } else { "16" }
                 })
-                .filter(|offer| {
-                    let offer = dict(offer);
-                    terms.iter().all(|term| satisfies(&offer, term))
-                })
+                .filter(|offer| satisfies(&dict(offer), &body))
                 .collect();
-            ok(&format!("[{}]", offers.join(", ")))
+            offers_reply(&format!("[{}]", offers.join(", ")))
         }
         _ => panic!("unexpected command: {:?}", cmd.argv),
     })
@@ -490,13 +472,15 @@ fn a_listed_offer_is_found_on_its_machine_when_a_fresh_search_shows_another_id()
     let object = dict(&out(&ctx));
     let result = object.get("result").unwrap().as_dict().unwrap();
     assert_eq!(
-        result.get("request").unwrap().as_list().unwrap()[3],
-        Value::str("16")
+        result.get("request").unwrap().get("path"),
+        Some(&Value::str("/api/v0/asks/16/"))
     );
     let searched = queries(&runner);
-    assert!(searched[searched.len() - 2].ends_with(" gpu_name=RTX_5060_Ti gpu_ram>=15.0"));
-    assert!(
-        searched[searched.len() - 1].ends_with(" gpu_name=RTX_5060_Ti gpu_ram>=15.0 machine_id=2")
+    let query = "external=false rentable=true verified=true num_gpus=1 reliability>=0.95 disk_space>=20 gpu_name=RTX_5060_Ti gpu_ram>=15.0";
+    assert_eq!(searched[searched.len() - 2], query_filters(query));
+    assert_eq!(
+        searched[searched.len() - 1],
+        query_filters(&format!("{query} machine_id=2"))
     );
 
     // On the machine, the same filters still apply and the failed ones are named.
@@ -532,10 +516,7 @@ fn a_listed_offer_is_found_on_its_machine_when_a_fresh_search_shows_another_id()
     assert_eq!(result.get("offer_requested"), Some(&Value::Int(99)));
     assert_eq!(result.get("offer_id"), Some(&Value::Int(16)));
     // The dry run's create request names the cheaper matching ask, 16.
-    assert_eq!(
-        result.get("request").unwrap().as_list().unwrap()[3],
-        Value::str("16")
-    );
+    assert_eq!(request_offer(result), "16");
     let human: Vec<&str> = up.iter().copied().filter(|a| *a != "--json").collect();
     let mut args = human.clone();
     args.extend(["--offer", "99"]);
@@ -545,7 +526,7 @@ fn a_listed_offer_is_found_on_its_machine_when_a_fresh_search_shows_another_id()
         output.contains("Offer 99 is not shown on machine 2 now; using its offer 16 there, which matches the same flags."),
         "{output}"
     );
-    assert_eq!(super::cli::dry_run_request(&output)[3], "16");
+    assert_eq!(super::cli::dry_run_request(&output).offer, "16");
     // A named offer that is found keeps its ID in both fields.
     assert_eq!(launch(&["--offer", "17"]), 0, "{}", out(&ctx));
     let object = dict(&out(&ctx));
@@ -563,7 +544,7 @@ fn a_listed_offer_is_found_on_its_machine_when_a_fresh_search_shows_another_id()
     assert!(out(&ctx).contains(
         "Offer 55 does not match the current search, and no recent gpu offers listing names it"
     ));
-    assert!(runner.argvs().iter().all(|argv| argv[1] == "search"));
+    assert!(only_searched(&runner));
 }
 
 /// Vast prices an offer at the storage the search names (`--storage`, 5 GB
@@ -575,13 +556,11 @@ fn storage_priced_vast() -> Arc<FakeRunner> {
         if cmd.program() == "git" {
             return status(128);
         }
-        assert_eq!(&argv[..3], ["vastai", "search", "offers"], "{argv:?}");
-        let storage: f64 = argv
-            .iter()
-            .position(|a| a == "--storage")
-            .map_or(5.0, |i| argv[i + 1].parse().unwrap());
+        let call = vast_call(cmd).unwrap();
+        assert_eq!(call.route(), "POST /api/v0/bundles/", "{argv:?}");
+        let storage = crate::pyfmt::py_float(call.field("allocated_storage")).unwrap();
         let total = 0.13333333333333333 + 0.3333333333333333 * storage / 720.0;
-        ok(&format!(
+        offers_reply(&format!(
             r#"[{{"id": 27722801, "machine_id": 47025, "gpu_name": "RTX 4070 Ti", "num_gpus": 1, "gpu_ram": 12282,
             "dph_total": {total}, "dph_base": 0.13333333333333333, "storage_cost": 0.3333333333333333,
             "reliability": 0.986, "disk_space": 286.8, "vms_enabled": true, "verification": "verified",
@@ -610,12 +589,8 @@ fn offers_are_priced_at_the_disk_the_launch_rents() {
             (price - expected).abs() < 1e-9,
             "{extra:?}: {price} != {expected}"
         );
-        let argv = runner.argvs().pop().unwrap();
-        let at = argv
-            .iter()
-            .position(|a| a == "--storage")
-            .expect("--storage");
-        assert_eq!(argv[at + 1].parse::<f64>().unwrap(), gb, "{argv:?}");
+        let body = searches(&runner).pop().unwrap();
+        assert_eq!(body.get("allocated_storage"), Some(&Value::Float(gb)));
     }
 }
 
@@ -657,31 +632,30 @@ fn a_vm_run_estimates_and_caps_at_the_real_hourly_price() {
 }
 
 /// `storage_priced_vast` with Vast's server-side price filter: an offer whose
-/// price at the requested storage is above the query's `dph<=` is not listed.
+/// price at the requested storage is above the search's `dph_total` cap is not listed.
 fn price_filtering_vast() -> Arc<FakeRunner> {
     use crate::process::Runner as _;
     let inner = storage_priced_vast();
     FakeRunner::new(move |cmd| {
         let reply = inner.run(cmd)?;
-        let Some(query) = cmd.argv.get(3) else {
+        let cap = vast_call(cmd)
+            .and_then(|call| call.body)
+            .and_then(|body| body.get("dph_total")?.get("lte").cloned());
+        let Some(cap) = cap.map(|cap| crate::pyfmt::py_float(&cap).unwrap()) else {
             return Ok(reply);
         };
-        let Some(cap) = query
-            .split(' ')
-            .find_map(|term| term.strip_prefix("dph<="))
-            .map(|cap| cap.parse::<f64>().unwrap())
-        else {
-            return Ok(reply);
-        };
-        let offers = crate::pyjson::loads(&reply.stdout).unwrap();
+        let body = reply.stdout.rsplit_once('\n').unwrap().0;
+        let offers = crate::pyjson::loads(body).unwrap();
         let kept: Vec<Value> = offers
+            .get("offers")
+            .unwrap()
             .as_list()
             .unwrap()
             .iter()
             .filter(|o| number(o.as_dict().unwrap(), "dph_total") <= cap)
             .cloned()
             .collect();
-        ok(&crate::pyjson::dumps(&Value::List(kept), None))
+        offers_reply(&crate::pyjson::dumps(&Value::List(kept), None))
     })
 }
 
@@ -727,11 +701,7 @@ fn job_start_accepts_the_price_gpu_offers_lists_as_its_cap() {
         Some(listed_query)
     );
     // Both send the same search, whatever the cap: query, order and storage.
-    let searches: Vec<Vec<String>> = runner
-        .argvs()
-        .into_iter()
-        .filter(|a| a.get(1).map(String::as_str) == Some("search"))
-        .collect();
+    let searches = searches(&runner);
     assert_eq!(searches.len(), 2, "{searches:?}");
     assert_eq!(searches[0], searches[1]);
 }
@@ -762,7 +732,7 @@ fn an_offer_reported_above_the_cap_is_never_rented() {
     assert_eq!(error.exit_code(), 11, "{}", error.text());
     // Nothing but searches: no create request.
     assert!(runner
-        .argvs()
+        .calls()
         .iter()
-        .all(|a| a[0] == "git" || a[1] == "search"));
+        .all(|c| c.program() == "git" || words(c) == ["POST", "/api/v0/bundles/"]));
 }

@@ -6,8 +6,11 @@ fn unreadable_instances_reply_has_retry_hint_without_raw_output() {
     for output in ["", "Please log in: secret-token", "{broken secret-token"] {
         let env = TestEnv::new();
         let runner = FakeRunner::new(move |cmd| {
-            assert_eq!(cmd.argv, ["vastai", "show", "instances", "--raw"]);
-            testing::ok(output)
+            assert_eq!(
+                testing::vast_call(cmd).unwrap().route(),
+                "GET /api/v1/instances/"
+            );
+            testing::http(200, output)
         });
         let ctx = env.ctx().runner(&runner).build();
         let expected =
@@ -30,13 +33,6 @@ fn unreadable_instances_reply_has_retry_hint_without_raw_output() {
             );
             assert!(testing::out(&ctx).is_empty());
         }
-        assert_eq!(
-            Vast::new(&ctx)
-                .json(&["show", "instances"])
-                .unwrap_err()
-                .text(),
-            expected
-        );
     }
 }
 
@@ -93,8 +89,8 @@ fn only_definite_provider_launch_errors_end_the_boot_wait() {
 fn the_ssh_wait_ends_with_the_provider_message_on_a_launch_error() {
     let env = TestEnv::new();
     let clock = crate::testing::FakeClock::now_real();
-    let runner = FakeRunner::new(|cmd| match cmd.argv.get(1).map(String::as_str) {
-        Some("show") => testing::ok(
+    let runner = FakeRunner::new(|cmd| match cmd.program() {
+        "curl" => testing::instances_page(
             r#"[{"id":123,"actual_status":"loading","status_msg":"Error response from daemon: pull access denied for acme/private, repository does not exist (api_key=abc123secret)"}]"#,
         ),
         _ => panic!("{:?}", cmd.argv),
@@ -128,14 +124,14 @@ fn a_readiness_timeout_reports_the_last_status_ssh_endpoint_and_read_failures() 
     let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = reads.clone();
     let runner = FakeRunner::new(move |cmd| match cmd.program() {
-        "vastai" => match counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-            0 => testing::ok(
+        "curl" => match counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => testing::instances_page(
                 r#"[{"id":123,"actual_status":"loading","status_msg":"491bb8f50d39: Download complete"}]"#,
             ),
             // A slow provider read now and then must not end the wait or
             // hide what was seen before it.
             n if n % 3 == 1 => Err(crate::process::RunError::TimedOut),
-            _ => testing::ok(
+            _ => testing::instances_page(
                 r#"[{"id":123,"actual_status":"running","status_msg":"success, running docker.io/vastai/kvm:cuda-12.8.1-auto",
                 "image_uuid":"docker.io/vastai/kvm:cuda-12.8.1-auto","ssh_host":"ssh2.vast.ai","ssh_port":18736,
                 "public_ipaddr":"203.0.113.67","ports":{"22/tcp":[{"HostIp":"0.0.0.0","HostPort":"40055"}]}}]"#,
@@ -162,7 +158,7 @@ fn a_readiness_timeout_reports_the_last_status_ssh_endpoint_and_read_failures() 
         "provider status: running (success, running docker.io/vastai/kvm:cuda-12.8.1-auto)",
         "SSH to 203.0.113.67:40055 (direct) failed: exit status 255: ssh: connect to host 203.0.113.67 port 40055: Connection refused",
         "provider reads failed",
-        "Timed out running vastai",
+        "Vast did not answer in time",
     ] {
         assert!(text.contains(part), "missing {part:?} in {text}");
     }
@@ -187,7 +183,7 @@ fn a_wait_that_never_reads_the_provider_says_so() {
     let env = TestEnv::new();
     let clock = crate::testing::FakeClock::now_real();
     let runner = FakeRunner::new(|cmd| match cmd.program() {
-        "vastai" => Err(crate::process::RunError::TimedOut),
+        "curl" => Err(crate::process::RunError::TimedOut),
         _ => panic!("{:?}", cmd.argv),
     });
     let ctx = env
@@ -216,7 +212,7 @@ fn a_vm_host_that_loaded_the_image_but_never_starts_it_fails_after_eight_minutes
     let env = TestEnv::new();
     let clock = crate::testing::FakeClock::now_real();
     let runner = FakeRunner::new(|cmd| match cmd.program() {
-        "vastai" => testing::ok(&listed_vm(
+        "curl" => testing::instances_page(&listed_vm(
             "created",
             "Successfully loaded docker.io/vastai/kvm:cuda-12.8.1-auto",
             "docker.io/vastai/kvm:cuda-12.8.1-auto",
@@ -260,7 +256,7 @@ fn a_vm_still_pulling_or_a_container_after_load_keeps_waiting() {
         let clock = crate::testing::FakeClock::now_real();
         let reply = listed_vm(status, message, image);
         let runner = FakeRunner::new(move |cmd| match cmd.program() {
-            "vastai" => testing::ok(&reply),
+            "curl" => testing::instances_page(&reply),
             _ => panic!("{:?}", cmd.argv),
         });
         let ctx = env.ctx().runner(&runner).clock(&clock).build();
@@ -277,18 +273,12 @@ fn rate_limited_provider_reads_back_off_and_are_not_counted_as_failures() {
     let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = reads.clone();
     let runner = FakeRunner::new(move |cmd| match cmd.program() {
-        "vastai" => match counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) % 2 {
-            // vastai prints Vast's refusal as JSON, or fails with the HTTP error.
-            0 => testing::ok(
-                r#"{"success": false, "error": "rate_limited", "msg": "API requests too frequent endpoint threshold=4.0"}"#,
+        "curl" => match counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) % 2 {
+            0 => testing::http(
+                429,
+                r#"{"detail": "API requests too frequent endpoint threshold=4.0"}"#,
             ),
-            _ => Ok(crate::process::Output {
-                code: 1,
-                stdout: String::new(),
-                stderr:
-                    "requests.exceptions.HTTPError: 429 Client Error: Too Many Requests for url\n"
-                        .into(),
-            }),
+            _ => testing::http(429, ""),
         },
         _ => panic!("{:?}", cmd.argv),
     });
@@ -317,21 +307,10 @@ fn rate_limited_provider_reads_back_off_and_are_not_counted_as_failures() {
         Some(&Value::Int(0))
     );
     assert!(matches!(readiness.get("provider_rate_limited"), Some(Value::Int(n)) if *n >= 3));
-    // Backing off: far fewer reads than one every 3 seconds.
+    // Backing off: far fewer reads than one every 3 seconds, counting the
+    // transport's own three attempts at each.
     let n = reads.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(n <= 12, "{n} reads in 300s");
-}
-
-#[test]
-fn vast_rate_limit_replies_are_throttled_unavailable_errors() {
-    for detail in [
-        "API requests too frequent endpoint threshold=4.0",
-        "requests.exceptions.HTTPError: 429 Client Error: Too Many Requests for url",
-    ] {
-        let error = crate::provider_errors::vast(detail).expect(detail);
-        assert!(error.retryable() && error.is_throttled(), "{detail}");
-    }
-    assert!(crate::provider_errors::vast("instance 64290429 is loading").is_none());
+    assert!(n <= 36, "{n} requests in 300s");
 }
 
 #[test]
@@ -340,7 +319,7 @@ fn a_changed_host_key_of_an_existing_instance_ends_the_ssh_wait_at_once() {
     let clock = crate::testing::FakeClock::now_real();
     let runner = FakeRunner::new(|cmd| {
         match cmd.program() {
-        "vastai" => testing::ok(&listed_vm(
+        "curl" => testing::instances_page(&listed_vm(
             "running",
             "success, running vastai/base-image",
             "vastai/base-image:@vastai-automatic-tag",
@@ -382,7 +361,7 @@ fn a_booting_instance_records_a_changed_host_key_again_and_keeps_probing() {
     let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = probes.clone();
     let runner = FakeRunner::new(move |cmd| match cmd.program() {
-        "vastai" => testing::ok(&listed_vm(
+        "curl" => testing::instances_page(&listed_vm(
             "running",
             "success, running docker.io/vastai/kvm:cuda-12.8.1-auto",
             "vastai/base-image:@vastai-automatic-tag",

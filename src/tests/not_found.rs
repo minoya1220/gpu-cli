@@ -1,5 +1,4 @@
 //! Account membership, not an accepted destroy request, authorizes lifecycle.
-use crate::process::Output;
 use crate::pyjson::Value;
 use crate::testing::*;
 
@@ -27,8 +26,8 @@ fn unknown_vast_ids_fail_consistently_without_mutating_or_connecting() {
                 .unwrap();
             }
             let runner = FakeRunner::new(move |cmd| {
-                assert_eq!(strs(&cmd.argv), ["vastai", "show", "instances", "--raw"]);
-                ok(inventory)
+                assert_eq!(words(cmd), ["GET", "/api/v1/instances/"]);
+                instances_page(inventory)
             });
             let ctx = t.ctx().runner(&runner).build();
             let mut json_args = args.clone();
@@ -60,11 +59,14 @@ fn failed_or_unreadable_inventory_is_not_proof_of_absence() {
     for mode in ["auth", "malformed"] {
         let t = TestEnv::new();
         let runner = FakeRunner::new(move |cmd| {
-            assert_eq!(strs(&cmd.argv), ["vastai", "show", "instances", "--raw"]);
+            assert_eq!(words(cmd), ["GET", "/api/v1/instances/"]);
             if mode == "auth" {
-                Ok(Output::failed(1, "invalid api key token=private"))
+                http(
+                    404,
+                    r#"{"success": false, "error": "auth_error", "msg": "invalid api key token=private"}"#,
+                )
             } else {
-                ok("unreadable inventory")
+                http(200, "unreadable inventory")
             }
         });
         let ctx = t.ctx().runner(&runner).build();
@@ -98,8 +100,8 @@ fn down_of_a_recorded_but_absent_vast_instance_cleans_up_idempotently() {
     )
     .unwrap();
     let runner = FakeRunner::new(|cmd| {
-        assert_eq!(strs(&cmd.argv), ["vastai", "show", "instances", "--raw"]);
-        ok(r#"[{"id":123,"actual_status":"running"}]"#)
+        assert_eq!(words(cmd), ["GET", "/api/v1/instances/"]);
+        instances_page(r#"[{"id":123,"actual_status":"running"}]"#)
     });
     let ctx = t.ctx().runner(&runner).build();
     assert_eq!(

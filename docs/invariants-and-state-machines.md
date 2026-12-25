@@ -484,7 +484,7 @@ Before the fix: **broken, conditional on Vast.** `OfferSearch::offers`
 count, GPU RAM, reliability, disk, verification and VM support are all left
 to Vast's server-side query.
 
-Counterexamples in `src/tests/invariants.rs`, with a fake `vastai` that
+Counterexamples in `src/tests/invariants.rs`, with a fake Vast API that
 answers every search with an 8 GB offer (ID 8, $0.05/hr) and a 16 GB offer
 (ID 16, $0.09/hr), as a stale cache, a changed query syntax or a Vast bug
 would:

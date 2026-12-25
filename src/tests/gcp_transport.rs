@@ -8,7 +8,8 @@ pub fn curl(
     cmd: &Cmd,
     mut response: impl FnMut(&str) -> (u16, String),
 ) -> Option<Result<Output, RunError>> {
-    if cmd.program() != "curl" {
+    // Vast's API calls are curl too; they are the caller's to answer.
+    if cmd.program() != "curl" || crate::testing::vast_call(cmd).is_some() {
         return None;
     }
     let Input::Text(config) = &cmd.stdin else {

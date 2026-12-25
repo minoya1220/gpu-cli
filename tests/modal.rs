@@ -65,7 +65,7 @@ fn modal_dry_run_and_setup_use_only_stubbed_uv() {
     assert!((price - 1.5416).abs() < 1e-9);
     let calls = format!("{:?}", s.calls());
     assert!(calls.contains("uv"));
-    assert!(!calls.contains("vastai") && !calls.contains("gcloud"));
+    assert!(!calls.contains("\"vast\"") && !calls.contains("gcloud"));
     assert!(!calls.contains("super-private-canary"));
     assert!(!cwd.join("gpu-runs").exists());
     let out = s

@@ -30,17 +30,17 @@ fn result(ctx: &crate::ctx::Ctx) -> Dict {
 #[test]
 fn transient_inventory_retries_but_auth_and_absence_do_not() {
     for failure in [
-        ok("<html>502</html>"),
-        ok("{}"),
-        Ok(Output::failed(1, "Connection reset by peer")),
+        http(200, "<html>502</html>"),
+        http(200, "{}"),
+        Ok(Output::failed(56, "Connection reset by peer")),
         Err(RunError::TimedOut),
     ] {
         let env = TestEnv::new();
         let n = Arc::new(AtomicUsize::new(0));
         let polls = n.clone();
         let runner = FakeRunner::new(move |cmd| match cmd.program() {
-            "vastai" if polls.fetch_add(1, Ordering::SeqCst) == 0 => failure.clone(),
-            "vastai" => ok(LIVE),
+            "curl" if polls.fetch_add(1, Ordering::SeqCst) == 0 => failure.clone(),
+            "curl" => instances_page(LIVE),
             "ssh" => ok(""),
             _ => panic!("{:?}", cmd.argv),
         });
@@ -53,9 +53,12 @@ fn transient_inventory_retries_but_auth_and_absence_do_not() {
         );
         assert_eq!(n.load(Ordering::SeqCst), 2);
     }
-    for (reply, code) in [("[]", 16), (r#"{"error":"unauthorized"}"#, 13)] {
+    for (reply, code) in [
+        (instances_page("[]"), 16),
+        (http(401, r#"{"error":"unauthorized"}"#), 13),
+    ] {
         let env = TestEnv::new();
-        let runner = FakeRunner::new(move |_| ok(reply));
+        let runner = FakeRunner::new(move |_| reply.clone());
         let ctx = env.ctx().runner(&runner).build();
         assert_eq!(main(&ctx, &["wait", "123", "--json"]), code);
         assert_eq!(runner.calls().len(), 1);
@@ -80,10 +83,12 @@ fn repeated_unreadable_reply_reaches_deadline_without_login_advice() {
 fn successful_paid_up_ignores_history_write_failure() {
     let env = TestEnv::new();
     std::fs::write(env.state.join("gpu"), b"not a directory").unwrap();
-    let runner = FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", ..] => ok(OFFER),
-        ["vastai", "create", ..] => ok(r#"{"success":true,"new_contract":123}"#),
-        ["vastai", "show", ..] => ok(LIVE),
+    let runner = FakeRunner::new(|cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => offers_reply(OFFER),
+        ["PUT", path] if path.starts_with("/api/v0/asks/") => {
+            http(200, r#"{"success":true,"new_contract":123}"#)
+        }
+        ["GET", "/api/v1/instances/"] => instances_page(LIVE),
         ["ssh", ..] if cmd.argv.last().unwrap().starts_with("cat ") => ok("done"),
         ["ssh", ..] => ok(r#"{"status":"armed","deadline":4102444800}"#),
         _ => panic!("{:?}", cmd.argv),
@@ -135,12 +140,14 @@ fn all_missing_launch_flags_are_reported_at_once_and_invalid_ranges_are_usage() 
 }
 
 #[test]
-fn dry_run_json_preserves_shell_request_and_actual_create_argv() {
+fn dry_run_json_preserves_shell_request_and_actual_create_request() {
     let env = TestEnv::new();
-    let runner = FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", ..] => ok(OFFER),
-        ["vastai", "create", ..] => ok(r#"{"success":true,"new_contract":123}"#),
-        ["vastai", "show", ..] => ok(LIVE),
+    let runner = FakeRunner::new(|cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => offers_reply(OFFER),
+        ["PUT", path] if path.starts_with("/api/v0/asks/") => {
+            http(200, r#"{"success":true,"new_contract":123}"#)
+        }
+        ["GET", "/api/v1/instances/"] => instances_page(LIVE),
         ["ssh", ..] => ok(r#"{"status":"armed","deadline":4102444800}"#),
         _ => panic!("{:?}", cmd.argv),
     });
@@ -149,27 +156,13 @@ fn dry_run_json_preserves_shell_request_and_actual_create_argv() {
     args.push("--dry-run");
     assert_eq!(main(&ctx, &args), 0);
     let reply = result(&ctx);
-    let expected = reply
-        .get("result")
-        .unwrap()
-        .get("request")
-        .unwrap()
-        .as_list()
-        .unwrap();
-    assert!(pyjson::dumps(&Value::List(expected.clone()), None).contains("${GH_TOKEN:-}"));
+    let expected = reply.get("result").unwrap().get("request").unwrap().clone();
+    assert!(pyjson::dumps(&expected, None).contains("${GH_TOKEN:-}"));
     assert_eq!(main(&ctx, UP), 0);
-    let actual = runner
-        .calls()
-        .into_iter()
-        .find(|cmd| cmd.argv.starts_with(&["vastai".into(), "create".into()]))
-        .unwrap();
-    assert_eq!(
-        actual.argv,
-        expected
-            .iter()
-            .map(|v| v.as_str().unwrap().to_string())
-            .collect::<Vec<_>>()
-    );
+    let actual = routed(&runner, "PUT /api/v0/asks/").remove(0);
+    assert_eq!(Some(&Value::str("PUT")), expected.get("method"));
+    assert_eq!(Some(&Value::Str(actual.path)), expected.get("path"));
+    assert_eq!(actual.body.as_ref(), expected.get("body"));
 }
 
 #[test]
@@ -213,9 +206,9 @@ fn remote_deadlines_keepalives_and_provider_deadlines_are_applied() {
     for operation in ["exec", "cp"] {
         let env = TestEnv::new();
         let runner = FakeRunner::new(|cmd| match cmd.program() {
-            "vastai" => {
+            "curl" => {
                 assert!(cmd.timeout.is_some());
-                ok(LIVE)
+                instances_page(LIVE)
             }
             "ssh" if cmd.argv.last().unwrap() == "true" => ok(""),
             "ssh" if cmd.argv.last().unwrap().starts_with("cat ") => ok("done"),
@@ -283,12 +276,12 @@ fn identity_is_fresh_on_each_launch_and_never_saved() {
     }
     let account = Arc::new(AtomicUsize::new(0));
     let selected = account.clone();
-    let runner = FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
+    let runner = FakeRunner::new(move |cmd| match strs(&words(cmd))[..] {
         ["gh", "api", "user", ..] => ok(&format!("owner{}", selected.load(Ordering::SeqCst))),
         ["git", "config", "--get", field] => {
             ok(&format!("{field}{}", selected.load(Ordering::SeqCst)))
         }
-        ["vastai", "search", ..] => ok(OFFER),
+        ["POST", "/api/v0/bundles/"] => offers_reply(OFFER),
         _ => panic!("{:?}", cmd.argv),
     });
     let ctx = env.ctx().runner(&runner).build();
@@ -318,7 +311,7 @@ fn setup_readiness_is_separate_from_ssh_and_wait_setup_observes_failure() {
     ] {
         let env = TestEnv::new();
         let runner = FakeRunner::new(move |cmd| match cmd.program() {
-            "vastai" => ok(LIVE),
+            "curl" => instances_page(LIVE),
             "ssh" if cmd.argv.last().unwrap() == "true" => ok(""),
             "ssh" => ok(state),
             _ => panic!("{:?}", cmd.argv),
@@ -342,7 +335,7 @@ fn setup_readiness_is_separate_from_ssh_and_wait_setup_observes_failure() {
 #[test]
 fn enveloped_ls_reports_partial_failure_without_changing_legacy_array() {
     let env = TestEnv::new();
-    let runner = FakeRunner::new(|_| ok(LIVE));
+    let runner = FakeRunner::new(|_| instances_page(LIVE));
     let ctx = env.ctx().runner(&runner).build();
     assert_eq!(main(&ctx, &["ls", "--json"]), 0);
     assert!(matches!(pyjson::loads(&out(&ctx)).unwrap(), Value::List(_)));

@@ -1,6 +1,6 @@
 //! Directory sync against a fake instance: a temporary directory stands in
 //! for the instance's `/workspace`, the real remote worker runs under bash
-//! against it, and `ssh`, `rsync` and `vastai` are answered by the fake
+//! against it, and `ssh`, `rsync` and Vast's API are answered by the fake
 //! runner. No provider is ever contacted.
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use std::sync::Arc;
 use super::engine::{self, PullOptions};
 use super::store::{self, Entry, Link};
 use super::transport::{Listing, RemoteFile};
-use crate::ctx::Ctx;
+use crate::ctx::{Clock, Ctx};
 use crate::picker::testing::{DOWN, RIGHT};
 use crate::process::{Cmd, Input, Output, RunError};
 use crate::testing::*;
@@ -61,7 +61,7 @@ impl Instance {
             _ => Vec::new(),
         };
         match cmd.program() {
-            "vastai" => {
+            "curl" => {
                 let items = if self.destroyed.load(Ordering::SeqCst) {
                     "[]".to_string()
                 } else {
@@ -71,13 +71,13 @@ impl Instance {
                          "ssh_host": "ssh7.vast.ai", "ssh_port": 2223, "label": "no-repo"}]"#
                         .to_string()
                 };
-                match cmd.argv[1].as_str() {
-                    "show" => ok(&items),
-                    "destroy" => {
+                match crate::testing::words(cmd)[0].as_str() {
+                    "GET" => crate::testing::instances_page(&items),
+                    "DELETE" => {
                         self.destroyed.store(true, Ordering::SeqCst);
-                        ok("destroyed")
+                        crate::testing::http(200, "{}")
                     }
-                    other => panic!("unexpected vastai {other}"),
+                    other => panic!("unexpected Vast call {other}"),
                 }
             }
             "git" => {
@@ -576,8 +576,8 @@ fn a_provider_that_cannot_list_never_prunes() {
     let ctx = w.ctx();
     w.link(&ctx);
     let failing = FakeRunner::new(|cmd| {
-        assert_eq!(cmd.program(), "vastai");
-        Ok(Output::failed(1, "vast is down"))
+        assert_eq!(cmd.program(), "curl");
+        crate::testing::http(503, "vast is down")
     });
     let down = w.t.ctx().runner(&failing).build();
     let _ = w.gpu(&down, &["sync", "--list"]);
@@ -754,7 +754,7 @@ fn down_of_an_unlinked_instance_makes_no_sync_calls() {
     let w = Twin::new();
     let ctx = w.ctx();
     assert_eq!(w.gpu(&ctx, &["down", ID, "--yes"]), 0, "{}", err(&ctx));
-    assert!(w.runner.argvs().iter().all(|a| a[0] == "vastai"));
+    assert!(w.runner.argvs().iter().all(|a| a[0] == "curl"));
 }
 
 #[test]
@@ -1289,8 +1289,8 @@ fn the_background_loop_keeps_trying_while_the_provider_cannot_say() {
     w.instance.up.store(false, Ordering::SeqCst);
     let fake = w.instance.clone();
     let runner = FakeRunner::new(move |cmd| {
-        if cmd.program() == "vastai" && cmd.argv[1] == "show" {
-            return Ok(Output::failed(1, "rate limited"));
+        if crate::testing::words(cmd)[0] == "GET" {
+            return crate::testing::http(429, "");
         }
         fake.answer(cmd)
     });
@@ -1699,12 +1699,12 @@ fn down_pulls_then_destroys_then_stops_the_syncer() {
     assert_eq!(w.gpu(&ctx, &["down", ID, "--yes"]), 0, "{}", err(&ctx));
     assert_eq!(w.local("a.py"), "last words\n");
     let order: Vec<String> = runner
-        .argvs()
+        .calls()
         .iter()
-        .filter_map(|a| match a[0].as_str() {
+        .filter_map(|cmd| match crate::testing::words(cmd)[0].as_str() {
             "rsync" => Some("pull".to_string()),
             "kill" => Some("stop".into()),
-            "vastai" if a[1] == "destroy" => Some("destroy".into()),
+            "DELETE" => Some("destroy".into()),
             _ => None,
         })
         .collect();
@@ -1728,31 +1728,44 @@ fn down_does_not_wait_forever_for_a_syncer_in_the_middle_of_a_pull() {
     assert!(clock.elapsed() >= 120.0);
 }
 
+/// A clock on which the other process finishes during the first wait: the
+/// lock it holds is dropped before time moves, whatever the scheduler does.
+struct ReleasesOnSleep {
+    clock: Arc<FakeClock>,
+    held: Mutex<Option<store::Lock>>,
+}
+
+impl Clock for ReleasesOnSleep {
+    fn monotonic(&self) -> f64 {
+        self.clock.monotonic()
+    }
+
+    fn sleep(&self, seconds: f64) {
+        self.held.lock().unwrap().take();
+        self.clock.sleep(seconds);
+    }
+
+    fn now(&self) -> jiff::Timestamp {
+        self.clock.now()
+    }
+}
+
 #[test]
 fn a_manual_pull_waits_for_the_syncer_to_finish_its_pull() {
     let w = Twin::new();
     w.put("a.py", "a\n");
-    let ctx = w.ctx();
+    let mut ctx = w.ctx();
     let link = w.link(&ctx);
     w.remote_put("a.py", "newer\n");
-    let busy = Arc::new(Mutex::new(Some(
-        store::lock(&w.t.env(), &link).unwrap().unwrap(),
-    )));
-    // The other pull finishes after a few waits.
-    let release = busy.clone();
     let clock = FakeClock::now_real();
-    let waited = clock.clone();
-    let fake = w.instance.clone();
-    let runner = FakeRunner::new(move |cmd| fake.answer(cmd));
-    let ctx = w.t.ctx().runner(&runner).clock(&clock).build();
-    std::thread::spawn(move || {
-        while waited.elapsed() < 1.0 {
-            std::thread::yield_now();
-        }
-        release.lock().unwrap().take();
+    let held = store::lock(&w.t.env(), &link).unwrap().unwrap();
+    ctx.clock = Arc::new(ReleasesOnSleep {
+        clock: clock.clone(),
+        held: Mutex::new(Some(held)),
     });
     let remote = super::Remote::new(&ctx, "vast-7");
     super::pull_once(&ctx, &remote, &link, &options(), None).unwrap();
+    assert!(clock.elapsed() > 0.0, "the pull never waited");
     assert_eq!(w.local("a.py"), "newer\n");
 }
 
@@ -1996,7 +2009,7 @@ fn up_dir_asks_about_autosync_unless_told_not_to() {
     ];
     assert_eq!(w.gpu(&ctx, &args), 130, "{}", err(&ctx));
     assert_eq!(ctx.ui.remaining(), 0);
-    assert!(w.runner.argvs().iter().all(|a| a[0] != "vastai"));
+    assert!(w.runner.argvs().iter().all(|a| a[0] != "curl"));
 }
 
 #[test]

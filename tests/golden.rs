@@ -15,7 +15,7 @@ use gpu::vast::offers::{
     valid_gpu_name, OfferSearch, Stats,
 };
 use gpu::vast::startup::startup_script;
-use gpu::vast::{request, RequestArgs, Vast};
+use gpu::vast::{request, search_body, RequestArgs, Vast};
 
 fn table(name: &str) -> Value {
     let path = format!("{}/tests/golden/{name}.json", env!("CARGO_MANIFEST_DIR"));
@@ -241,21 +241,30 @@ fn python_create_requests() {
         };
         match (request(&offer, &args, &cfg), row.get("request")) {
             (Ok(mut actual), Some(expected)) => {
-                let at = actual
-                    .iter()
-                    .position(|a| a.as_str() == Some("--onstart-cmd"))
-                    .unwrap()
-                    + 1;
                 assert_eq!(
-                    actual[at],
-                    Value::Str(startup_script(&repo, mode, &cfg, None).unwrap())
+                    actual.body.get("onstart"),
+                    Some(&Value::Str(
+                        startup_script(&repo, mode, &cfg, None).unwrap()
+                    ))
                 );
-                actual[at] = Value::str("<startup_script>");
-                assert_eq!(Value::List(actual), *expected, "{row:?}");
+                actual
+                    .body
+                    .insert("onstart", Value::str("<startup_script>"));
+                assert_eq!(actual.to_value(), *expected, "{row:?}");
             }
             (Err(err), None) => assert_eq!(Some(err.text()), opt_s(&row, "error"), "{row:?}"),
             (actual, _) => panic!("{row:?}: {actual:?}"),
         }
+    }
+}
+
+/// The search body for each query is the one vastai 1.8.2 built from it.
+#[test]
+fn vastai_search_bodies() {
+    for row in rows("search_bodies") {
+        let bid = row.get("bid") == Some(&Value::Bool(true));
+        let body = search_body(s(&row, "query"), bid, s(&row, "storage")).unwrap();
+        assert_eq!(Value::Dict(body), *row.get("body").unwrap(), "{row:?}");
     }
 }
 

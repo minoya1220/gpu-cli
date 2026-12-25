@@ -2,7 +2,7 @@
 //!
 //! Moving between screens never leaves the loop, so a transition costs one
 //! redraw and no keypress can fall between two terminal sessions. Slow work
-//! (GitHub and Vast CLI calls) runs in `Job`s off the loop, so every key,
+//! (GitHub CLI and Vast API calls) runs in `Job`s off the loop, so every key,
 //! including ` (back) and Ctrl-C, is handled immediately even while a screen
 //! is still loading. The engine here does no I/O; `term` drives it.
 

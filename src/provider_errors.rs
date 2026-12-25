@@ -74,105 +74,86 @@ pub(crate) fn modal(kind: &str, detail: &str) -> Error {
     Error::status(code, detail)
 }
 
-/// Whether `text` contains HTTP status `code` as its own token right after
-/// a status word (`error 401`, `status: 401`), so instance
-/// and offer IDs that merely contain the digits never match.
-fn http_status(text: &str, code: &str) -> bool {
-    let words: Vec<&str> = text
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    words
-        .windows(2)
-        .any(|pair| pair[1] == code && ["error", "status", "http", "code"].contains(&pair[0]))
-}
-
-pub(crate) fn vast(detail: &str) -> Option<Error> {
-    let lower = detail.to_ascii_lowercase();
-    // Vast answers too many API calls with HTTP 429; vastai prints either
-    // the reply's "API requests too frequent" or the HTTP error.
-    if ["too frequent", "too many requests", "429 client error"]
-        .iter()
-        .any(|s| lower.contains(s))
-    {
-        return Some(
-            Error::unavailable("Vast rate-limited the request (HTTP 429: too many API requests)")
-                .throttled(),
-        );
-    }
-    let detail = crate::redact::redact_text(detail.trim());
+/// The one mapping from a refused Vast API request to an error: the HTTP
+/// status first, then Vast's error slug, then the wording of its message for
+/// refusals that carry no slug. `detail` is Vast's message, already redacted.
+pub(crate) fn vast(status: u16, error: &str, detail: &str, create: bool) -> Error {
+    let lower = format!("{error} {detail}").to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
     let with_detail = |code, summary: &str, next: &str| {
-        Some(if detail.is_empty() {
+        if detail.is_empty() {
             Error::status(code, summary).next(next)
         } else {
             Error::status(code, format!("{summary}: {detail}")).next_line(next)
-        })
+        }
     };
-    if [
+    let capacity = || {
+        with_detail(
+            ExitCode::NoCapacity,
+            "Vast has no capacity for this offer",
+            "gpu up with another --gpu model or --offer ID",
+        )
+    };
+    if status == 429 {
+        return Error::unavailable(
+            "Vast rate-limited the request (HTTP 429: too many API requests)",
+        )
+        .throttled();
+    }
+    // Vast answers a wrong or revoked key with 404 and `auth_error` on every
+    // call, so this comes before 404 can mean a missing offer or instance.
+    if status == 401
+        || error == "auth_error"
+        || has(&["invalid api key", "invalid_api_key", "not authenticated"])
+    {
+        let reason = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(": {detail}")
+        };
+        return Error::status(
+            ExitCode::AuthExpired,
+            format!(
+                "Vast authentication failed or expired{reason}\n{}",
+                crate::vast::api::KEY_REMEDY
+            ),
+        )
+        .next_line("gpu setup --provider vast");
+    }
+    // 410 is the `cancel_unavail` refusal; 404 on a create is a missing offer.
+    if error == "no_such_ask" || status == 410 || (create && status == 404) {
+        return capacity();
+    }
+    if has(&[
         "no capacity",
         "no longer available",
         "offer not available",
         "offer does not exist",
         "no such offer",
         "no such ask",
-        // Vast's 410 slug when `--cancel-unavail` finds the host cannot start it.
         "no_such_ask",
         "not rentable",
-    ]
-    .iter()
-    .any(|s| lower.contains(s))
-    {
-        return with_detail(
-            ExitCode::NoCapacity,
-            "Vast has no capacity for this offer",
-            "gpu up with another --gpu model or --offer ID",
-        );
+    ]) {
+        return capacity();
     }
-    if [
-        "no api key",
-        "no api-key",
-        "api key not found",
-        "api-key not found",
-    ]
-    .iter()
-    .any(|s| lower.contains(s))
-        || ((lower.contains("api key") || lower.contains("api-key"))
-            && (lower.contains("not set") || lower.contains("missing")))
-    {
-        return with_detail(
-            ExitCode::NotSetup,
-            "Vast is not set up",
-            "gpu setup --provider vast",
-        );
-    }
-    if [
-        "unauthorized",
-        "invalid api key",
-        "invalid api-key",
-        "invalid_api_key",
-        "authentication failed",
-        "not authenticated",
-        "token expired",
-    ]
-    .iter()
-    .any(|s| lower.contains(s))
-        || http_status(&lower, "401")
-    {
-        return with_detail(
-            ExitCode::AuthExpired,
-            "Vast authentication failed or expired",
-            "vastai login",
-        );
-    }
-    if [
-        "no such instance",
-        "instance not found",
-        "instance does not exist",
-    ]
-    .iter()
-    .any(|s| lower.contains(s))
-    {
+    if status == 404 || has(&["no such instance", "instance not found"]) {
         return with_detail(ExitCode::NotFound, "Vast instance was not found", "gpu ls");
     }
-    None
+    if status >= 500 {
+        return Error::unavailable(if create {
+            format!("Vast failed to create (HTTP {status}); completion unverified. An instance may be billing. Check: gpu ls before retrying.")
+        } else {
+            format!("Vast is temporarily unavailable (HTTP {status}). Retry: gpu ls")
+        });
+    }
+    let what = if create {
+        "Vast did not create the instance"
+    } else {
+        "Vast refused the request"
+    };
+    Error::msg(if detail.is_empty() {
+        format!("{what} (HTTP {status})")
+    } else {
+        format!("{what} (HTTP {status}): {detail}")
+    })
 }

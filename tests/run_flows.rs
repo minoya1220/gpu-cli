@@ -11,12 +11,12 @@ fn sandbox() -> Sandbox {
     std::fs::create_dir(s.home.join("outputs")).unwrap();
     std::fs::write(s.home.join("outputs/checkpoint"), b"checkpoint").unwrap();
     std::fs::write(s.root.join("project/train.py"), b"print('hello')").unwrap();
-    s.stub("vastai", r#"#!/bin/sh
+    s.stub("vast-api", r#"#!/bin/sh
 case "$1 $2" in
- 'search offers') printf '[{"id":100,"gpu_name":"RTX 4090","dph_total":0.3,"num_gpus":1,"reliability":0.99}]\n';;
- 'create instance') touch "$HOME/created"; printf '{"success":true,"new_contract":123}\n';;
- 'show instances') if [ -e "$HOME/destroyed" ]; then echo '[]'; else echo '[{"id":123,"actual_status":"running","ssh_host":"fake","ssh_port":1234}]'; fi;;
- 'destroy instance') touch "$HOME/destroyed"; echo ok;;
+ 'POST /api/v0/bundles/') printf '[{"id":100,"gpu_name":"RTX 4090","dph_total":0.3,"num_gpus":1,"reliability":0.99}]\n';;
+ 'PUT /api/v0/asks/'*) touch "$HOME/created"; printf '{"success":true,"new_contract":123}\n';;
+ 'GET /api/v1/instances/') if [ -e "$HOME/destroyed" ]; then echo '[]'; else echo '[{"id":123,"actual_status":"running","ssh_host":"fake","ssh_port":1234}]'; fi;;
+ 'DELETE /api/v0/instances/'*) touch "$HOME/destroyed"; echo '{"success": true}';;
  *) exit 97;;
 esac
 "#);
@@ -260,13 +260,13 @@ fn third_interrupt_exits_immediately_with_id_and_deadline_notice() {
     std::fs::write(s.home.join("slow-download"), "").unwrap();
     // Keep cleanup in progress long enough to deliver a third independent press.
     s.stub(
-        "vastai",
+        "vast-api",
         r#"#!/bin/sh
 case "$1 $2" in
- 'search offers') echo '[{"id":100,"gpu_name":"RTX 4090","dph_total":0.3,"num_gpus":1}]';;
- 'create instance') echo '{"success":true,"new_contract":123}';;
- 'show instances') echo '[{"id":123,"actual_status":"running","ssh_host":"fake","ssh_port":1234}]';;
- 'destroy instance') echo $$ >"$HOME/cleanup-pid"; touch "$HOME/cleanup"; exec sleep 120;;
+ 'POST /api/v0/bundles/') echo '[{"id":100,"gpu_name":"RTX 4090","dph_total":0.3,"num_gpus":1}]';;
+ 'PUT /api/v0/asks/'*) echo '{"success":true,"new_contract":123}';;
+ 'GET /api/v1/instances/') echo '[{"id":123,"actual_status":"running","ssh_host":"fake","ssh_port":1234}]';;
+ 'DELETE /api/v0/instances/'*) echo $$ >"$HOME/cleanup-pid"; touch "$HOME/cleanup"; exec sleep 120;;
  *) exit 97;;
 esac
 "#,
@@ -310,10 +310,10 @@ esac
 fn interrupt_before_create_cancels_at_once_without_cleanup() {
     let s = sandbox();
     s.stub(
-        "vastai",
+        "vast-api",
         r#"#!/bin/sh
 case "$1 $2" in
- 'search offers') echo $$ >"$HOME/search-pid"; touch "$HOME/searching"; exec sleep 120;;
+ 'POST /api/v0/bundles/') echo $$ >"$HOME/search-pid"; touch "$HOME/searching"; exec sleep 120;;
  *) touch "$HOME/unexpected"; exit 97;;
 esac
 "#,
@@ -352,13 +352,13 @@ fn terminal_interrupts_to_the_foreground_group_do_not_kill_cleanup() {
     use std::os::unix::process::CommandExt;
     let s = sandbox();
     s.stub(
-        "vastai",
+        "vast-api",
         r#"#!/bin/sh
 case "$1 $2" in
- 'search offers') printf '[{"id":100,"gpu_name":"RTX 4090","dph_total":0.3,"num_gpus":1,"reliability":0.99}]\n';;
- 'create instance') printf '{"success":true,"new_contract":123}\n';;
- 'show instances') if [ -e "$HOME/destroyed" ]; then echo '[]'; else echo '[{"id":123,"actual_status":"running","ssh_host":"fake","ssh_port":1234}]'; fi;;
- 'destroy instance') touch "$HOME/cleanup"; while [ ! -e "$HOME/proceed" ]; do sleep 0.05; done; touch "$HOME/destroyed"; echo ok;;
+ 'POST /api/v0/bundles/') printf '[{"id":100,"gpu_name":"RTX 4090","dph_total":0.3,"num_gpus":1,"reliability":0.99}]\n';;
+ 'PUT /api/v0/asks/'*) printf '{"success":true,"new_contract":123}\n';;
+ 'GET /api/v1/instances/') if [ -e "$HOME/destroyed" ]; then echo '[]'; else echo '[{"id":123,"actual_status":"running","ssh_host":"fake","ssh_port":1234}]'; fi;;
+ 'DELETE /api/v0/instances/'*) touch "$HOME/cleanup"; while [ ! -e "$HOME/proceed" ]; do sleep 0.05; done; touch "$HOME/destroyed"; echo '{"success": true}';;
  *) exit 97;;
 esac
 "#,

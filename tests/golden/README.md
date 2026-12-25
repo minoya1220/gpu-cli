@@ -19,7 +19,7 @@ gate. Preserve unrelated formatting, serialized values, request shape and precis
 | `json_dumps.json`, `json_errors.json` | JSON encoding and decoding |
 | `redact.json` | Credential-shaped values and structures |
 | `resolve_repo.json` | Repository validation |
-| `startup_scripts.json`, `requests.json`, `offer_queries.json` | Startup scripts and Vast requests |
+| `startup_scripts.json`, `requests.json`, `offer_queries.json`, `search_bodies.json` | Startup scripts and Vast requests; `requests.json` and `search_bodies.json` hold the bodies vastai 1.8.2 sent |
 | `ls.json` | Inventory JSON shape, precision and redaction |
 | `uptime.json`, `instance_labels.json`, `offer_labels.json`, `gpu_models.json` | Human labels and model categories |
 | `parse_when.json` | Deadlines in fixed time zones |

@@ -6,13 +6,28 @@ use crate::ctx::Env;
 use crate::error::{os_error, Error, Result};
 use crate::pyjson::{self, Dict, Value};
 
-pub const CONTAINER_ENV: &str = concat!(
-    "-p 1111:1111 -p 6006:6006 -p 8080:8080 -p 8384:8384 ",
-    "-e OPEN_BUTTON_PORT=1111 -e OPEN_BUTTON_TOKEN=1 -e JUPYTER_DIR=/ -e DATA_DIRECTORY=/workspace/ ",
-    r#"-e PORTAL_CONFIG="localhost:1111:11111:/:Instance Portal|localhost:8080:18080:/:Jupyter|"#,
-    r#"localhost:8080:8080:/terminals/1:Jupyter Terminal|localhost:8384:18384:/:Syncthing|"#,
-    r#"localhost:6006:16006:/:Tensorboard""#,
-);
+/// The container environment and port mappings, as Vast's create body takes
+/// them. The vastai CLI dropped the Jupyter portal entries for an SSH
+/// instance before sending, so they are left out here too.
+pub fn container_env() -> Dict {
+    [
+        ("-p 1111:1111", "1"),
+        ("-p 6006:6006", "1"),
+        ("-p 8080:8080", "1"),
+        ("-p 8384:8384", "1"),
+        ("OPEN_BUTTON_PORT", "1111"),
+        ("OPEN_BUTTON_TOKEN", "1"),
+        ("JUPYTER_DIR", "/"),
+        ("DATA_DIRECTORY", "/workspace/"),
+        (
+            "PORTAL_CONFIG",
+            "localhost:1111:11111:/:Instance Portal|localhost:8384:18384:/:Syncthing|localhost:6006:16006:/:Tensorboard",
+        ),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), Value::str(value)))
+    .collect()
+}
 
 /// The default `vm_image`. Vast's KVM image has no `latest` tag; an untagged
 /// name never finishes loading ("manifest for vastai/kvm:latest not found").

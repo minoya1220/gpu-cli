@@ -1,6 +1,6 @@
 //! `--min-gpu-power` and `--max-gpu-power`: inclusive bounds on the GPU's
 //! power limit, Vast's `gpu_max_power` in whole watts per GPU. The fake
-//! `vastai` ignores the bounds, so every check here is gpu's own, as if Vast
+//! Vast ignores the bounds, so every check here is gpu's own, as if Vast
 //! did not filter; nothing can rent.
 use crate::pyjson::Value;
 use crate::testing::*;
@@ -16,8 +16,8 @@ const OFFERS: &[&str] = &[
 ];
 
 fn fake_vast() -> Arc<FakeRunner> {
-    FakeRunner::new(|cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", "offers", ..] => ok(&format!("[{}]", OFFERS.join(", "))),
+    FakeRunner::new(|cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => offers_reply(&format!("[{}]", OFFERS.join(", "))),
         _ => panic!("unexpected command: {:?}", cmd.argv),
     })
 }
@@ -45,18 +45,16 @@ fn up(extra: &[&'static str]) -> Vec<&'static str> {
     args
 }
 
-fn queries(runner: &FakeRunner) -> Vec<String> {
-    runner
-        .argvs()
-        .into_iter()
-        .filter(|argv| argv[1] == "search")
-        .map(|argv| argv[3].clone())
-        .collect()
+/// Whether every command `runner` saw was an offer search, so nothing rented.
+fn only_searched(runner: &FakeRunner) -> bool {
+    vast_calls(runner)
+        .iter()
+        .all(|call| call.route() == "POST /api/v0/bundles/")
 }
 
 /// The offer ID in the dry run's create request.
 fn dry_run_offer(output: &str) -> String {
-    super::cli::dry_run_request(output)[3].clone()
+    super::cli::dry_run_request(output).offer
 }
 
 #[test]
@@ -110,21 +108,25 @@ fn bounds_go_into_the_vast_query() {
     let ctx = t.ctx().runner(&runner).build();
     let args = up(&["--yes", "--min-gpu-power", "300", "--max-gpu-power", "400"]);
     assert_eq!(main(&ctx, &args), 0, "{}", err(&ctx));
-    assert!(
-        queries(&runner)
+    let power = |runner: &FakeRunner| {
+        searches(runner)
             .last()
             .unwrap()
-            .ends_with(" gpu_name=RTX_3090 gpu_max_power>=300 gpu_max_power<=400"),
-        "{:?}",
-        queries(&runner)
+            .get("gpu_max_power")
+            .cloned()
+    };
+    assert_eq!(
+        power(&runner),
+        Some(json(r#"{"gte": "300", "lte": "400"}"#))
+    );
+    assert_eq!(
+        searches(&runner).last().unwrap().get("gpu_name"),
+        Some(&json(r#"{"eq": "RTX 3090"}"#))
     );
     assert_eq!(main(&ctx, &up(&["--yes", "--max-gpu-power", "300"])), 0);
-    assert!(queries(&runner)
-        .last()
-        .unwrap()
-        .ends_with(" gpu_name=RTX_3090 gpu_max_power<=300"));
+    assert_eq!(power(&runner), Some(json(r#"{"lte": "300"}"#)));
     assert_eq!(main(&ctx, &up(&["--yes"])), 0);
-    assert!(!queries(&runner).last().unwrap().contains("gpu_max_power"));
+    assert_eq!(power(&runner), None);
 }
 
 #[test]
@@ -153,7 +155,7 @@ fn the_cheapest_pick_stays_inside_the_bounds_even_if_vast_does_not_filter() {
     assert_eq!(main(&ctx, &none), 10, "{}", out(&ctx));
     let error = err(&ctx) + &out(&ctx);
     assert!(error.contains("none meets these flags"), "{error}");
-    assert!(runner.argvs().iter().all(|argv| argv[1] == "search"));
+    assert!(only_searched(&runner));
 }
 
 #[test]
@@ -179,7 +181,7 @@ fn a_named_offer_outside_the_bounds_is_refused_before_renting() {
         error.contains("it has a 350 W GPU power limit, above --max-gpu-power 300"),
         "{error}"
     );
-    assert!(runner.argvs().iter().all(|argv| argv[1] == "search"));
+    assert!(only_searched(&runner));
 
     // An offer inside the bounds is accepted.
     let inside = up(&["--offer", "35", "--min-gpu-power", "300"]);
@@ -206,7 +208,7 @@ fn an_offer_without_a_power_limit_never_matches_a_power_bound() {
         // Without a bound the same offer is fine.
         assert_eq!(main(&ctx, &up(&["--offer", offer])), 0, "{}", err(&ctx));
     }
-    assert!(runner.argvs().iter().all(|argv| argv[1] == "search"));
+    assert!(only_searched(&runner));
 }
 
 #[test]

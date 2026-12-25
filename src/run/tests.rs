@@ -8,13 +8,13 @@ fn cleanup_always_sends_destroy_before_any_inventory_and_retries_bad_reads() {
         let env = TestEnv::new();
         let shows = Arc::new(AtomicUsize::new(0));
         let calls = shows.clone();
-        let runner = FakeRunner::new(move |cmd| match cmd.argv.get(1).map(String::as_str) {
-            Some("destroy") => testing::ok(""),
-            Some("show") => {
+        let runner = FakeRunner::new(move |cmd| match testing::words(cmd)[0].as_str() {
+            "DELETE" => testing::http(200, "{}"),
+            "GET" => {
                 if calls.fetch_add(1, Ordering::SeqCst) < bad_reads {
-                    testing::ok("<html>502</html>")
+                    testing::http(200, "<html>502</html>")
                 } else {
-                    testing::ok("[]")
+                    testing::instances_page("[]")
                 }
             }
             _ => panic!("{:?}", cmd.argv),
@@ -28,8 +28,8 @@ fn cleanup_always_sends_destroy_before_any_inventory_and_retries_bad_reads() {
         .unwrap();
         crate::vast::instance::destroy_created(&ctx, "123").unwrap();
         assert_eq!(
-            &runner.calls()[0].argv,
-            &["vastai", "destroy", "instance", "123", "--yes"]
+            testing::words(&runner.calls()[0]),
+            ["DELETE", "/api/v0/instances/123/"]
         );
         assert_eq!(shows.load(Ordering::SeqCst), bad_reads + 1);
         assert!(!crate::vast::ssh_config::has_host(&ctx.env, "123").unwrap());
@@ -41,10 +41,10 @@ fn unverified_cleanup_never_claims_success_and_still_removes_alias() {
     let env = TestEnv::new();
     let clock = FakeClock::now_real();
     let runner = FakeRunner::new(|cmd| {
-        if cmd.argv[1] == "destroy" {
-            testing::ok("")
+        if testing::words(cmd)[0] == "DELETE" {
+            testing::http(200, "{}")
         } else {
-            testing::ok("garbage")
+            testing::http(200, "garbage")
         }
     });
     let ctx = env.ctx().runner(&runner).clock(&clock).build();
@@ -71,16 +71,16 @@ fn cleanup_resends_destroy_while_the_instance_stays_listed() {
     let sends = Arc::new(AtomicUsize::new(0));
     let counter = sends.clone();
     let runner = FakeRunner::new(move |cmd| {
-        if cmd.argv[1] == "destroy" {
+        if testing::words(cmd)[0] == "DELETE" {
             if counter.fetch_add(1, Ordering::SeqCst) == 0 {
-                return testing::status(1);
+                return testing::http(400, "{}");
             }
-            return testing::ok("");
+            return testing::http(200, "{}");
         }
         if sends.load(Ordering::SeqCst) < 2 {
-            testing::ok(r#"[{"id":123,"actual_status":"running"}]"#)
+            testing::instances_page(r#"[{"id":123,"actual_status":"running"}]"#)
         } else {
-            testing::ok("[]")
+            testing::instances_page("[]")
         }
     });
     let ctx = env.ctx().runner(&runner).clock(&clock).build();
@@ -88,7 +88,7 @@ fn cleanup_resends_destroy_while_the_instance_stays_listed() {
     let destroys = runner
         .calls()
         .iter()
-        .filter(|cmd| cmd.argv[1] == "destroy")
+        .filter(|cmd| testing::words(cmd)[0] == "DELETE")
         .count();
     assert_eq!(destroys, 2);
     assert!(clock.elapsed() < 60.0);
@@ -99,10 +99,10 @@ fn bounded_cleanup_resends_destroy_a_fixed_number_of_times() {
     let env = TestEnv::new();
     let clock = FakeClock::now_real();
     let runner = FakeRunner::new(|cmd| {
-        if cmd.argv[1] == "destroy" {
-            testing::status(1)
+        if testing::words(cmd)[0] == "DELETE" {
+            testing::http(400, "{}")
         } else {
-            testing::ok(r#"[{"id":123,"actual_status":"running"}]"#)
+            testing::instances_page(r#"[{"id":123,"actual_status":"running"}]"#)
         }
     });
     let ctx = env.ctx().runner(&runner).clock(&clock).build();
@@ -115,7 +115,7 @@ fn bounded_cleanup_resends_destroy_a_fixed_number_of_times() {
     let destroys = runner
         .calls()
         .iter()
-        .filter(|cmd| cmd.argv[1] == "destroy")
+        .filter(|cmd| testing::words(cmd)[0] == "DELETE")
         .count();
     assert_eq!(destroys, 3);
     assert!(clock.elapsed() <= 60.0 + 1e-9);
@@ -163,8 +163,8 @@ fn unwritable_result_destination_fails_before_paid_create_and_names_path() {
     fs::write(cwd.join("gpu-runs"), b"not a directory").unwrap();
     let runner = FakeRunner::new(|cmd| match cmd.program() {
         "git" => testing::status(128),
-        "vastai" if cmd.argv[1] == "search" => {
-            testing::ok(r#"[{"id":42,"gpu_name":"T4","dph_total":0.1,"num_gpus":1}]"#)
+        "curl" if testing::words(cmd) == ["POST", "/api/v0/bundles/"] => {
+            testing::offers_reply(r#"[{"id":42,"gpu_name":"T4","dph_total":0.1,"num_gpus":1}]"#)
         }
         _ => panic!("paid request before result preflight: {:?}", cmd.argv),
     });
@@ -200,8 +200,8 @@ fn secret_looking_uploads_require_explicit_override_before_offer_search() {
         fs::write(&secret, b"secret").unwrap();
         let runner = FakeRunner::new(|cmd| match cmd.program() {
             "git" => testing::status(128),
-            "vastai" if cmd.argv[1] == "search" => {
-                testing::ok(r#"[{"id":42,"gpu_name":"T4","dph_total":0.1,"num_gpus":1}]"#)
+            "curl" if testing::words(cmd) == ["POST", "/api/v0/bundles/"] => {
+                testing::offers_reply(r#"[{"id":42,"gpu_name":"T4","dph_total":0.1,"num_gpus":1}]"#)
             }
             _ => panic!("{:?}", cmd.argv),
         });
@@ -245,8 +245,8 @@ fn committed_env_templates_upload_without_override_or_warning() {
         fs::write(cwd.join(path), b"KEY=").unwrap();
         let runner = FakeRunner::new(|cmd| match cmd.program() {
             "git" => testing::status(128),
-            "vastai" if cmd.argv[1] == "search" => {
-                testing::ok(r#"[{"id":42,"gpu_name":"T4","dph_total":0.1,"num_gpus":1}]"#)
+            "curl" if testing::words(cmd) == ["POST", "/api/v0/bundles/"] => {
+                testing::offers_reply(r#"[{"id":42,"gpu_name":"T4","dph_total":0.1,"num_gpus":1}]"#)
             }
             _ => panic!("{:?}", cmd.argv),
         });
@@ -359,8 +359,8 @@ fn include_uploads_untracked_gpu_runs_script_and_lists_it_in_dry_run() {
     fs::write(cwd.join("gpu-runs/other.sh"), b"echo no").unwrap();
     let runner = FakeRunner::new(|cmd| match cmd.program() {
         "git" => testing::status(128),
-        "vastai" if cmd.argv[1] == "search" => {
-            testing::ok(r#"[{"id":42,"gpu_name":"T4","dph_total":0.1,"num_gpus":1}]"#)
+        "curl" if testing::words(cmd) == ["POST", "/api/v0/bundles/"] => {
+            testing::offers_reply(r#"[{"id":42,"gpu_name":"T4","dph_total":0.1,"num_gpus":1}]"#)
         }
         _ => panic!("{:?}", cmd.argv),
     });

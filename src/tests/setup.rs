@@ -84,6 +84,15 @@ fn names(names: &[String]) -> String {
             .collect(),
     ))
 }
+/// An empty Vast account with no SSH keys registered.
+fn empty_vast(cmd: &Cmd) -> Result<crate::process::Output, crate::process::RunError> {
+    match strs(&words(cmd))[..] {
+        ["GET", "/api/v1/instances/"] => instances_page("[]"),
+        ["GET", "/api/v0/ssh/"] => http(200, "[]"),
+        _ => panic!("unexpected {:?}", words(cmd)),
+    }
+}
+
 fn fixture() -> (TestEnv, Ctx, Arc<FakeRunner>, Arc<Mutex<State>>) {
     let env = TestEnv::new();
     let state = Arc::new(Mutex::new(State::default()));
@@ -92,8 +101,8 @@ fn fixture() -> (TestEnv, Ctx, Arc<FakeRunner>, Arc<Mutex<State>>) {
     let rest_state = state.clone();
     let native = move |cmd: &Cmd| {
         let a = strs(&cmd.argv);
-        if a == ["vastai", "show", "instances", "--raw"] {
-            return ok("[]");
+        if vast_call(cmd).is_some() {
+            return empty_vast(cmd);
         }
         assert_eq!(a[0], "gcloud", "{a:?}");
         assert!(a.contains(&"--quiet"), "{a:?}");
@@ -703,13 +712,12 @@ fn unset_up_cloud_is_blocked_at_the_single_process_boundary_for_all_commands() {
         std::fs::create_dir(env.config.join("gpu")).unwrap();
         std::fs::write(env.config.join("gpu/config.json"), config).unwrap();
         let runner = FakeRunner::new(|cmd| {
-            assert_eq!(
-                cmd.program(),
-                "vastai",
+            assert!(
+                vast_call(cmd).is_some(),
                 "gcloud escaped gate: {:?}",
                 cmd.argv
             );
-            ok("[]")
+            empty_vast(cmd)
         });
         let ctx = env.ctx().runner(&runner).build();
         for args in [
@@ -751,7 +759,7 @@ fn unset_up_cloud_is_blocked_at_the_single_process_boundary_for_all_commands() {
         assert_eq!(main(&ctx, &["setup"]), 0);
         assert!(out(&ctx).contains("Google Cloud  not set up"));
         assert_eq!(main(&ctx, &["setup", "--provider", "vast"]), 0);
-        assert!(runner.argvs().iter().all(|a| a[0] == "vastai"));
+        assert!(runner.calls().iter().all(|c| vast_call(c).is_some()));
     }
 }
 
@@ -792,8 +800,8 @@ fn provider_status_picker_real_keys_never_probes_gcloud() {
     use crate::picker::testing::*;
     let env = TestEnv::new();
     let runner = FakeRunner::new(|cmd| {
-        assert_eq!(cmd.program(), "vastai");
-        ok("[]")
+        assert!(vast_call(cmd).is_some(), "{:?}", cmd.argv);
+        empty_vast(cmd)
     });
     let ctx = env.ctx().runner(&runner).build();
     let screen = crate::setup::provider_screen(&ctx, &cfg(&env));
@@ -806,7 +814,7 @@ fn provider_status_picker_real_keys_never_probes_gcloud() {
         keys.press(RIGHT);
     });
     assert_eq!(result, crate::picker::Outcome::Done("gcp".to_string()));
-    assert!(runner.argvs().iter().all(|a| a[0] == "vastai"));
+    assert!(runner.calls().iter().all(|c| vast_call(c).is_some()));
 }
 
 #[test]

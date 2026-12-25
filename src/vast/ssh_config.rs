@@ -131,7 +131,7 @@ pub(crate) fn is_vm(instance: &Dict) -> bool {
     repository == "vastai/kvm"
 }
 
-/// The SSH host and port to reach `instance`, as `vastai ssh-url` names them.
+/// The SSH host and port to reach `instance`, as Vast's instance list names them.
 /// A container answers on Vast's proxy (`ssh_host:ssh_port`). A VM does not:
 /// it answers only directly, on `public_ipaddr` and the host port Vast maps
 /// to its port 22.

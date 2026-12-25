@@ -1,6 +1,6 @@
 //! End to end: the real `gpu up --dry-run` in a pseudo-terminal, keys typed
-//! one at a time. Fake `gh` and `vastai` executables on PATH log each call
-//! and answer slowly, like the real network-bound CLIs. The screen is read
+//! one at a time. A fake `gh` and a fake Vast API behind `curl` log each
+//! call and answer slowly, like the real network-bound services. The screen is read
 //! through a terminal emulator, as a person would see it.
 
 mod common;
@@ -259,6 +259,10 @@ fn tools(sandbox: &Sandbox) -> Vec<String> {
         .collect()
 }
 
+fn is_create(call: &[String]) -> bool {
+    call.len() > 2 && call[0] == "vast" && call[2].starts_with("/api/v0/asks/")
+}
+
 fn sorted_tools(sandbox: &Sandbox) -> Vec<String> {
     let mut tools = tools(sandbox);
     tools.sort();
@@ -314,8 +318,8 @@ fn test_left_from_the_deepest_screen_steps_back_to_the_first_then_quits() {
     assert!(term.output_text().contains("Cancelled."));
     assert_eq!(
         sorted_tools(&sandbox),
-        ["gh", "vastai", "vastai"],
-        "navigation must not rerun gh or vastai"
+        ["gh", "vast", "vast"],
+        "navigation must not rerun gh or the Vast search"
     );
 }
 
@@ -339,9 +343,9 @@ fn test_keyboard_dry_run_launch_after_going_back() {
     assert_eq!(term.exit_status(), 0);
     let output = term.output_text();
     assert!(output.contains("DRY RUN: no instance created"));
-    assert!(output.contains("\"100\"") && output.contains("/workspace/other-repo"));
+    assert!(output.contains("/api/v0/asks/100/") && output.contains("/workspace/other-repo"));
     assert!(output.contains("\"docker.io/vastai/kvm:cuda-12.8.1-auto\""));
-    assert_eq!(sorted_tools(&sandbox), ["gh", "vastai", "vastai", "vastai"]);
+    assert_eq!(sorted_tools(&sandbox), ["gh", "vast", "vast", "vast"]);
 }
 
 #[test]
@@ -384,7 +388,7 @@ fn test_new_repository_choices_dry_run_in_terminal() {
             assert!(
                 identity_read(&call)
                     || call[1..3] == ["repo", "list"]
-                    || call[1..3] == ["search", "offers"],
+                    || call[..3] == ["vast", "POST", "/api/v0/bundles/"],
                 "{call:?}"
             );
         }
@@ -426,14 +430,7 @@ esac
 fn test_setup_project_picker_confirmation_status_and_remove_with_only_cloud_stubs() {
     let sandbox = Sandbox::new();
     sandbox.gcp_reads("[]", false);
-    sandbox.stub(
-        "vastai",
-        r#"#!/bin/sh
-{ printf 'vastai'; for arg in "$@"; do printf '\t%s' "$arg"; done; printf '\n'; } >> "$FAKE_CLI_LOG"
-[ "$*" = 'show instances --raw' ] || exit 97
-printf '[]\n'
-"#,
-    );
+    sandbox.vast_api("\"GET /api/v1/instances/\") echo '[]' ;;");
     sandbox.stub("gcloud", r#"#!/bin/sh
 entry=gcloud; for arg in "$@"; do entry="$entry	$arg"; done
 printf '%s\n' "$entry" >> "$FAKE_CLI_LOG"
@@ -463,7 +460,7 @@ esac
     let mut term = Terminal::start(&sandbox, &["setup"]);
     term.wait(shows("Vast.ai       ✓ set up"));
     assert!(shows("Google Cloud  not set up")(&term));
-    assert_eq!(tools(&sandbox), ["vastai"]);
+    assert_eq!(tools(&sandbox), ["vast"]);
     term.press_until("2", on("Google Cloud project"));
     term.wait(shows("test-project"));
     term.press_until("1", shows("Type project ID 'test-project' to confirm:"));
@@ -487,7 +484,7 @@ esac
     term.wait(shows("Google Cloud  ✓ set up"));
     assert!(sandbox.calls()[before..]
         .iter()
-        .all(|call| call[0] == "vastai"));
+        .all(|call| call[0] == "vast"));
     term.press_until("2", on("Google Cloud setup"));
     term.press_until("2", shows("Type project ID 'test-project' to confirm:"));
     term.press(UP);
@@ -553,7 +550,7 @@ printf 'private-test-token\n'
             );
         } else {
             term.wait(shows("needs gpu setup"));
-            assert!(tools(&sandbox).iter().all(|t| t == "vastai"));
+            assert!(tools(&sandbox).iter().all(|t| t == "vast"));
         }
         term.press("\x03");
         assert_eq!(term.exit_status(), 130);
@@ -608,7 +605,7 @@ fn test_tpu_without_config_keeps_setup_visible_and_returns_to_gpu_choices() {
         assert_eq!(screen.matches("Next:").count(), 1);
         assert!(tools(&sandbox)
             .iter()
-            .all(|tool| ["gh", "vastai"].contains(&tool.as_str())));
+            .all(|tool| ["gh", "vast"].contains(&tool.as_str())));
         // Dismiss the notice without losing the previous filter/selection.
         term.press_until(BACK, |t| {
             t.title() == "GPU"
@@ -625,7 +622,7 @@ fn test_tpu_without_config_keeps_setup_visible_and_returns_to_gpu_choices() {
         assert!(sandbox.calls().iter().all(|call| {
             identity_read(call)
                 || call[1..3] == ["repo", "list"]
-                || call[1..3] == ["search", "offers"]
+                || call[..3] == ["vast", "POST", "/api/v0/bundles/"]
         }));
     }
 }
@@ -702,7 +699,7 @@ esac
         assert!(
             tools(&sandbox)
                 .iter()
-                .all(|tool| ["gcloud", "curl", "vastai"].contains(&tool.as_str())),
+                .all(|tool| ["gcloud", "curl", "vast"].contains(&tool.as_str())),
             "{:?}",
             sandbox.calls()
         );
@@ -888,10 +885,9 @@ printf 'test-token\n'
 #[test]
 fn test_vast_confirmation_left_restores_offer_and_only_yes_enter_creates() {
     let sandbox = Sandbox::new();
-    sandbox.stub("vastai", &common::FAKE_CLI.replace(
-        "case \"$tool $1 $2\" in",
-        "case \"$tool $1 $2\" in\n    \"vastai create instance\") echo '{\"success\":true,\"new_contract\":123,\"instance_api_key\":\"private-test-key\"}' ;;",
-    ));
+    sandbox.vast_api(
+        "\"PUT /api/v0/asks/\"*) echo '{\"success\":true,\"new_contract\":123,\"instance_api_key\":\"private-test-key\"}' ;;",
+    );
     let mut term = Terminal::start(
         &sandbox,
         &[
@@ -934,10 +930,7 @@ fn test_vast_confirmation_left_restores_offer_and_only_yes_enter_creates() {
         reads,
         "Back restores the loaded offer page"
     );
-    assert!(!sandbox
-        .calls()
-        .iter()
-        .any(|a| a.iter().any(|s| s == "create")));
+    assert!(!sandbox.calls().iter().any(|a| is_create(a)));
     term.press_until(
         ENTER,
         with_footer(shows("Type 'yes' to confirm:"), "← back"),
@@ -946,21 +939,11 @@ fn test_vast_confirmation_left_restores_offer_and_only_yes_enter_creates() {
     term.press("yes");
     term.press(RIGHT);
     term.pump(Duration::from_millis(100));
-    assert!(!sandbox
-        .calls()
-        .iter()
-        .any(|a| a.iter().any(|s| s == "create")));
+    assert!(!sandbox.calls().iter().any(|a| is_create(a)));
     term.press_until(ENTER, shows("Open workspace"));
     term.press("2");
     assert_eq!(term.exit_status(), 0, "{}", term.output_text());
-    assert_eq!(
-        sandbox
-            .calls()
-            .iter()
-            .filter(|a| a.iter().any(|s| s == "create"))
-            .count(),
-        1
-    );
+    assert_eq!(sandbox.calls().iter().filter(|a| is_create(a)).count(), 1);
     let output = term.output_text();
     assert!(
         !output.contains("^[[")
@@ -1050,8 +1033,8 @@ fn test_gpu_picker_measures_vast_and_tpu_rows_in_the_same_four_columns() {
     let sandbox = Sandbox::new();
     sandbox.gcp_lifecycle();
     sandbox.stub(
-        "vastai",
-        &common::FAKE_CLI
+        "vast-api",
+        &common::VAST_API
             .replace("offer 100 \"RTX 4090\" 0.3", "offer 100 \"H100 NVL\" 0.441")
             .replace("offer 101 \"Tesla T4\" 0.4", "offer 101 \"Titan V\" 2.0"),
     );
@@ -1142,9 +1125,9 @@ fn test_tpu_size_and_capacity_prices_numbers_and_enter_in_real_terminal() {
     for size_key in [ENTER, "2"] {
         let sandbox = Sandbox::new();
         sandbox.gcp_lifecycle();
-        let curl = std::fs::read_to_string(sandbox.bin.join("curl")).unwrap();
+        let curl = std::fs::read_to_string(sandbox.bin.join("curl-google")).unwrap();
         sandbox.stub(
-            "curl",
+            "curl-google",
             &curl.replace(
                 r#"{"type":"v6e-1"}"#,
                 r#"{"type":"v6e-1"},{"type":"v6e-4"}"#,
@@ -1209,9 +1192,9 @@ fn test_tpu_capacity_keeps_moving_while_prices_load_then_redraws_without_keys() 
     sandbox.gcp_lifecycle();
     let hold = sandbox.root.join("hold-prices");
     std::fs::write(&hold, "").unwrap();
-    let curl = std::fs::read_to_string(sandbox.bin.join("curl")).unwrap();
+    let curl = std::fs::read_to_string(sandbox.bin.join("curl-google")).unwrap();
     sandbox.stub(
-        "curl",
+        "curl-google",
         &curl.replace(
             "    status=200",
             "    while [ -f \"$root/hold-prices\" ]; do sleep 0.05; done\n    status=200",
@@ -1852,7 +1835,7 @@ fn test_local_directory_choice_dry_run_reports_the_upload_in_terminal() {
         assert!(
             identity_read(&call)
                 || call[1..3] == ["repo", "list"]
-                || call[1..3] == ["search", "offers"],
+                || call[..3] == ["vast", "POST", "/api/v0/bundles/"],
             "{call:?}"
         );
     }
@@ -1861,15 +1844,12 @@ fn test_local_directory_choice_dry_run_reports_the_upload_in_terminal() {
 #[test]
 fn test_gone_offer_shows_the_error_in_the_offer_list_and_a_second_pick_launches() {
     let sandbox = Sandbox::new();
-    let gone = r#"{"error": true, "status_code": 404, "msg": "error 404/3603: no_such_ask Instance type by id 56377751 is not available."}"#;
+    let gone = r#"{"success": false, "error": "no_such_ask", "msg": "Instance type by id 56377751 is not available."}"#;
     let created = r#"{"success":true,"new_contract":123,"instance_api_key":"private-test-key"}"#;
     let attempts = sandbox.root.join("creates");
-    sandbox.stub("vastai", &common::FAKE_CLI.replace(
-        "case \"$tool $1 $2\" in",
-        &format!(
-            "case \"$tool $1 $2\" in\n    \"vastai create instance\")\n        if [ -e '{marker}' ]; then echo '{created}'; else touch '{marker}'; echo '{gone}' >&2; fi ;;",
-            marker = attempts.display(),
-        ),
+    sandbox.vast_api(&format!(
+        "\"PUT /api/v0/asks/\"*)\n        if [ -e '{marker}' ]; then echo '{created}'; else touch '{marker}'; echo '{gone}'; exit 104; fi ;;",
+        marker = attempts.display(),
     ));
     let mut term = Terminal::start(
         &sandbox,
@@ -1890,9 +1870,10 @@ fn test_gone_offer_shows_the_error_in_the_offer_list_and_a_second_pick_launches(
         with_footer(shows("Type 'yes' to confirm:"), "← back"),
     );
     term.press("yes");
-    let notice = "Vast has no capacity for this offer: error 404/3603: no_such_ask Instance type by id 56377751 is not available.";
+    let notice =
+        "Vast has no capacity for this offer: Instance type by id 56377751 is not available.";
     term.press_until(ENTER, |t| {
-        on("Offer: RTX 4090")(t) && shows("id=100")(t) && shows("no_such_ask")(t)
+        on("Offer: RTX 4090")(t) && shows("id=100")(t) && shows("no capacity")(t)
     });
     let after_failure = term.lines();
     println!(
@@ -1916,10 +1897,6 @@ fn test_gone_offer_shows_the_error_in_the_offer_list_and_a_second_pick_launches(
     println!("--- After the second pick ---\n{}", term.lines().join("\n"));
     term.press("2");
     assert_eq!(term.exit_status(), 0, "{}", term.output_text());
-    let creates = sandbox
-        .calls()
-        .iter()
-        .filter(|a| a.iter().any(|s| s == "create"))
-        .count();
+    let creates = sandbox.calls().iter().filter(|a| is_create(a)).count();
     assert_eq!(creates, 2);
 }

@@ -2,7 +2,7 @@
 use crate::cli::RunFlags;
 use crate::process::{Cmd, Input};
 use crate::pyjson::{self, Value};
-use crate::testing::{self, FakeClock, FakeRunner, TestEnv};
+use crate::testing::{self, strs, FakeClock, FakeRunner, TestEnv};
 use std::sync::{Arc, Mutex};
 
 fn flags(extra: &[&str]) -> RunFlags {
@@ -71,40 +71,36 @@ fn flow_with_statuses(
         );
         match cmd.program() {
             "git" => testing::status(128),
-            "vastai" => match cmd.argv[1..3]
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .as_slice()
-            {
-                ["search", "offers"] => testing::ok(
+            "curl" => match strs(&testing::words(cmd))[..] {
+                ["POST", "/api/v0/bundles/"] => testing::offers_reply(
                     r#"[{"id":100,"gpu_name":"RTX 4090","dph_total":0.3,"num_gpus":1,"reliability":0.99}]"#,
                 ),
-                ["create", "instance"] => {
-                    assert!(cmd.argv.iter().any(|s| s == "--cancel-unavail"));
-                    testing::ok(r#"{"success":true,"new_contract":123}"#)
+                ["PUT", "/api/v0/asks/100/"] => {
+                    let call = testing::vast_call(cmd).unwrap();
+                    assert_eq!(call.field("cancel_unavail"), &Value::Bool(true));
+                    testing::http(200, r#"{"success":true,"new_contract":123}"#)
                 }
-                ["show", "instances"] => {
+                ["GET", "/api/v1/instances/"] => {
                     if *destroyed.lock().unwrap() {
-                        testing::ok("[]")
+                        testing::instances_page("[]")
                     } else if matches!(end, End::WaitTimeout | End::WaitTimeoutCleanupFailure) {
-                        testing::ok(r#"[{"id":123,"actual_status":"loading"}]"#)
+                        testing::instances_page(r#"[{"id":123,"actual_status":"loading"}]"#)
                     } else if matches!(end, End::LaunchError) {
-                        testing::ok(
+                        testing::instances_page(
                             r#"[{"id":123,"actual_status":"loading","status_msg":"Error response from daemon: manifest for vastai/kvm:latest not found: manifest unknown: manifest unknown"}]"#,
                         )
                     } else {
-                        testing::ok(
+                        testing::instances_page(
                             r#"[{"id":123,"actual_status":"running","ssh_host":"fake","ssh_port":1234}]"#,
                         )
                     }
                 }
-                ["destroy", "instance"] => {
+                ["DELETE", "/api/v0/instances/123/"] => {
                     if matches!(end, End::CleanupFailure | End::WaitTimeoutCleanupFailure) {
-                        return testing::status(1);
+                        return testing::http(500, "");
                     }
                     *destroyed.lock().unwrap() = true;
-                    testing::ok("")
+                    testing::http(200, "{}")
                 }
                 _ => panic!("unexpected {:?}", cmd.argv),
             },
@@ -320,9 +316,9 @@ proptest::proptest! {
         proptest::prop_assert_eq!(result.get("destroyed"), Some(&Value::Bool(true)));
         proptest::prop_assert_eq!(result.get("phase"), Some(&Value::str(if expected == 0 { "done" } else { "job" })));
         let download = calls.iter().position(|c| c.program() == "ssh" && c.argv.last().unwrap().starts_with("tar -C ")).unwrap();
-        let destroy = calls.iter().position(|c| c.argv.starts_with(&["vastai".into(), "destroy".into()])).unwrap();
+        let destroy = calls.iter().position(|c| is_route(c, "DELETE /api/v0/instances/")).unwrap();
         proptest::prop_assert!(download < destroy);
-        proptest::prop_assert!(calls[destroy + 1..].iter().any(|c| c.argv.starts_with(&["vastai".into(), "show".into(), "instances".into()])));
+        proptest::prop_assert!(calls[destroy + 1..].iter().any(|c| is_route(c, "GET /api/v1/instances/")));
     }
 }
 
@@ -344,11 +340,7 @@ fn job_endings_always_download_then_verify_destroy() {
     ] {
         let (actual, _, _, calls) = flow(end);
         assert_eq!(actual, code);
-        assert!(calls.iter().any(|c| c.argv.starts_with(&[
-            "vastai".into(),
-            "show".into(),
-            "instances".into()
-        ])));
+        assert!(calls.iter().any(|c| is_route(c, "GET /api/v1/instances/")));
     }
 }
 
@@ -517,14 +509,18 @@ fn pre_start_failures_do_not_wait_for_a_supervisor() {
     }
 }
 
-/// The word after `flag` in the create request.
-fn create_arg<'a>(calls: &'a [Cmd], flag: &str) -> &'a str {
+/// Whether `cmd` is a Vast call whose route starts with `prefix`.
+fn is_route(cmd: &Cmd, prefix: &str) -> bool {
+    testing::vast_call(cmd).is_some_and(|call| call.route().starts_with(prefix))
+}
+
+/// The body field `key` of the create request.
+fn create_field(calls: &[Cmd], key: &str) -> Value {
     let create = calls
         .iter()
-        .find(|c| c.argv.starts_with(&["vastai".into(), "create".into()]))
+        .find(|c| is_route(c, "PUT /api/v0/asks/"))
         .expect("a create request");
-    let at = create.argv.iter().position(|w| w == flag).expect(flag);
-    &create.argv[at + 1]
+    testing::vast_call(create).unwrap().field(key).clone()
 }
 
 fn vm_flags(extra: &[&str]) -> RunFlags {
@@ -539,22 +535,28 @@ fn a_vm_run_rents_a_vm_offer_with_the_vm_image_and_disk_and_runs_the_same_job() 
     assert_eq!(code, 0);
     let search = calls
         .iter()
-        .find(|c| c.argv.starts_with(&["vastai".into(), "search".into()]))
+        .find(|c| is_route(c, "POST /api/v0/bundles/"))
         .unwrap();
-    assert!(search.argv[3].contains(" vms_enabled=true"), "{search:?}");
-    assert!(search.argv[3].contains(" disk_space>=130 "), "{search:?}");
+    let search = testing::vast_call(search).unwrap();
     assert_eq!(
-        create_arg(&calls, "--image"),
-        "docker.io/vastai/kvm:cuda-12.8.1-auto"
+        search.field("vms_enabled"),
+        &testing::json(r#"{"eq": true}"#)
     );
-    assert_eq!(create_arg(&calls, "--disk"), "130");
+    assert_eq!(
+        search.field("disk_space"),
+        &testing::json(r#"{"gte": "130"}"#)
+    );
+    assert_eq!(
+        create_field(&calls, "image"),
+        Value::str("docker.io/vastai/kvm:cuda-12.8.1-auto")
+    );
+    assert_eq!(create_field(&calls, "disk"), Value::Float(130.0));
     let deadline: jiff::Timestamp = "2026-11-07T14:00:00Z".parse().unwrap();
     assert_eq!(
-        create_arg(&calls, "--onstart-cmd"),
-        crate::vast::startup::run_script(deadline, crate::vast::Mode::Vm).unwrap()
+        create_field(&calls, "onstart"),
+        Value::Str(crate::vast::startup::run_script(deadline, crate::vast::Mode::Vm).unwrap())
     );
-    let create = calls.iter().find(|c| c.argv[1] == "create").unwrap();
-    assert!(!create.argv.iter().any(|w| w == "--env"), "{create:?}");
+    assert_eq!(create_field(&calls, "env"), Value::Dict(Default::default()));
     // The job's command finds the VM's profiler and CUDA compiler.
     let payload = calls
         .iter()
@@ -584,11 +586,14 @@ fn a_container_run_reports_its_mode_and_keeps_its_request() {
         Some(&Value::str("container"))
     );
     assert_eq!(
-        create_arg(&calls, "--image"),
-        "vastai/base-image:@vastai-automatic-tag"
+        create_field(&calls, "image"),
+        Value::str("vastai/base-image:@vastai-automatic-tag")
     );
-    assert_eq!(create_arg(&calls, "--disk"), "20");
-    assert_eq!(create_arg(&calls, "--env"), crate::config::CONTAINER_ENV);
+    assert_eq!(create_field(&calls, "disk"), Value::Float(20.0));
+    assert_eq!(
+        create_field(&calls, "env"),
+        Value::Dict(crate::config::container_env())
+    );
     let payload = calls
         .iter()
         .find_map(|c| match &c.stdin {
@@ -619,11 +624,9 @@ fn a_vm_that_never_answers_gets_the_vm_boot_wait_then_is_destroyed() {
         let r = result.get("result").unwrap();
         assert_eq!(r.get("destroyed"), Some(&Value::Bool(true)));
         assert!(matches!(r.get("billed_seconds"), Some(Value::Int(_))));
-        assert!(calls.iter().any(|c| c.argv.starts_with(&[
-            "vastai".into(),
-            "destroy".into(),
-            "instance".into()
-        ])));
+        assert!(calls
+            .iter()
+            .any(|c| is_route(c, "DELETE /api/v0/instances/")));
     }
 }
 
@@ -657,8 +660,8 @@ fn a_definite_launch_error_stops_the_wait_at_once_and_destroys_the_instance() {
         // One inventory read saw the error: no polling until the boot wait ends.
         let shows_before_destroy = calls
             .iter()
-            .take_while(|c| c.argv.get(1).map(String::as_str) != Some("destroy"))
-            .filter(|c| c.argv.get(1).map(String::as_str) == Some("show"))
+            .take_while(|c| !is_route(c, "DELETE /api/v0/instances/"))
+            .filter(|c| is_route(c, "GET /api/v1/instances/"))
             .count();
         assert_eq!(shows_before_destroy, 1);
         assert!(!calls.iter().any(|c| c.program() == "ssh"));

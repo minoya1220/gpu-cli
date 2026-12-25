@@ -31,15 +31,15 @@ struct Launch {
 /// A launch that creates instance 123 and answers the expiry SSH with `expiry`.
 fn launch(create: &'static str, expiry: &'static str) -> Launch {
     let created = Arc::new(Mutex::new(false));
-    let runner = FakeRunner::new(move |cmd| match strs(&cmd.argv)[..] {
-        ["vastai", "search", "offers", ..] => {
-            ok(r#"[{"id": 42, "gpu_name": "Tesla T4", "num_gpus": 1, "dph_total": 0.1}]"#)
+    let runner = FakeRunner::new(move |cmd| match strs(&words(cmd))[..] {
+        ["POST", "/api/v0/bundles/"] => {
+            offers_reply(r#"[{"id": 42, "gpu_name": "Tesla T4", "num_gpus": 1, "dph_total": 0.1}]"#)
         }
-        ["vastai", "create", "instance", ..] => {
+        ["PUT", path] if path.starts_with("/api/v0/asks/") => {
             *created.lock().unwrap() = true;
-            ok(create)
+            http(200, create)
         }
-        ["vastai", "show", "instances", "--raw"] => ok(
+        ["GET", "/api/v1/instances/"] => instances_page(
             r#"[{"id": 123, "actual_status": "running", "ssh_host": "ssh1.vast.ai", "ssh_port": 22}]"#,
         ),
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ..] => ok(expiry),
@@ -70,10 +70,7 @@ fn test_up_arms_after_creation() {
     let ctx = l.t.ctx().runner(&l.runner).clock(&l.clock).build();
     let now = l.clock.now().as_second();
     assert_eq!(main(&ctx, &ARGV[..11]), 0, "{}", err(&ctx));
-    assert_eq!(
-        calls_to(&l.runner, &["vastai", "create", "instance"]).len(),
-        1
-    );
+    assert_eq!(routed(&l.runner, "PUT /api/v0/asks/").len(), 1);
     let expiry = calls_to(
         &l.runner,
         &[
@@ -108,7 +105,7 @@ fn test_up_dry_run_does_not_arm() {
     let l = launch(CREATED, ARMED);
     let ctx = l.t.ctx().runner(&l.runner).clock(&l.clock).build();
     assert_eq!(main(&ctx, &ARGV), 0);
-    assert!(calls_to(&l.runner, &["vastai", "create"]).is_empty());
+    assert!(routed(&l.runner, "PUT /api/v0/asks/").is_empty());
     assert!(calls_to(&l.runner, &["ssh"]).is_empty());
     assert!(out(&ctx).contains("no timer installed"));
 }
@@ -119,8 +116,8 @@ fn test_up_arming_failure_leaves_instance_and_warns() {
     let ctx = l.t.ctx().runner(&l.runner).clock(&l.clock).build();
     assert_eq!(main(&ctx, &ARGV[..11]), 1);
     // No attempted rollback or lifecycle call.
-    assert_eq!(calls_to(&l.runner, &["vastai", "create"]).len(), 1);
-    assert!(calls_to(&l.runner, &["vastai", "destroy"]).is_empty());
+    assert_eq!(routed(&l.runner, "PUT /api/v0/asks/").len(), 1);
+    assert!(routed(&l.runner, "DELETE ").is_empty());
     let error = err(&ctx);
     assert!(error.contains("123 created but expiry NOT verified"));
     assert!(error.contains("billing continues"));

@@ -1,4 +1,4 @@
-//! Secret redaction for anything that echoes Vast CLI output.
+//! Secret redaction for anything that echoes Vast API replies.
 
 use std::sync::LazyLock;
 

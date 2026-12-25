@@ -106,11 +106,19 @@ pub(crate) fn vast(status: u16, error: &str, detail: &str, create: bool) -> Erro
         || error == "auth_error"
         || has(&["invalid api key", "invalid_api_key", "not authenticated"])
     {
-        return with_detail(
+        let reason = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(": {detail}")
+        };
+        return Error::status(
             ExitCode::AuthExpired,
-            "Vast authentication failed or expired",
-            "gpu setup --provider vast",
-        );
+            format!(
+                "Vast authentication failed or expired{reason}\n{}",
+                crate::vast::api::KEY_REMEDY
+            ),
+        )
+        .next_line("gpu setup --provider vast");
     }
     // 410 is the `cancel_unavail` refusal; 404 on a create is a missing offer.
     if error == "no_such_ask" || status == 410 || (create && status == 404) {

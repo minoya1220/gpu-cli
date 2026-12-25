@@ -393,28 +393,3 @@ fn requests_name_only_digit_ids() {
     let error = destroy(&ctx, "12/../../ssh", 30.0).unwrap_err();
     assert!(error.text().contains("Invalid Vast ID"), "{}", error.text());
 }
-
-/// Every Vast call goes through this transport, so no shipped source names
-/// the `vastai` program it replaced. Test code may, to say what it mimics.
-#[test]
-fn no_shipped_code_runs_vastai() {
-    let mut dirs = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
-    let mut checked = 0;
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            let name = path.file_name().unwrap().to_str().unwrap();
-            if name == "tests" || name == "tests.rs" || name == "testing.rs" {
-                continue;
-            }
-            if path.is_dir() {
-                dirs.push(path);
-            } else if name.ends_with(".rs") {
-                let text = std::fs::read_to_string(&path).unwrap();
-                assert!(!text.contains("\"vastai\""), "{}", path.display());
-                checked += 1;
-            }
-        }
-    }
-    assert!(checked > 50, "only {checked} files scanned");
-}

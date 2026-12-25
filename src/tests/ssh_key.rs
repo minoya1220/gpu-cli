@@ -438,8 +438,45 @@ fn vast_setup_reports_a_wrong_api_key_as_failed_authentication() {
         ExitCode::AuthExpired as i32
     );
     let error = crate::testing::err(&ctx);
-    assert!(error.contains("authentication failed"), "{error}");
+    assert!(
+        error.contains("authentication failed or expired: Invalid user key"),
+        "{error}"
+    );
+    assert!(error.contains("Set VAST_API_KEY"), "{error}");
+    assert!(error.contains("~/.config/vastai/vast_api_key"), "{error}");
     assert!(!error.contains("not found"), "{error}");
+}
+
+#[test]
+fn vast_setup_reports_other_failures_as_themselves() {
+    use crate::process::{Output, RunError};
+    let timed_out = Output {
+        code: 28,
+        ..Output::ok("")
+    };
+    for (reply, code, text) in [
+        (Ok(timed_out), 1, "did not answer in time"),
+        (
+            crate::testing::http(403, r#"{"error":"forbidden","msg":"no access"}"#),
+            1,
+            "Vast refused the request (HTTP 403): no access",
+        ),
+        (Err(RunError::NotFound), 12, "Install curl"),
+        (Err(RunError::Os("pipe broke".into())), 1, "pipe broke"),
+    ] {
+        let t = TestEnv::new();
+        rsa_config(&t, true);
+        let runner = crate::testing::FakeRunner::new(move |_| reply.clone());
+        let ctx = t.ctx().runner(&runner).build();
+        assert_eq!(
+            crate::testing::main(&ctx, &["setup", "--provider", "vast"]),
+            code,
+            "{text}"
+        );
+        let error = crate::testing::err(&ctx);
+        assert!(error.contains(text), "{error}");
+        assert!(!error.contains("VAST_API_KEY"), "{error}");
+    }
 }
 
 #[test]

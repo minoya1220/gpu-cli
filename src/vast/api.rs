@@ -54,12 +54,13 @@ pub(crate) fn api_key(env: &Env) -> Result<Option<String>> {
     Ok(Some(key))
 }
 
+/// How to give gpu a working key, in the order `api_key` looks.
+pub(crate) const KEY_REMEDY: &str =
+    "Set VAST_API_KEY, which wins when set, or save the key in ~/.config/vastai/vast_api_key";
+
 fn not_set_up(summary: &str) -> Error {
-    Error::status(
-        ExitCode::NotSetup,
-        format!("{summary}. Set VAST_API_KEY or save the key in ~/.config/vastai/vast_api_key"),
-    )
-    .next("gpu setup --provider vast")
+    Error::status(ExitCode::NotSetup, format!("{summary}. {KEY_REMEDY}"))
+        .next("gpu setup --provider vast")
 }
 
 /// One request gpu makes of Vast. Instance and offer IDs are digits, so a

@@ -136,15 +136,7 @@ pub fn run(ctx: &Ctx, cfg: &Dict, flags: &SetupFlags) -> Result<()> {
     if provider == Provider::Vast {
         let key = crate::ssh_key::SshKey::from_config(cfg, &ctx.env)?;
         key.check()?;
-        let registered = crate::vast::api::ssh_keys(ctx).map_err(|error| match error {
-            // An unreadable reply or an outage says nothing about the key.
-            Error::Status(_, _) | Error::ProviderUnavailable(_) => error,
-            _ => Error::status(
-                crate::error::ExitCode::NotSetup,
-                "Set up Vast.ai authentication: set VAST_API_KEY or save the key in ~/.config/vastai/vast_api_key",
-            )
-            .next("gpu setup --provider vast"),
-        })?;
+        let registered = crate::vast::api::ssh_keys(ctx)?;
         // Vast puts the account's keys on every instance, so the one ssh
         // will offer must be among them. The default key may be absent when
         // ssh uses an agent; then only the account read is checked.

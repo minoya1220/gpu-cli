@@ -393,3 +393,104 @@ fn requests_name_only_digit_ids() {
     let error = destroy(&ctx, "12/../../ssh", 30.0).unwrap_err();
     assert!(error.text().contains("Invalid Vast ID"), "{}", error.text());
 }
+
+/// Vast's live 429 body, with `retry_after` as given.
+fn too_many(retry_after: &str) -> std::result::Result<crate::process::Output, RunError> {
+    http(
+        429,
+        &format!(
+            r#"{{"error":"HTTPTooManyRequests","msg":"API requests too frequent",{retry_after}"limit":10.0,"remaining":0}}"#
+        ),
+    )
+}
+
+#[test]
+fn a_rate_limited_call_waits_as_long_as_vast_asks_and_then_succeeds() {
+    for (retry_after, waited) in [
+        (r#""retry_after":3,"#, 3.0),
+        (r#""retry_after":7.5,"#, 7.5),
+        // Missing or absurd.
+        ("", 3.0),
+        (r#""retry_after":null,"#, 3.0),
+        (r#""retry_after":"soon","#, 3.0),
+        (r#""retry_after":0,"#, 3.0),
+        (r#""retry_after":-5,"#, 3.0),
+        (r#""retry_after":1e12,"#, 3.0),
+        (r#""retry_after":NaN,"#, 3.0),
+    ] {
+        for create in [false, true] {
+            let env = TestEnv::new();
+            let clock = FakeClock::now_real();
+            let refused = std::sync::atomic::AtomicBool::new(false);
+            let runner = FakeRunner::new(move |_| {
+                if refused.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    http(200, r#"{"success": true}"#)
+                } else {
+                    too_many(retry_after)
+                }
+            });
+            let ctx = env.ctx().runner(&runner).clock(&clock).build();
+            if create {
+                crate::vast::api::create(&ctx, "7", &Dict::new()).unwrap();
+            } else {
+                stop(&ctx, "12", 30.0).unwrap();
+            }
+            assert_eq!(clock.elapsed(), waited, "{retry_after} {create}");
+            assert_eq!(runner.calls().len(), 2);
+        }
+    }
+}
+
+#[test]
+fn rate_limit_waits_are_bounded_by_attempts_and_the_deadline() {
+    // (retry_after, create, deadline of the other calls, requests, waited)
+    for (seconds, create, deadline, requests, waited) in [
+        (3, false, 30.0, 3, 6.0),
+        (3, true, 0.0, 3, 6.0),
+        // The second wait would pass the deadline.
+        (3, false, 5.0, 2, 3.0),
+        // The first one would, or would leave no time for a request.
+        (3, false, 2.0, 1, 0.0),
+        (3, false, 3.5, 1, 0.0),
+        (45, false, 30.0, 1, 0.0),
+        // A create keeps at least half its 120 s for the request itself.
+        (40, true, 0.0, 2, 40.0),
+        (61, true, 0.0, 1, 0.0),
+    ] {
+        let env = TestEnv::new();
+        let clock = FakeClock::now_real();
+        let runner = FakeRunner::new(move |_| too_many(&format!(r#""retry_after":{seconds},"#)));
+        let ctx = env.ctx().runner(&runner).clock(&clock).build();
+        let error = if create {
+            crate::vast::api::create(&ctx, "7", &Dict::new()).unwrap_err()
+        } else {
+            stop(&ctx, "12", deadline).unwrap_err()
+        };
+        let case = format!("{seconds} {create} {deadline}");
+        assert!(error.is_throttled(), "{case}: {}", error.text());
+        assert_eq!(error.is_rejection(), create, "{case}");
+        assert_eq!(runner.calls().len(), requests, "{case}");
+        assert_eq!(clock.elapsed(), waited, "{case}");
+    }
+}
+
+/// Ctrl-C while a create waits out a rate limit must not rent afterwards; a
+/// cleanup's destroy must still go through.
+#[test]
+fn an_interrupt_during_a_rate_limit_wait_ends_a_create_but_not_a_destroy() {
+    let env = TestEnv::new();
+    for (create, requests) in [(true, 1), (false, 3)] {
+        let runner = FakeRunner::new(|_| too_many(r#""retry_after":3,"#));
+        let ctx = ctx_with(&env, &runner);
+        ctx.begin_run();
+        ctx.interrupt();
+        let error = if create {
+            crate::vast::api::create(&ctx, "7", &Dict::new()).unwrap_err()
+        } else {
+            destroy(&ctx, "12", 30.0).unwrap_err()
+        };
+        assert!(error.is_throttled(), "{}", error.text());
+        assert_eq!(error.is_rejection(), create);
+        assert_eq!(runner.calls().len(), requests);
+    }
+}

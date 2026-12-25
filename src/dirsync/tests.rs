@@ -11,7 +11,7 @@ use std::sync::Arc;
 use super::engine::{self, PullOptions};
 use super::store::{self, Entry, Link};
 use super::transport::{Listing, RemoteFile};
-use crate::ctx::Ctx;
+use crate::ctx::{Clock, Ctx};
 use crate::picker::testing::{DOWN, RIGHT};
 use crate::process::{Cmd, Input, Output, RunError};
 use crate::testing::*;
@@ -1728,31 +1728,44 @@ fn down_does_not_wait_forever_for_a_syncer_in_the_middle_of_a_pull() {
     assert!(clock.elapsed() >= 120.0);
 }
 
+/// A clock on which the other process finishes during the first wait: the
+/// lock it holds is dropped before time moves, whatever the scheduler does.
+struct ReleasesOnSleep {
+    clock: Arc<FakeClock>,
+    held: Mutex<Option<store::Lock>>,
+}
+
+impl Clock for ReleasesOnSleep {
+    fn monotonic(&self) -> f64 {
+        self.clock.monotonic()
+    }
+
+    fn sleep(&self, seconds: f64) {
+        self.held.lock().unwrap().take();
+        self.clock.sleep(seconds);
+    }
+
+    fn now(&self) -> jiff::Timestamp {
+        self.clock.now()
+    }
+}
+
 #[test]
 fn a_manual_pull_waits_for_the_syncer_to_finish_its_pull() {
     let w = Twin::new();
     w.put("a.py", "a\n");
-    let ctx = w.ctx();
+    let mut ctx = w.ctx();
     let link = w.link(&ctx);
     w.remote_put("a.py", "newer\n");
-    let busy = Arc::new(Mutex::new(Some(
-        store::lock(&w.t.env(), &link).unwrap().unwrap(),
-    )));
-    // The other pull finishes after a few waits.
-    let release = busy.clone();
     let clock = FakeClock::now_real();
-    let waited = clock.clone();
-    let fake = w.instance.clone();
-    let runner = FakeRunner::new(move |cmd| fake.answer(cmd));
-    let ctx = w.t.ctx().runner(&runner).clock(&clock).build();
-    std::thread::spawn(move || {
-        while waited.elapsed() < 1.0 {
-            std::thread::yield_now();
-        }
-        release.lock().unwrap().take();
+    let held = store::lock(&w.t.env(), &link).unwrap().unwrap();
+    ctx.clock = Arc::new(ReleasesOnSleep {
+        clock: clock.clone(),
+        held: Mutex::new(Some(held)),
     });
     let remote = super::Remote::new(&ctx, "vast-7");
     super::pull_once(&ctx, &remote, &link, &options(), None).unwrap();
+    assert!(clock.elapsed() > 0.0, "the pull never waited");
     assert_eq!(w.local("a.py"), "newer\n");
 }
 

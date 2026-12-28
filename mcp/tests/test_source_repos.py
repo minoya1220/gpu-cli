@@ -45,7 +45,7 @@ def test_sec4_no_allowlist_keeps_todays_behavior_and_warns_when_shared(tmp_path,
 def test_sec4_allowlist_must_be_a_list_of_patterns(tmp_path, fake_gpu, value):
     raw = {
         "public_url": "https://gpu.example.ts.net", "allowed_github_ids": [1],
-        "caps": {"max_price_per_hour": 1.0, "max_expire": "4h", "daily_spend_per_caller": 5.0},
+        "caps": {"max_job_spend": 2.0, "max_expire": "4h", "daily_spend_per_caller": 5.0},
     }
     raw["allowed_source_repos"] = value
     with pytest.raises(ConfigError, match="allowed_source_repos"):

@@ -214,15 +214,12 @@ class GpuTools:
         filters = _filters(gpu_name, num_gpus, price, disk, min_gpu_ram, mode, min_gpu_power, max_gpu_power)
         count = _int(limit, "limit", 1, OFFERS_MAX)
         # The same search run_job's gpu job start --yes picks from, apart from
-        # the price limit, so an offer run_job_accepts passes its --offer check
+        # the price limit, so an offer within the caps passes its --offer check
         # with these filters.
         res = await self._gpu(["offers", "--provider=vast", *filters, "--sort=price", f"--limit={count}"])
         spent = self._spent(caller)
         if res.ok:
-            unrounded = self.ledger.spent(caller)
             offers = [_offer_view(o, seconds) for o in res.result.get("offers", []) if isinstance(o, dict)]
-            for view in offers:
-                view["run_job_accepts"] = self._accepts(view["price_per_hour"], seconds, unrounded)
             matched, note = res.result.get("matched"), None
         elif res.code in (NO_CAPACITY, OVER_MAX_PRICE):
             offers, matched, note = [], 0, res.error
@@ -231,11 +228,12 @@ class GpuTools:
         return {
             "offers": offers,
             "matched": matched,
-            "note": note or ("Cheapest first. Pass the offer_id of an offer with run_job_accepts true to "
-                             "run_job as offer, with the same gpu, num_gpus, expire, disk, min_gpu_ram, "
-                             "min_gpu_power, max_gpu_power and mode; offers change quickly. Offers with "
-                             "run_job_accepts false are listed, but run_job here refuses to rent them for "
-                             "this expire under server_caps and daily_remaining."),
+            "note": note or ("Cheapest first. Pass an offer_id to run_job as offer, with the same gpu, "
+                             "num_gpus, expire, disk, min_gpu_ram, min_gpu_power, max_gpu_power and mode; "
+                             "leave max_price out, or keep it within the caps. Offers change quickly. "
+                             "Listed offers are not limited by the server caps: run_job refuses one whose "
+                             "estimated_spend for this expire is over server_caps.max_job_spend or "
+                             "daily_remaining, or whose expire is over server_caps.max_expire_seconds."),
             "expire_seconds": seconds,
             "max_price_per_hour": price,
             "server_caps": self._cap_view(),
@@ -252,7 +250,6 @@ class GpuTools:
     def _cap_view(self) -> dict[str, Any]:
         caps = self.config.caps
         return {
-            "max_price_per_hour": caps.max_price_per_hour,
             "max_job_spend": caps.max_job_spend,
             "max_expire_seconds": caps.max_expire_seconds,
             "daily_spend_per_caller": caps.daily_spend_per_caller,
@@ -265,9 +262,6 @@ class GpuTools:
         if max_price is not None:
             if isinstance(max_price, bool) or not isinstance(max_price, (int, float)) or not max_price > 0:
                 raise refuse("max_price must be a positive number of USD per hour.")
-            if caps.max_price_per_hour is not None and max_price > caps.max_price_per_hour:
-                raise refuse(f"Refused: max_price ${max_price}/hr is over the server cap of "
-                             f"${caps.max_price_per_hour}/hr.")
         seconds = _duration(expire)
         if seconds > caps.max_expire_seconds:
             raise refuse(f"Refused: expire {expire} is over the server cap of "
@@ -277,34 +271,22 @@ class GpuTools:
         ceiling = self._ceiling(seconds)
         if max_price is None:
             return ceiling, seconds
-        # Only max_job_spend can still be under max_price here.
         if max_price > ceiling:
             cost = min(max_price, sys.float_info.max) * (seconds / 3600)
             raise refuse(f"Refused: ${min(max_price, sys.float_info.max):.2f}/hr for {expire} could cost "
                          f"${cost:.2f}, over the server cap of ${caps.max_job_spend:.2f} per job. "
-                         "Shorten expire or pick a cheaper GPU.")
+                         "Lower max_price or shorten expire.")
         return float(max_price), seconds
 
     def _ceiling(self, seconds: int) -> float:
-        """The dearest hourly price the caps allow for a lifetime of `seconds`."""
-        caps = self.config.caps
-        ceiling = math.inf if caps.max_price_per_hour is None else caps.max_price_per_hour
-        if caps.max_job_spend is not None:
-            rate = min(ceiling, caps.max_job_spend * 3600 / seconds, sys.float_info.max)
-            # Step down past float rounding, so the reservation's own
-            # rate * seconds / 3600 never exceeds the cap.
-            while rate * seconds / 3600 > caps.max_job_spend:
-                rate = math.nextafter(rate, 0)
-            ceiling = rate
-        return ceiling
-
-    def _accepts(self, price: Any, seconds: int, spent: float) -> bool:
-        """Whether run_job would rent an offer at `price` for `seconds`: within
-        its lifetime bounds, its price caps and what is left of the daily cap."""
-        caps = self.config.caps
-        return (_price(price) and MIN_EXPIRE < seconds <= caps.max_expire_seconds
-                and 0 < price <= self._ceiling(seconds)
-                and spent + price * seconds / 3600 <= caps.daily_spend_per_caller + 1e-9)
+        """The dearest hourly price max_job_spend allows for a lifetime of `seconds`."""
+        cap = self.config.caps.max_job_spend
+        rate = min(cap * 3600 / seconds, sys.float_info.max)
+        # Step down past float rounding, so the reservation's own
+        # rate * seconds / 3600 never exceeds the cap.
+        while rate * seconds / 3600 > cap:
+            rate = math.nextafter(rate, 0)
+        return rate
 
     # run_job ---------------------------------------------------------------
 
@@ -360,9 +342,8 @@ class GpuTools:
         # gpu's refusal of a dearer offer does not say when the job's total set
         # the limit.
         over = ""
-        job_cap, hourly = self.config.caps.max_job_spend, self.config.caps.max_price_per_hour
-        if max_price is None and job_cap is not None and (hourly is None or price < hourly):
-            over = (f" The server cap of ${job_cap:.2f} per job allows at most ${price:.4f}/hr for "
+        if max_price is None:
+            over = (f" The server cap of ${self.config.caps.max_job_spend:.2f} per job allows at most ${price:.4f}/hr for "
                     f"{expire}. Shorten expire or pick a cheaper GPU.")
         rate = await self._rental_price(
             _filters(gpu_name, num_gpus, price, disk, min_gpu_ram, mode, *power), price, offer_id, over)

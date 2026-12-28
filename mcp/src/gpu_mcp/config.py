@@ -45,13 +45,11 @@ def parse_duration(text: str) -> int:
 
 @dataclass(frozen=True)
 class Caps:
-    """At least one of max_job_spend (the most one job may cost: its hourly price
-    times its lifetime) and max_price_per_hour is set."""
+    """max_job_spend is the most one job may cost: its hourly price times its lifetime."""
 
-    max_price_per_hour: float | None
+    max_job_spend: float
     max_expire_seconds: int
     daily_spend_per_caller: float
-    max_job_spend: float | None = None
 
 
 @dataclass(frozen=True)
@@ -205,18 +203,17 @@ def from_dict(raw: dict, env: dict[str, str]) -> Config:
     if not users and not ids:
         raise ConfigError("List at least one GitHub user ID under allowed_github_ids.")
     caps_raw = raw.get("caps", {})
+    if "max_price_per_hour" in caps_raw:
+        raise ConfigError("caps.max_price_per_hour was replaced by caps.max_job_spend, the most one job may "
+                          "cost in USD (hourly price times expire). Remove it and set caps.max_job_spend.")
     try:
         max_expire = parse_duration(caps_raw.get("max_expire", ""))
     except ValueError as exc:
         raise ConfigError(f"caps.max_expire: {exc}") from None
-    price_caps = {key: None if caps_raw.get(key) is None else _number(caps_raw, key)
-                  for key in ("max_job_spend", "max_price_per_hour")}
-    if all(value is None for value in price_caps.values()):
-        raise ConfigError("Set caps.max_job_spend or caps.max_price_per_hour (or both).")
     caps = Caps(
+        max_job_spend=_number(caps_raw, "max_job_spend"),
         max_expire_seconds=max_expire,
         daily_spend_per_caller=_number(caps_raw, "daily_spend_per_caller"),
-        **price_caps,
     )
     limits_raw = raw.get("limits", {})
     defaults = Limits()

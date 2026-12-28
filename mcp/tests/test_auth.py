@@ -325,9 +325,21 @@ def test_startup_prints_the_username_warning(tmp_path, fake_gpu, monkeypatch, ca
 
     path = tmp_path / "config.toml"
     path.write_text('public_url = "https://gpu.example.ts.net"\nallowed_github_users = ["Owner"]\n'
-                    '[caps]\nmax_price_per_hour = 1.0\nmax_expire = "4h"\ndaily_spend_per_caller = 5\n')
+                    '[caps]\nmax_job_spend = 2.0\nmax_expire = "4h"\ndaily_spend_per_caller = 5\n')
     assert main(["--config", str(path), "--check"]) == 0
     assert "warning: allowed_github_users" in capsys.readouterr().err
     path.write_text(path.read_text().replace('allowed_github_users = ["Owner"]', "allowed_github_ids = [1001]"))
     assert main(["--config", str(path), "--check"]) == 0
     assert "warning" not in capsys.readouterr().err
+
+
+def test_startup_refuses_the_replaced_hourly_cap(tmp_path, fake_gpu, capsys):
+    from gpu_mcp.__main__ import main
+
+    path = tmp_path / "config.toml"
+    for job_cap in ("", "max_job_spend = 2.0\n"):
+        path.write_text('public_url = "https://gpu.example.ts.net"\nallowed_github_ids = [1001]\n'
+                        f'[caps]\n{job_cap}max_price_per_hour = 1.0\nmax_expire = "4h"\n'
+                        'daily_spend_per_caller = 5\n')
+        assert main(["--config", str(path), "--check"]) == 2
+        assert "max_price_per_hour was replaced by caps.max_job_spend" in capsys.readouterr().err

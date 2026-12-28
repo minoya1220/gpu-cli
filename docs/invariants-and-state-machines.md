@@ -523,7 +523,7 @@ Before the fix: **broken.** `_number` (`mcp/src/gpu_mcp/config.py:118`) rejects
 TOML) loads. `Ledger.reserve` then compares `used + usd > nan + 1e-9`, which
 is always false (`mcp/src/gpu_mcp/ledger.py:64`). `inf` also loads; whether
 that should mean "no cap" is a choice the code does not make on purpose.
-`max_price_per_hour` goes through the same check.
+The per-job cap, now `max_job_spend`, goes through the same check.
 
 Counterexample: `test_a_daily_cap_that_is_not_a_number_is_refused` (xfail:
 config loads), and `test_a_nan_cap_lets_any_reservation_through` (passes:

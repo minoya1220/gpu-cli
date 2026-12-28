@@ -7,6 +7,7 @@ import time
 import pytest
 from conftest import audit_lines, job, make_config
 from gpu_mcp import gpu
+from gpu_mcp.config import ConfigError
 from gpu_mcp.audit import Audit
 from gpu_mcp.tools import GpuTools, ToolError
 
@@ -116,18 +117,20 @@ def test_run_job_refusals_start_nothing(tools, fake_gpu, config, change, message
 
 def test_daily_cap_counts_earlier_jobs(tools, fake_gpu, config):
     started(fake_gpu, rate=1.0)
-    call(tools, "run_job", **{**RUN, "expire": "4h"})
+    call(tools, "run_job", **RUN)
+    call(tools, "run_job", **RUN)
     assert tools.ledger.spent("owner") == pytest.approx(4.0)
     with pytest.raises(ToolError, match=r"daily spend cap for owner is \$5.00; \$4.00"):
-        call(tools, "run_job", **{**RUN, "expire": "2h"})
-    assert len(starts(fake_gpu)) == 1
+        call(tools, "run_job", **RUN)
+    assert len(starts(fake_gpu)) == 2
     # A cheaper job that fits under the remaining budget is fine.
     call(tools, "run_job", **{**RUN, "expire": "30m", "max_price": 1.0})
-    assert audit_lines(config)[1]["status"] == "refused"
+    assert audit_lines(config)[2]["status"] == "refused"
 
 
 def test_daily_cap_is_per_caller(tmp_path, fake_gpu):
-    config = make_config(tmp_path, fake_gpu, allowed_github_users=["owner", "friend"])
+    config = make_config(tmp_path, fake_gpu, allowed_github_users=["owner", "friend"],
+                         caps={"max_job_spend": 4.0})
     tools = GpuTools(config, Audit(config.data_dir / "audit.jsonl"))
     started(fake_gpu, rate=1.0)
     call(tools, "run_job", **{**RUN, "expire": "4h"})
@@ -564,9 +567,67 @@ def test_search_offers_default_and_capped_count(tools, fake_gpu):
     for bad in (0, 26, True, "5"):
         with pytest.raises(ToolError, match="limit"):
             call(tools, "search_offers", gpu_name="RTX 4090", limit=bad)
-    with pytest.raises(ToolError, match="over the server cap"):
-        call(tools, "search_offers", gpu_name="RTX 4090", max_price=1.5)
     assert len(fake_gpu.calls()) == 1
+
+
+def test_search_offers_has_no_price_limit_unless_given_one(tools, fake_gpu):
+    fake_gpu.offers(0.35, 1.0, 2.5)
+    result = call(tools, "search_offers", gpu_name="H100 SXM")
+    assert not any(a.startswith("--max-price") for a in fake_gpu.calls()[-1]["argv"])
+    assert result["max_price_per_hour"] is None
+    assert [o["price_per_hour"] for o in result["offers"]] == [0.35, 1.0, 2.5]
+    assert result["server_caps"] == {"max_job_spend": 2.0, "max_expire_seconds": 14400,
+                                     "daily_spend_per_caller": 5.0}
+
+
+def test_search_offers_passes_a_max_price_over_the_cap_as_given(tools, fake_gpu):
+    fake_gpu.offers(8.0)
+    result = call(tools, "search_offers", gpu_name="H100 SXM", max_price=10)
+    assert "--max-price=10.0" in fake_gpu.calls()[-1]["argv"]
+    assert result["max_price_per_hour"] == 10.0
+    assert result["offers"][0]["estimated_spend"] == 8.0
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, "2", float("nan"), float("inf"), 10**400])
+def test_search_offers_refuses_a_max_price_that_is_not_a_positive_number(tools, fake_gpu, bad):
+    with pytest.raises(ToolError, match="max_price must be a positive number"):
+        call(tools, "search_offers", gpu_name="RTX 4090", max_price=bad)
+    assert fake_gpu.calls() == []
+
+
+@pytest.mark.parametrize("expire, seconds", [("5m", 300), ("10m", 600), ("7d", 604800)])
+def test_search_offers_estimates_any_positive_lifetime(tools, fake_gpu, expire, seconds):
+    fake_gpu.offers(0.6)
+    result = call(tools, "search_offers", gpu_name="RTX 4090", expire=expire)
+    assert result["expire_seconds"] == seconds
+    assert result["offers"][0]["estimated_spend"] == round(0.6 * seconds / 3600, 4)
+
+
+@pytest.mark.parametrize("expire", ["0m", "soon", ""])
+def test_search_offers_refuses_an_invalid_lifetime(tools, fake_gpu, expire):
+    with pytest.raises(ToolError, match="expire"):
+        call(tools, "search_offers", gpu_name="RTX 4090", expire=expire)
+    assert fake_gpu.calls() == []
+
+
+def test_run_job_refuses_an_offer_search_offers_listed_over_the_cap(tools, fake_gpu):
+    started(fake_gpu)
+    fake_gpu.offers(2.5, ids=[987])
+    [found] = call(tools, "search_offers", gpu_name="RTX 4090")["offers"]
+    assert found["offer_id"] == 987
+    with pytest.raises(ToolError, match="over the server cap"):
+        call(tools, "run_job", **RUN, offer=987, max_price=found["price_per_hour"])
+    with pytest.raises(ToolError, match="over the server cap"):
+        call(tools, "run_job", **RUN, max_price=found["price_per_hour"])
+    assert len(fake_gpu.calls()) == 1
+    # Without max_price, run_job's own search is limited to the cap, where gpu
+    # reports the offer as over it.
+    fake_gpu.reply("offers", {}, code=11, error="Offers exceed --max-price")
+    with pytest.raises(ToolError, match="exceed --max-price"):
+        call(tools, "run_job", **RUN, offer=987)
+    assert "--max-price=1.0" in fake_gpu.calls()[-1]["argv"]
+    assert starts(fake_gpu) == []
+    assert tools.ledger.spent("owner") == 0
 
 
 def test_search_offers_with_no_match_is_an_empty_list(tools, fake_gpu):
@@ -827,7 +888,7 @@ def test_run_job_and_search_offers_pass_vm_mode_through(tools, fake_gpu):
     assert result["mode"] == "vm"
     search, priced, start = fake_gpu.calls()
     assert search["argv"] == ["--json", "offers", "--provider=vast", "--gpu=RTX 4090", "--num-gpus=1",
-                              "--max-price=1.0", "--mode=vm", "--sort=price", "--limit=1"]
+                              "--mode=vm", "--sort=price", "--limit=1"]
     # run_job prices the rental with the same VM search it then launches with.
     assert priced["argv"][:8] == ["--json", "offers", "--provider=vast", "--gpu=RTX 4090", "--num-gpus=1",
                                   "--max-price=1.0", "--mode=vm", "--sort=price"]
@@ -860,10 +921,10 @@ def test_vm_jobs_keep_every_refusal(tools, fake_gpu, config, change, message):
     started(fake_gpu)
     with pytest.raises(ToolError, match=message):
         call(tools, "run_job", **{**RUN, **change})
-    if "image" not in change:
+    if change.keys() == {"mode"}:
         with pytest.raises(ToolError, match=message):
             call(tools, "search_offers", gpu_name="RTX 4090",
-                 **{k: v for k, v in change.items() if k in ("mode", "max_price", "expire")})
+                 mode=change["mode"])
     assert fake_gpu.calls() == []
     assert tools.ledger.spent("owner") == 0
 
@@ -889,3 +950,63 @@ def test_a_vm_job_reserves_and_caps_at_exactly_the_price_gpu_offers_reports(tool
     assert priced["argv"][1] == "offers" and "--mode=vm" in priced["argv"]
     assert f"--max-price={rate!r}" in start["argv"] and "--mode=vm" in start["argv"]
     assert tools.ledger.spent("owner") == pytest.approx(rate * 2)
+
+
+# --- The cap on one job's total charge (max_job_spend) -----------------------
+
+def test_an_expensive_gpu_for_a_short_time_is_accepted(tools, fake_gpu):
+    started(fake_gpu, rate=8.0)
+    fake_gpu.offers(8.0, ids=[987])
+    call(tools, "run_job", **{**RUN, "expire": "12m"}, offer=987)
+    call(tools, "run_job", **{**RUN, "expire": "12m"}, max_price=8.0)
+    for start in starts(fake_gpu):
+        assert "--max-price=8.0" in start["argv"]
+    assert tools.ledger.spent("owner") == pytest.approx(2 * 8.0 * 720 / 3600)
+
+
+@pytest.mark.parametrize("by, advice", [
+    ({"offer": 987}, "Shorten expire or pick a cheaper GPU"),
+    ({"max_price": 0.6}, "Lower max_price or shorten expire"),
+    ({"offer": 987, "max_price": 0.6}, "Lower max_price or shorten expire"),
+])
+def test_a_cheap_gpu_for_a_long_time_over_the_total_is_refused(tools, fake_gpu, by, advice):
+    started(fake_gpu, rate=0.6)
+    # gpu finds the offer over the hourly ceiling of $2.00 / 4h.
+    fake_gpu.reply("offers", {}, code=11, error="Offers exceed --max-price")
+    with pytest.raises(ToolError, match=rf"\$2\.00 per job.*{advice}"):
+        call(tools, "run_job", **{**RUN, "expire": "4h"}, **by)
+    assert all("--max-price=0.5" in c["argv"] for c in fake_gpu.calls())
+    assert starts(fake_gpu) == []
+    assert tools.ledger.spent("owner") == 0
+
+
+def test_a_named_offer_missing_under_the_job_cap_names_the_total(tools, fake_gpu):
+    fake_gpu.offers(0.4, ids=[1])
+    with pytest.raises(ToolError, match=r"Offer 987 is not among.*\$2\.00 per job"):
+        call(tools, "run_job", **{**RUN, "expire": "4h"}, offer=987)
+    assert starts(fake_gpu) == []
+
+
+def test_a_max_price_over_the_job_cap_is_refused_naming_the_total(tools, fake_gpu):
+    with pytest.raises(ToolError) as refused:
+        call(tools, "run_job", **RUN, max_price=2.5)
+    assert str(refused.value) == ("Refused: $2.50/hr for 2h could cost $5.00, over the server cap of "
+                                  "$2.00 per job. Lower max_price or shorten expire.")
+    assert fake_gpu.calls() == []
+
+
+def test_a_cheap_offer_listed_under_a_max_price_over_the_job_cap_rents_without_it(tools, fake_gpu):
+    started(fake_gpu, rate=0.35)
+    fake_gpu.offers(0.35, ids=[987])
+    [found] = call(tools, "search_offers", gpu_name="RTX 4090", max_price=10, expire="2h")["offers"]
+    with pytest.raises(ToolError, match="Lower max_price or shorten expire"):
+        call(tools, "run_job", **RUN, offer=found["offer_id"], max_price=10)
+    assert starts(fake_gpu) == []
+    call(tools, "run_job", **RUN, offer=found["offer_id"])
+    assert "--max-price=0.35" in starts(fake_gpu)[0]["argv"]
+
+
+@pytest.mark.parametrize("bad", [None, 0, -1.0, float("nan"), float("inf"), True, "2"])
+def test_a_config_must_set_a_usable_job_cap(tmp_path, fake_gpu, bad):
+    with pytest.raises(ConfigError, match="max_job_spend"):
+        make_config(tmp_path, fake_gpu, caps={"max_job_spend": bad})

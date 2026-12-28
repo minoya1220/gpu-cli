@@ -67,7 +67,7 @@ def make_config(tmp_path, fake_gpu, **overrides):
         "allowed_github_users": ["Owner"],
         "gpu_binary": str(fake_gpu.binary),
         "data_dir": str(tmp_path / "data"),
-        "caps": {"max_price_per_hour": 1.0, "max_expire": "4h", "daily_spend_per_caller": 5.0},
+        "caps": {"max_job_spend": 2.0, "max_expire": "4h", "daily_spend_per_caller": 5.0},
         "limits": {"tool_wait_seconds": 2.0, "log_max_bytes": 64, "output_file_max_bytes": 32,
                    "outputs_inline_total_bytes": 48, "inline_file_max_bytes": 100,
                    "inline_files_max_total_bytes": 150, "inline_files_max_count": 3},

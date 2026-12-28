@@ -100,7 +100,9 @@ attempt = st.tuples(st.floats(0.01, 1.0), st.integers(0, 3600))  # share of the 
 @given(prices=st.lists(st.floats(0.05, 1.0), min_size=1, max_size=5), minutes=st.integers(11, 240), failed=st.lists(attempt, max_size=3),
        final_share=st.floats(0.01, 1.0), ok=st.booleans())
 def test_a_retried_launch_never_counts_more_than_its_reservation(
-        fake_gpu, config, prices, minutes, failed, final_share, ok):
+        fake_gpu, tmp_path, prices, minutes, failed, final_share, ok):
+    # Room for the dearest price at the longest lifetime.
+    config = make_config(tmp_path, fake_gpu, caps={"max_job_spend": 4.0})
     seconds = minutes * 60
     prices = sorted(prices)
     rate = prices[min(2, len(prices) - 1)]
@@ -136,11 +138,46 @@ def test_a_retried_launch_never_counts_more_than_its_reservation(
             assert not ok and "Cleanup unverified" in str(exc) and "above the reserved" not in str(exc)
         assert tools.ledger.spent("owner") <= reserved + 1e-9
         start = [c for c in fake_gpu.calls() if c["argv"][1:3] == ["job", "start"]][-1]
-        assert f"--max-price={rate!r}" in start["argv"] and rate <= config.caps.max_price_per_hour
+        assert f"--max-price={rate!r}" in start["argv"]
         if ok:
             # The job's own bill, once destroyed at the deadline.
             tools.ledger.bill("owner", "job-1", final_rate * (seconds - used) / 3600)
             assert tools.ledger.spent("owner") <= reserved + 1e-9
+
+
+# --- No accepted launch can cost more than max_job_spend --------------------
+#
+# gpu rents every attempt at or under --max-price and ends them all at one
+# deadline (src/run/tests/retry_property.rs), so --max-price times the lifetime
+# bounds what a launch's attempts bill together.
+
+money = st.floats(0.01, 100, allow_nan=False)
+
+
+@settings(max_examples=60, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(job_cap=money, price=money, max_price=st.none() | money,
+       seconds=st.integers(601, 4 * 3600), offer=st.booleans(), at_ceiling=st.booleans())
+def test_no_accepted_launch_can_cost_more_than_the_job_cap(
+        fake_gpu, tmp_path, job_cap, price, max_price, seconds, offer, at_ceiling):
+    with tempfile.TemporaryDirectory() as tmp:
+        config = make_config(Path(tmp), fake_gpu, caps={
+            "max_job_spend": job_cap, "daily_spend_per_caller": 1e6})
+        tools = GpuTools(config, Audit(Path(tmp) / "audit.jsonl"))
+        if at_ceiling:
+            # The dearest price the caps allow, where rounding would show.
+            price, max_price = job_cap * 3600 / seconds, None
+        (fake_gpu.root / "calls.jsonl").unlink(missing_ok=True)
+        fake_gpu.offers(price, ids=[7])
+        fake_gpu.reply("job start", {"job_id": "job-1", "created": True, "price_per_hour": price})
+        try:
+            call(tools, "run_job", **{**RUN, "expire": f"{seconds}s"}, max_price=max_price,
+                 offer=7 if offer else None)
+        except ToolError:
+            assert [c for c in fake_gpu.calls() if c["argv"][1] == "job"] == []
+            return
+        [start] = [c for c in fake_gpu.calls() if c["argv"][1] == "job"]
+        [rate] = [float(a.split("=")[1]) for a in start["argv"] if a.startswith("--max-price=")]
+        assert rate * seconds / 3600 <= job_cap
 
 
 # --- INV-M4: a GPU RAM minimum can be asked for ------------------------------

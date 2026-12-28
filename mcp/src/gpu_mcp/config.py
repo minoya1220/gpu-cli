@@ -45,7 +45,9 @@ def parse_duration(text: str) -> int:
 
 @dataclass(frozen=True)
 class Caps:
-    max_price_per_hour: float
+    """max_job_spend is the most one job may cost: its hourly price times its lifetime."""
+
+    max_job_spend: float
     max_expire_seconds: int
     daily_spend_per_caller: float
 
@@ -201,12 +203,15 @@ def from_dict(raw: dict, env: dict[str, str]) -> Config:
     if not users and not ids:
         raise ConfigError("List at least one GitHub user ID under allowed_github_ids.")
     caps_raw = raw.get("caps", {})
+    if "max_price_per_hour" in caps_raw:
+        raise ConfigError("caps.max_price_per_hour was replaced by caps.max_job_spend, the most one job may "
+                          "cost in USD (hourly price times expire). Remove it and set caps.max_job_spend.")
     try:
         max_expire = parse_duration(caps_raw.get("max_expire", ""))
     except ValueError as exc:
         raise ConfigError(f"caps.max_expire: {exc}") from None
     caps = Caps(
-        max_price_per_hour=_number(caps_raw, "max_price_per_hour"),
+        max_job_spend=_number(caps_raw, "max_job_spend"),
         max_expire_seconds=max_expire,
         daily_spend_per_caller=_number(caps_raw, "daily_spend_per_caller"),
     )

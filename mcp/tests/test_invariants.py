@@ -143,6 +143,42 @@ def test_a_retried_launch_never_counts_more_than_its_reservation(
             assert tools.ledger.spent("owner") <= reserved + 1e-9
 
 
+# --- No accepted launch can cost more than max_job_spend --------------------
+#
+# gpu rents every attempt at or under --max-price and ends them all at one
+# deadline (src/run/tests/retry_property.rs), so --max-price times the lifetime
+# bounds what a launch's attempts bill together.
+
+money = st.floats(0.01, 100, allow_nan=False)
+
+
+@settings(max_examples=60, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(job_cap=money, hourly=st.none() | money, price=money, max_price=st.none() | money,
+       seconds=st.integers(601, 4 * 3600), offer=st.booleans(), at_ceiling=st.booleans())
+def test_no_accepted_launch_can_cost_more_than_the_job_cap(
+        fake_gpu, tmp_path, job_cap, hourly, price, max_price, seconds, offer, at_ceiling):
+    with tempfile.TemporaryDirectory() as tmp:
+        config = make_config(Path(tmp), fake_gpu, caps={
+            "max_price_per_hour": hourly, "max_job_spend": job_cap, "daily_spend_per_caller": 1e6})
+        tools = GpuTools(config, Audit(Path(tmp) / "audit.jsonl"))
+        if at_ceiling:
+            # The dearest price the caps allow, where rounding would show.
+            price, max_price = min(job_cap * 3600 / seconds, hourly or math.inf), None
+        (fake_gpu.root / "calls.jsonl").unlink(missing_ok=True)
+        fake_gpu.offers(price, ids=[7])
+        fake_gpu.reply("job start", {"job_id": "job-1", "created": True, "price_per_hour": price})
+        try:
+            call(tools, "run_job", **{**RUN, "expire": f"{seconds}s"}, max_price=max_price,
+                 offer=7 if offer else None)
+        except ToolError:
+            assert [c for c in fake_gpu.calls() if c["argv"][1] == "job"] == []
+            return
+        [start] = [c for c in fake_gpu.calls() if c["argv"][1] == "job"]
+        [rate] = [float(a.split("=")[1]) for a in start["argv"] if a.startswith("--max-price=")]
+        assert rate * seconds / 3600 <= job_cap
+        assert hourly is None or rate <= hourly
+
+
 # --- INV-M4: a GPU RAM minimum can be asked for ------------------------------
 
 def test_run_job_passes_a_gpu_ram_minimum(tools, fake_gpu):

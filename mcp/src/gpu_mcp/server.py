@@ -25,8 +25,9 @@ Code comes from a git repository and ref the job's machine fetches through the
 server (push your branch first). run_job returns quickly: poll job_status until
 the state is succeeded, failed, cancelled, expired or lost, read job_logs while
 it runs, then call job_outputs before the job's expires_at, which downloads the
-outputs and destroys the instance. Prices are USD per hour; the server caps the
-hourly price, the lifetime and the daily spend per caller. Pass mode "vm" to
+outputs and destroys the instance. Prices are USD per hour; the server caps each
+job's total charge (hourly price times expire) or its hourly price, its lifetime
+and the daily spend per caller. search_offers is not limited by these caps. Pass mode "vm" to
 search_offers and run_job for a Vast VM, which exposes the GPU performance
 counters Nsight Compute (ncu) needs; it boots slower than a container."""
 
@@ -79,8 +80,9 @@ def build(config: Config, http: httpx.AsyncClient | None = None) -> Starlette:
     async def search_offers(
         gpu: Annotated[str, Field(description="GPU model, e.g. 'RTX 4090' or 'H100 SXM'.")],
         num_gpus: Annotated[int, Field(description="GPUs per instance.")] = 1,
-        max_price: Annotated[float | None, Field(description="Max total USD/hour; default the server cap.")] = None,
-        expire: Annotated[str, Field(description="Planned lifetime such as 30m or 2h, for the estimate.")] = "1h",
+        max_price: Annotated[float | None, Field(description="Max total USD/hour to list; default no limit.")] = None,
+        expire: Annotated[str, Field(description="Planned lifetime such as 30m or 2h, for the estimate "
+                                     "and run_job_accepts.")] = "1h",
         disk: Annotated[int | None, Field(description="Disk GB; default the gpu config.")] = None,
         min_gpu_ram: Annotated[float | None, Field(description="Minimum GPU RAM in GB per GPU.")] = None,
         limit: Annotated[int, Field(description="At most this many offers (1 to 25).")] = 10,
@@ -88,12 +90,14 @@ def build(config: Config, http: httpx.AsyncClient | None = None) -> Starlette:
         min_gpu_power: Annotated[int | None, Field(description=POWER_MIN)] = None,
         max_gpu_power: Annotated[int | None, Field(description=POWER_MAX)] = None,
     ) -> dict[str, Any]:
-        """List the Vast offers run_job could rent now with these filters, cheapest first: offer_id,
+        """List the Vast offers matching these filters now, cheapest first: offer_id,
         GPU, count, GPU RAM, GPU power limit in watts (gpu_max_power_w), hourly price, estimated cost for `expire`, reliability, location and
         known_good (a job started on that machine in this mode in the last 7 days; run_job without
-        `offer` prefers such a machine when it costs little more than the cheapest), plus the server
-        caps and the caller's remaining daily budget. Pass an offer_id to run_job as `offer` with the
-        same filters. Rents nothing."""
+        `offer` prefers such a machine when it costs little more than the cheapest) and
+        run_job_accepts, plus the server caps and the caller's remaining daily budget. The server's
+        caps do not limit this search: offers with run_job_accepts false can be listed but run_job
+        here refuses to rent them for this `expire`. Pass the offer_id of an accepted one to run_job
+        as `offer` with the same filters. Rents nothing."""
         caller = _caller()
         args = {"gpu": gpu, "num_gpus": num_gpus, "max_price": max_price, "expire": expire, "disk": disk,
                 "min_gpu_ram": min_gpu_ram, "limit": limit, "mode": mode,
@@ -112,7 +116,8 @@ def build(config: Config, http: httpx.AsyncClient | None = None) -> Starlette:
         expire: Annotated[str, Field(description="Lifetime ceiling such as 45m or 2h, boot and output "
                                      "collection included; must exceed 10m. The instance is destroyed then.")],
         num_gpus: int = 1,
-        max_price: Annotated[float | None, Field(description="Max total USD/hour; default the server cap.")] = None,
+        max_price: Annotated[float | None, Field(description="Max total USD/hour; default the most the "
+                                                 "server caps allow for expire.")] = None,
         outputs: Annotated[str, Field(description="Results folder relative to the repo root.")] = "outputs",
         files: Annotated[dict[str, str] | None, Field(
             description="Small extra text files to add to the checkout, relative path -> content.")] = None,
@@ -132,7 +137,8 @@ def build(config: Config, http: httpx.AsyncClient | None = None) -> Starlette:
         launch_id to poll with job_status while the machine boots. The job writes results to
         `outputs`; collect them with job_outputs before expires_at. The daily spend cap counts an
         hourly price times expire: the offer's, or with no offer the third cheapest match's, so a
-        retry on another machine fits. The job never rents above that price, retries included."""
+        retry on another machine fits. The job never rents above that price, retries included.
+        Refused when its total (hourly price times expire) or hourly price is over server_caps."""
         caller = _caller()
         args = {"source_repo": source_repo, "ref": ref, "command": command, "gpu": gpu,
                 "expire": expire, "num_gpus": num_gpus, "max_price": max_price, "outputs": outputs,

@@ -281,6 +281,8 @@ class GpuTools:
         if (not isinstance(source_repo, str) or not REPO.fullmatch(source_repo)
                 or ".." in source_repo.split("/")):
             raise refuse("source_repo must be a GitHub owner/name, an https:// URL or a git@host:path URL.")
+        if not self.config.source_repo_allowed(source_repo):
+            raise refuse(f"source_repo {source_repo} is not among this server's allowed_source_repos.")
         if not isinstance(ref, str) or not REF.fullmatch(ref) or ref.startswith("-"):
             raise refuse("ref must be a commit SHA, branch or tag.")
         argv = _command(command, self.config.limits.command_max_bytes)

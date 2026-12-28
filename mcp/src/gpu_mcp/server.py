@@ -16,7 +16,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 
 from .audit import Audit
-from .auth import SCOPE, GitHubOAuthProvider
+from .auth import SCOPE, GitHubOAuthProvider, LoginBinding
 from .config import Config
 from .tools import GpuTools, ToolError
 
@@ -207,6 +207,8 @@ def build(config: Config, http: httpx.AsyncClient | None = None) -> Starlette:
         transport_security=security,
         host=config.host,
     )
+    # Ties each GitHub login to the browser that began it (auth.LoginBinding).
+    app.add_middleware(LoginBinding, provider=provider, secure=public.scheme == "https")
     app.state.provider = provider
     app.state.tools = tools
     return app
